@@ -279,6 +279,23 @@ def test_connections_page_shows_and_copies_canonical_url_with_empty_list(profile
     assert page.evaluate('window.copiedMcpUrl') == expected
     expect(page.locator('#workspace-page')).to_contain_text('OAuth')
     expect(page.locator('#workspace-page')).to_contain_text('DCR')
+    mode = page.get_by_role('combobox', name='连接方式', exact=True)
+    oauth = page.locator('#workspace-mcp-oauth-setup')
+    create_token = page.get_by_role('button', name='创建访问令牌', exact=True)
+    expect(mode).to_have_value('oauth')
+    expect(oauth).to_contain_text('Gemini Apps')
+    expect(create_token).to_be_hidden()
+    mode.select_option('token')
+    expect(oauth).to_be_hidden()
+    expect(create_token).to_be_visible()
+    expect(field).to_have_value(expected)
+    mode.select_option('oauth')
+    expect(oauth).to_be_visible()
+    expect(create_token).to_be_hidden()
+    assert stack.must(stack.client.get('/api/spaces/'+empty_space['id']+'/connections'))['connections'] == []
+    mode.select_option('token')
+    create_token.click()
+    expect(page.locator('#workspace-form').get_by_label('连接名称')).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
     assert errors == []
 

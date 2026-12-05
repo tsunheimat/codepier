@@ -12,15 +12,129 @@ from shared.util import DevError
 from tests.test_audit_api import api, rpc  # noqa: F401
 
 
-def authorize(client, scopes):
-    registration=client.post('/oauth/register',json={'redirect_uris':['http://localhost:12345/callback']})
-    assert registration.status_code==201,registration.text
-    challenge=base64.urlsafe_b64encode(hashlib.sha256(b'v'*64).digest()).rstrip(b'=').decode()
+LOOPBACK_REDIRECT = 'http://localhost:12345/oauth/callback'
+GEMINI_REDIRECTS = [
+    f'https://oauth-redirect{environment}.googleusercontent.com/{path}/app-codepier-example'
+    for environment in ('', '-sandbox', '-test') for path in ('r', 'a')
+]
+VERIFIER = 'v' * 64
+CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).rstrip(b'=').decode()
+
+
+def authorize(client, scopes, *, redirect=LOOPBACK_REDIRECT, client_id=None,
+              resource='http://testserver/mcp', state='fixture-state'):
+    if client_id is None:
+        registration = client.post('/oauth/register', json={'redirect_uris': [redirect]})
+        assert registration.status_code == 201, registration.text
+        client_id = registration.json()['client_id']
     return client.get('/oauth/authorize',params={
-        'response_type':'code','client_id':registration.json()['client_id'],
-        'redirect_uri':'http://localhost:12345/callback','scope':' '.join(scopes),
-        'code_challenge':challenge,'code_challenge_method':'S256','resource':'http://testserver/mcp'},
+        'response_type':'code','client_id':client_id,
+        'redirect_uri':redirect,'scope':' '.join(scopes),'state':state,
+        'code_challenge':CHALLENGE,'code_challenge_method':'S256','resource':resource},
         follow_redirects=False)
+
+
+@pytest.fixture
+def agent_oauth_api(monkeypatch, request):
+    monkeypatch.delenv('OAUTH_REDIRECT_HOSTS', raising=False)
+    monkeypatch.setenv('OAUTH_REDIRECT_URIS', ','.join(GEMINI_REDIRECTS))
+    app, client, _ = request.getfixturevalue('api')
+    issuer = 'https://codepier.example'
+    settings = client.put('/api/settings', json={'public_url': issuer})
+    assert settings.status_code == 200, settings.text
+    return client, issuer
+
+
+@pytest.mark.parametrize('redirect', [GEMINI_REDIRECTS[0], LOOPBACK_REDIRECT])
+def test_agent_oauth_discovers_and_authorizes_workspace_tools(agent_oauth_api, redirect):
+    client, issuer = agent_oauth_api
+    probe = client.post('/mcp', json={'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'})
+    assert probe.status_code == 401
+    metadata_url = re.search(r'resource_metadata="([^"]+)"', probe.headers['WWW-Authenticate']).group(1)
+    resource = metadata_response(client, metadata_url)
+    assert resource['resource'] == issuer + '/mcp'
+    assert resource['authorization_servers'] == [issuer]
+    metadata = metadata_response(client, issuer + '/.well-known/oauth-authorization-server')
+    assert metadata['issuer'] == issuer
+    assert metadata['authorization_response_iss_parameter_supported'] is True
+    registered = client.post(metadata['registration_endpoint'], json={
+        'client_name': 'Gemini', 'token_endpoint_auth_method': 'none',
+        'redirect_uris': GEMINI_REDIRECTS if redirect in GEMINI_REDIRECTS else [redirect],
+    })
+    assert registered.status_code == 201, registered.text
+    client_id = registered.json()['client_id']
+
+    start = authorize(client, resource['scopes_supported'], redirect=redirect,
+                      client_id=client_id, resource=resource['resource'])
+    assert start.status_code == 303, start.text
+    request_id = parse_qs(urlsplit(start.headers['location']).query)['authorize'][0]
+    pending = '/api/oauth/requests/' + request_id
+    details = client.get(pending)
+    assert details.status_code == 200, details.text
+    selected = client.post(pending + '/select-space', json={
+        'space_id': 'audit-space', 'selection_version': details.json()['selection_version'],
+    })
+    assert selected.status_code == 200, selected.text
+    profile = next(p for p in selected.json()['profiles'] if p['label'] == 'Audit access')
+    decision = client.post(pending + '/decide', json={
+        'allow': True, 'space_id': 'audit-space', 'selection_version': selected.json()['selection_version'],
+        'profile_id': profile['id'], 'profile_version': profile['version'],
+    })
+    assert decision.status_code == 200, decision.text
+    target = urlsplit(decision.json()['redirect'])
+    assert target._replace(query='').geturl() == redirect
+    callback = parse_qs(target.query)
+    assert callback['iss'] == [issuer]
+    assert callback['state'] == ['fixture-state']
+
+    request = {'grant_type': 'authorization_code', 'code': callback['code'][0], 'client_id': client_id,
+               'redirect_uri': redirect, 'resource': resource['resource'], 'code_verifier': VERIFIER}
+    wrong_verifier = client.post(metadata['token_endpoint'], data={**request, 'code_verifier': 'x' * 64})
+    assert wrong_verifier.json()['error'] == 'invalid_grant'
+    exchange = client.post(metadata['token_endpoint'], data=request)
+    assert exchange.status_code == 200, exchange.text
+    tokens = exchange.json()
+    refresh = client.post(metadata['token_endpoint'], data={
+        'grant_type': 'refresh_token', 'refresh_token': tokens['refresh_token'], 'client_id': client_id,
+        'resource': resource['resource'],
+    })
+    assert refresh.status_code == 200, refresh.text
+    fresh = refresh.json()
+    assert fresh['refresh_token'] != tokens['refresh_token']
+    list_tools = {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'}
+    assert rpc(client, fresh['access_token'], list_tools).json()['result']['tools']
+    revoked = client.post(metadata['revocation_endpoint'], data={
+        'client_id': client_id, 'token': fresh['refresh_token'],
+    })
+    assert revoked.status_code == 200
+    assert rpc(client, fresh['access_token'], list_tools).status_code == 401
+
+
+def test_agent_oauth_denial_returns_issuer_and_preserves_callback_query(agent_oauth_api):
+    client, issuer = agent_oauth_api
+    redirect = LOOPBACK_REDIRECT + '?view=setup'
+    response = authorize(client, [WORKSPACE_SCOPE], redirect=redirect, resource=issuer + '/mcp')
+    assert response.status_code == 303, response.text
+    request_id = parse_qs(urlsplit(response.headers['location']).query)['authorize'][0]
+    denied = client.post('/api/oauth/requests/' + request_id + '/decide', json={
+        'allow': False, 'selection_version': 1,
+    })
+    assert denied.status_code == 200, denied.text
+    assert parse_qs(urlsplit(denied.json()['redirect']).query) == {
+        'view': ['setup'], 'iss': [issuer], 'state': ['fixture-state'], 'error': ['access_denied'],
+    }
+
+
+@pytest.mark.parametrize('redirect', [
+    GEMINI_REDIRECTS[0] + '-other',
+    GEMINI_REDIRECTS[0] + '?view=setup',
+    LOOPBACK_REDIRECT + '?%69ss=other',
+])
+def test_agent_registration_rejects_unlisted_callback_or_reserved_issuer(agent_oauth_api, redirect):
+    client, _ = agent_oauth_api
+    result = client.post('/oauth/register', json={'redirect_uris': [redirect]})
+    assert result.status_code == 400, result.text
+    assert result.json()['error']['code'] == 'INVALID_REDIRECT'
 
 
 def metadata_response(client, path, **kwargs):

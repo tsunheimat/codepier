@@ -220,7 +220,7 @@ window.CodePierSpaces = (() => {
             : 'resources',
       );
       let add =
-        address.tab === 'connections' || editable
+        address.tab !== 'connections' && editable
           ? button('new-' + address.tab, '添加 ' + titles[address.tab]) +
             (address.tab === 'members' && editable ? button('invite', '建立邀请') : '')
           : '';
@@ -343,17 +343,31 @@ window.CodePierSpaces = (() => {
         data.mcp_url = settings.mcp_url;
         content =
           panel(
-            'MCP 连接地址',
-            field(
-              'mcp_endpoint',
-              'MCP Server URL',
-              settings.mcp_url,
-              'id="workspace-mcp-url" readonly spellcheck="false"',
+            'MCP 连接设置',
+            select(
+              'mcp_auth_mode',
+              '连接方式',
+              [
+                ['oauth', 'OAuth（Gemini / ChatGPT）'],
+                ['token', '访问令牌（PAT）'],
+              ],
+              'oauth',
+              'id="workspace-mcp-mode"',
             ) +
+              field(
+                'mcp_endpoint',
+                'MCP Server URL',
+                settings.mcp_url,
+                'id="workspace-mcp-url" readonly spellcheck="false"',
+              ) +
               '<div class="actions">' +
               button('copy-mcp-url', '复制 MCP 地址') +
               '</div>' +
-              '<p class="form-note">在 ChatGPT 或其他 MCP 客户端中使用此地址，选择 OAuth；支持动态客户端注册（DCR），无需填写旧 Client ID。授权时先选择工作空间，再选择 Profile。</p>' +
+              '<div id="workspace-mcp-oauth-setup"><p class="form-note">在客户端添加此地址并选择 OAuth / 动态客户端注册（DCR）。登录后选择工作空间和 Profile。</p>' +
+              '<p class="form-note">Gemini Apps 需要公开 HTTPS 地址。请在 Hub 的 <code>OAUTH_REDIRECT_URIS</code> 中添加 Google 提供的完整回调地址。Gemini CLI 可使用 <code>/mcp auth</code>。</p></div>' +
+              '<div id="workspace-mcp-token-setup" hidden><p class="form-note">创建令牌后，将它作为客户端的 Bearer 凭据。</p>' +
+              button('new-connections', '创建访问令牌') +
+              '</div>' +
               '<p class="form-note">不要添加 authorization=role、space 或 profile 参数。更换 Hub 数据库后，请新建客户端连接，不要仅重连旧 OAuth 注册。</p>',
           ) + content;
       }
@@ -1837,6 +1851,15 @@ window.CodePierSpaces = (() => {
     if (!captured) return;
     if (captured.data?.selection)
       CodePierWorkspaceSelections.bind(captured.space, captured.address.tab);
+    const mode = $('#workspace-mcp-mode');
+    if (mode) {
+      const oauth = $('#workspace-mcp-oauth-setup'),
+        token = $('#workspace-mcp-token-setup');
+      mode.onchange = () => {
+        oauth.hidden = mode.value !== 'oauth';
+        token.hidden = mode.value !== 'token';
+      };
+    }
     const space = captured.space,
       rows = captured.data?.[captured.address?.tab] || [];
     const find = (id) =>

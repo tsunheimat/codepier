@@ -53,6 +53,7 @@ python -m hub --data-dir /path/to/new-codepier-workspace-data run
 ```
 
 Configure `HUB_PUBLIC_URL`/`MCP_PUBLIC_URL` for the actual HTTPS deployment endpoint.
+To connect Gemini or another OAuth MCP client, see [MCP client setup](docs/ACCESS_PROFILES.md#connect-an-mcp-client).
 The environment/deployment templates are inputs, not a production deployment done
 by this branch. Keep SSH private keys and credentials on the Runner.
 

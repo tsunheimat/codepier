@@ -59,7 +59,7 @@ jobs:
             tests/test_ssh_discovery.py tests/test_vps_cutoff.py \
             tests/test_vps_inventory_model.py tests/test_vps_model_upgrade.py tests/test_vps_inventory_roundtrip.py \
             tests/test_iam_integration.py tests/test_oidc_integration.py \
-            tests/test_oidc_bootstrap.py tests/test_oidc_continuity.py \
+            tests/test_oidc_bootstrap.py tests/test_oidc_continuity.py tests/test_oauth_discovery.py \
             tests/test_oidc_review_regressions.py tests/test_oidc_review_followups.py \
             tests/test_mcp_gateway.py tests/test_mcp_gateway_protocol.py \
             tests/test_gateway_dns_recovery_audit.py \

@@ -10,6 +10,45 @@ Member policy is always an upper bound. A Profile cannot select resources outsid
 its Space, grant local Runner capabilities or acquire administrative rights. No
 Role grants, account fallback or Profile-less credentials exist.
 
+## Connect an MCP client
+
+Open the workspace's **MCP Connections** page, select **OAuth**, and copy the
+MCP Server URL. Use it over Streamable HTTP. CodePier supports OAuth
+authorization code with S256 PKCE and dynamic registration of public clients.
+The OAuth scope is `codepier.workspace`. The workspace and Profile you select
+on the consent screen determine what the client can access. You can revoke the
+Connection from the workspace panel.
+
+### Gemini Apps
+
+1. In Google Connected Console, set the MCP server URL to the public `/mcp` URL.
+   Select **User-delegated** authorization and the **Client ID metadata or
+   Dynamic client registration** option.
+2. Copy all of the app-specific redirect URIs that Google displays. Set
+   `OAUTH_REDIRECT_URIS` in the Hub environment to those complete HTTPS URLs,
+   separated by commas. For Compose, set the variable in `.env` and recreate
+   the Hub container. For k3s, set it in the `codepier-hub` ConfigMap and roll
+   out the Hub. The matching is exact, including the path and any query string.
+3. Register the client in Google Connected Console, sign in to CodePier, and
+   choose the workspace and Profile. If the login popup fails, select
+   **Authenticate via Redirect**. Check that Gemini can list the tools available
+   to the selected Profile.
+
+[Google Connected Console setup](https://developers.google.com/connected-apps/gpc/perform-the-steps)
+
+### Gemini CLI
+
+Add CodePier as an HTTP server.
+
+```bash
+gemini mcp add --transport http codepier https://codepier.example.com/mcp
+```
+
+In Gemini CLI, run `/mcp auth codepier` and complete the consent screen. The
+default callback host allowlist includes the CLI's localhost callback.
+
+[Gemini CLI MCP setup](https://geminicli.com/docs/tools/mcp-server/)
+
 ## Projects: paired resource/action permissions
 
 In **Space → Profiles**, each Project has read/write/execute controls and a

@@ -38,6 +38,7 @@ class OAuth:
         self.auth.resource = self.resource
         self.store.oauth_resource = self.resource
         self.redirect_hosts = {host.lower() for host in env_csv("OAUTH_REDIRECT_HOSTS", "chatgpt.com,chat.openai.com,platform.openai.com,localhost,127.0.0.1,::1")}
+        self.redirect_uris = frozenset(env_csv("OAUTH_REDIRECT_URIS"))
         self.router = APIRouter()
         self.routes()
 
@@ -60,17 +61,22 @@ class OAuth:
 
     def validate_redirect(self, value: str):
         try:
-            if not isinstance(value, str) or not valid_json_value(value) or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c == "\\" for c in value) or "#" in value:
+            if not isinstance(value, str) or not valid_json_value(value) or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "\\#*" for c in value):
                 raise ValueError()
             u = urlsplit(value)
-            if not u.hostname or u.hostname not in self.redirect_hosts or u.username is not None or u.password is not None or u.fragment:
+            if not u.hostname or u.username is not None or u.password is not None or u.fragment:
                 raise ValueError()
             if u.scheme != "https" and not (u.scheme == "http" and u.hostname in {"127.0.0.1", "localhost", "::1"}):
                 raise ValueError()
             if u.port is not None and not 1 <= u.port <= 65535:
                 raise ValueError()
+            exact_https = u.scheme == "https" and value in self.redirect_uris
+            if u.hostname not in self.redirect_hosts and not exact_https:
+                raise ValueError()
+            if "iss" in parse_qs(u.query, keep_blank_values=True):
+                raise ValueError()
         except (ValueError, TypeError) as exc:
-            raise DevError("INVALID_REDIRECT", "回调必须是允许主机上的完整 HTTPS 地址（本机回调可用 HTTP），不可使用通配符") from exc
+            raise DevError("INVALID_REDIRECT", "请使用允许的完整 HTTPS 回调地址（本机回调可用 HTTP），且不含通配符或 iss 参数") from exc
         return value
 
     def auth_request(self, params):
@@ -104,7 +110,7 @@ class OAuth:
     def get_request(self, id):
         row = self.store.one("SELECT r.*,c.name AS client_name FROM oauth_requests r JOIN oauth_clients c ON c.id=r.client_id WHERE r.id=? AND r.used=0 AND r.expires>?", (id, time.time()))
         if not row:
-            raise DevError("AUTH_REQUEST_EXPIRED", "授权请求已过期或已经处理，请从 ChatGPT 重新连接", 410)
+            raise DevError("AUTH_REQUEST_EXPIRED", "授权请求已过期或已经处理，请从 MCP 客户端重新连接", 410)
         return row
 
     def bound_request(self, identifier, request, principal, *, select_space=False, expected_version=None):
@@ -125,10 +131,10 @@ class OAuth:
             row.update(space_id=principal.space_id, selection_version=row['selection_version']+1)
         return row
 
-    @staticmethod
-    def redirect(uri: str, params: dict):
-        u = urlsplit(uri)
-        extra = urlencode(params)
+    def redirect(self, row, **params):
+        u = urlsplit(self.validate_redirect(row['redirect_uri']))
+        # The saved resource identifies the issuer that began this authorization.
+        extra = urlencode({**params, 'state': row['state'], 'iss': row['resource'].removesuffix('/mcp')})
         return urlunsplit((u.scheme, u.netloc, u.path, u.query + ("&" if u.query else "") + extra, ""))
 
     def renewal_scopes(self, grant):
@@ -269,6 +275,7 @@ class OAuth:
                 "registration_endpoint": base + "/oauth/register", "revocation_endpoint": base + "/oauth/revoke",
                 "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"],
                 "token_endpoint_auth_methods_supported": ["none"], "code_challenge_methods_supported": ["S256"],
+                "authorization_response_iss_parameter_supported": True,
                 # RFC 8414 permits omitting supported scopes from this list.
                 # Resource-use policies are not encoded as global OAuth action scopes.
                 "scopes_supported": OAUTH_SCOPES}, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
@@ -351,7 +358,7 @@ class OAuth:
                     if not body['allow']:
                         self.store.db.execute('UPDATE oauth_requests SET used=1 WHERE id=? AND used=0', (id,))
                         iam.audit(self.store, account, 'oauth.consent_denied', id)
-                        return {'redirect': self.redirect(row['redirect_uri'], {'error':'access_denied','state':row['state']})}
+                        return {'redirect': self.redirect(row, error='access_denied')}
                     if not row['space_id'] or body.get('space_id') != row['space_id']:
                         raise DevError('CONSENT_WORKSPACE_REQUIRED', 'Select the workspace before choosing its Profile', 409)
                     principal = self.auth.panel(request, True, space_id=row['space_id'])
@@ -367,7 +374,7 @@ class OAuth:
                     code = token()
                     self.store.db.execute('INSERT INTO oauth_codes VALUES(?,?,?,?,?,?,?)',
                         (digest(code),row['client_id'],row['redirect_uri'],row['challenge'],row['resource'],result['grant_id'],time.time()+300))
-                    return {'redirect': self.redirect(row['redirect_uri'], {'code':code,'state':row['state']})}
+                    return {'redirect': self.redirect(row, code=code)}
             return await self.store.run(finish)
 
         @router.post("/oauth/token")
