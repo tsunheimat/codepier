@@ -14,27 +14,29 @@ Role grants, account fallback or Profile-less credentials exist.
 
 Open the workspace's **MCP Connections** page, select **OAuth**, and copy the
 MCP Server URL. Use it over Streamable HTTP. CodePier supports OAuth
-authorization code with S256 PKCE and dynamic registration of public clients.
+authorization code with S256 PKCE and dynamic registration for public clients
+and confidential clients using `client_secret_post`.
 The OAuth scope is `codepier.workspace`. The workspace and Profile you select
 on the consent screen determine what the client can access. You can revoke the
 Connection from the workspace panel.
 
 ### Gemini Apps
 
-1. In Google Connected Console, set the MCP server URL to the public `/mcp` URL.
-   Select **User-delegated** authorization and the **Client ID metadata or
-   Dynamic client registration** option.
-2. Copy all of the app-specific redirect URIs that Google displays. Set
-   `OAUTH_REDIRECT_URIS` in the Hub environment to those complete HTTPS URLs,
-   separated by commas. For Compose, set the variable in `.env` and recreate
-   the Hub container. For k3s, set it in the `codepier-hub` ConfigMap and roll
-   out the Hub. The matching is exact, including the path and any query string.
-3. Register the client in Google Connected Console, sign in to CodePier, and
-   choose the workspace and Profile. If the login popup fails, select
-   **Authenticate via Redirect**. Check that Gemini can list the tools available
-   to the selected Profile.
+1. In Gemini on the web, open **Settings → Connected Apps → Custom apps**.
+2. Paste the public HTTPS `/mcp` URL and click **Next**. Gemini registers
+   automatically with CodePier using `client_secret_post`.
+3. Sign in to CodePier, choose the workspace and Profile, and approve the
+   connection.
 
-[Google Connected Console setup](https://developers.google.com/connected-apps/gpc/perform-the-steps)
+CodePier accepts Google's generated `/r/` and `/a/` OAuth callback URLs on its
+three documented callback hosts by default. Each OAuth client remains bound to
+the exact URLs it registered. Deployments that require a per-app callback list
+can set `OAUTH_ALLOW_GEMINI_REDIRECTS=false` and add all the exact URLs Google
+provides to `OAUTH_REDIRECT_URIS`, separated by commas. Set the Hub environment
+in `.env` for Compose or in the `codepier-hub` ConfigMap for k3s and restart the
+Hub for those settings to take effect.
+
+[Gemini custom apps setup](https://support.google.com/gemini/answer/17209137)
 
 ### Gemini CLI
 

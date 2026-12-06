@@ -1,11 +1,11 @@
 """Space-bound multi-user OAuth authorization code + S256 PKCE, DCR and rotating refresh tokens.
 
-Public clients only (token_endpoint_auth_method=none). Explicit per-authorization
-consent; resource bound grants; no token forwarding; no wildcard redirect URLs.
+Public clients and confidential clients using client_secret_post. Explicit
+per-authorization consent, resource-bound grants and exact registered redirects.
 """
 from __future__ import annotations
 from hub.db_worker import database_endpoint
-from shared.config import env_csv
+from shared.config import env_bool, env_csv
 import base64
 import hashlib
 import hmac
@@ -29,6 +29,10 @@ from hub import iam
 
 # One OAuth delegation scope; resource actions are selected in workspace Profiles.
 OAUTH_SCOPES = [WORKSPACE_SCOPE]
+CLIENT_AUTH_METHODS = ["none", "client_secret_post"]
+GEMINI_REDIRECT = re.compile(
+    r"https://oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com/[ar]/[A-Za-z0-9_-][A-Za-z0-9._~-]*"
+)
 
 
 class OAuth:
@@ -39,6 +43,7 @@ class OAuth:
         self.store.oauth_resource = self.resource
         self.redirect_hosts = {host.lower() for host in env_csv("OAUTH_REDIRECT_HOSTS", "chatgpt.com,chat.openai.com,platform.openai.com,localhost,127.0.0.1,::1")}
         self.redirect_uris = frozenset(env_csv("OAUTH_REDIRECT_URIS"))
+        self.allow_gemini_redirects = env_bool("OAUTH_ALLOW_GEMINI_REDIRECTS", True)
         self.router = APIRouter()
         self.routes()
 
@@ -71,13 +76,21 @@ class OAuth:
             if u.port is not None and not 1 <= u.port <= 65535:
                 raise ValueError()
             exact_https = u.scheme == "https" and value in self.redirect_uris
-            if u.hostname not in self.redirect_hosts and not exact_https:
+            gemini_https = self.allow_gemini_redirects and GEMINI_REDIRECT.fullmatch(value)
+            if u.hostname not in self.redirect_hosts and not exact_https and not gemini_https:
                 raise ValueError()
             if "iss" in parse_qs(u.query, keep_blank_values=True):
                 raise ValueError()
         except (ValueError, TypeError) as exc:
             raise DevError("INVALID_REDIRECT", "请使用允许的完整 HTTPS 回调地址（本机回调可用 HTTP），且不含通配符或 iss 参数") from exc
         return value
+
+    def client_secret_matches(self, form):
+        client = self.store.one("SELECT secret_hash FROM oauth_clients WHERE id=?", (form.get("client_id", ""),))
+        if not client or client['secret_hash'] is None:
+            # The grant-specific checks verify the client ID for public clients too.
+            return True
+        return hmac.compare_digest(client['secret_hash'], digest(form.get('client_secret', '')))
 
     def auth_request(self, params):
         client_id = params.get("client_id", "")
@@ -274,7 +287,9 @@ class OAuth:
             return JSONResponse({"issuer": base, "authorization_endpoint": base + "/oauth/authorize", "token_endpoint": base + "/oauth/token",
                 "registration_endpoint": base + "/oauth/register", "revocation_endpoint": base + "/oauth/revoke",
                 "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"],
-                "token_endpoint_auth_methods_supported": ["none"], "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": CLIENT_AUTH_METHODS,
+                "revocation_endpoint_auth_methods_supported": CLIENT_AUTH_METHODS,
+                "code_challenge_methods_supported": ["S256"],
                 "authorization_response_iss_parameter_supported": True,
                 # RFC 8414 permits omitting supported scopes from this list.
                 # Resource-use policies are not encoded as global OAuth action scopes.
@@ -283,8 +298,7 @@ class OAuth:
         @router.post("/oauth/register")
         async def register(request: Request):
             await self.store.run(self.throttle, request)
-            body = await self.json_object(request)
-            def finish():
+            def finish(body):
                 name = body.get("client_name", "MCP client")
                 redirects = body.get("redirect_uris", [])
                 if not isinstance(name, str) or not 1 <= len(name) <= 100:
@@ -295,14 +309,28 @@ class OAuth:
                     if not isinstance(redirect, str) or len(redirect) > 2048:
                         raise DevError("INVALID_REDIRECT", "无效回调地址")
                     self.validate_redirect(redirect)
-                if body.get("token_endpoint_auth_method", "none") != "none":
-                    raise DevError("INVALID_CLIENT_METADATA", "仅支持 public client + PKCE；token_endpoint_auth_method=none")
-                id = token(24)
-                self.store.execute("INSERT INTO oauth_clients VALUES (?,?,?,?)", (id, name, json.dumps(redirects), time.time()))
-                return JSONResponse({"client_id": id, "client_name": name, "redirect_uris": redirects, "token_endpoint_auth_method": "none",
-                    "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]}, status_code=201, headers={"Cache-Control": "no-store"})
+                method = body.get("token_endpoint_auth_method", "none")
+                if method not in CLIENT_AUTH_METHODS:
+                    raise DevError("INVALID_CLIENT_METADATA", "Use token_endpoint_auth_method=none or client_secret_post")
+                client_id = token(24)
+                secret = token() if method == 'client_secret_post' else None
+                self.store.execute("INSERT INTO oauth_clients(id,name,redirects,created,secret_hash) VALUES (?,?,?,?,?)",
+                                   (client_id, name, json.dumps(redirects), time.time(), digest(secret) if secret else None))
+                result = {"client_id": client_id, "client_name": name, "redirect_uris": redirects,
+                          "token_endpoint_auth_method": method, "grant_types": ["authorization_code", "refresh_token"],
+                          "response_types": ["code"]}
+                if secret:
+                    result.update(client_secret=secret, client_secret_expires_at=0)
+                return JSONResponse(result, status_code=201, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
-            return await self.store.run(finish)
+            try:
+                return await self.store.run(finish, await self.json_object(request))
+            except DevError as exc:
+                if exc.code == 'INVALID_REDIRECT':
+                    return JSONResponse({"error": "invalid_redirect_uri", "error_description": "Use an allowed exact redirect URI"}, status_code=400)
+                if exc.code in {'INVALID_CLIENT_METADATA', 'INVALID_REQUEST'}:
+                    return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+                raise
 
         @router.get("/oauth/authorize")
         @database_endpoint(self.store)
@@ -383,6 +411,8 @@ class OAuth:
             try:
                 form = await self.form(request)
                 def exchange_form():
+                    if not self.client_secret_matches(form):
+                        return JSONResponse({"error": "invalid_client"}, status_code=400)
                     if form.get("resource", self.resource()) != self.resource():
                         return JSONResponse({"error": "invalid_target"}, status_code=400)
                     if form.get("grant_type") == "authorization_code":
@@ -411,6 +441,8 @@ class OAuth:
             await self.store.run(self.throttle, request)
             form = await self.form(request)
             def finish():
+                if not self.client_secret_matches(form):
+                    return JSONResponse({"error": "invalid_client"}, status_code=400)
                 row = self.store.one("SELECT t.grant_id,g.client_id FROM tokens t JOIN grants g ON g.id=t.grant_id WHERE t.hash=?", (digest(form.get("token", "")),))
                 if row and row["client_id"] == form.get("client_id"):
                     self.store.execute("UPDATE grants SET revoked=1 WHERE id=?", (row["grant_id"],))

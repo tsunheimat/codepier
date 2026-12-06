@@ -3,10 +3,13 @@ import base64
 import hashlib
 import json
 import re
+import sqlite3
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from hub.store import Store
+from shared.crypto import digest
 from shared.workspace_contracts import WORKSPACE_SCOPE
 from shared.util import DevError
 from tests.test_audit_api import api, rpc  # noqa: F401
@@ -14,8 +17,8 @@ from tests.test_audit_api import api, rpc  # noqa: F401
 
 LOOPBACK_REDIRECT = 'http://localhost:12345/oauth/callback'
 GEMINI_REDIRECTS = [
-    f'https://oauth-redirect{environment}.googleusercontent.com/{path}/app-codepier-example'
-    for environment in ('', '-sandbox', '-test') for path in ('r', 'a')
+    f'https://oauth-redirect{environment}.googleusercontent.com/{path}/user_bound_custom-mcp-0123456789abcdef01234567'
+    for path in ('r', 'a') for environment in ('-sandbox', '-test', '')
 ]
 VERIFIER = 'v' * 64
 CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).rstrip(b'=').decode()
@@ -37,17 +40,20 @@ def authorize(client, scopes, *, redirect=LOOPBACK_REDIRECT, client_id=None,
 @pytest.fixture
 def agent_oauth_api(monkeypatch, request):
     monkeypatch.delenv('OAUTH_REDIRECT_HOSTS', raising=False)
-    monkeypatch.setenv('OAUTH_REDIRECT_URIS', ','.join(GEMINI_REDIRECTS))
+    monkeypatch.delenv('OAUTH_REDIRECT_URIS', raising=False)
+    monkeypatch.delenv('OAUTH_ALLOW_GEMINI_REDIRECTS', raising=False)
     app, client, _ = request.getfixturevalue('api')
     issuer = 'https://codepier.example'
     settings = client.put('/api/settings', json={'public_url': issuer})
     assert settings.status_code == 200, settings.text
-    return client, issuer
+    return app, client, issuer
 
 
-@pytest.mark.parametrize('redirect', [GEMINI_REDIRECTS[0], LOOPBACK_REDIRECT])
+@pytest.mark.parametrize('redirect', [GEMINI_REDIRECTS[2], LOOPBACK_REDIRECT])
 def test_agent_oauth_discovers_and_authorizes_workspace_tools(agent_oauth_api, redirect):
-    client, issuer = agent_oauth_api
+    app, client, issuer = agent_oauth_api
+    is_gemini = redirect in GEMINI_REDIRECTS
+    method = 'client_secret_post' if is_gemini else 'none'
     probe = client.post('/mcp', json={'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'})
     assert probe.status_code == 401
     metadata_url = re.search(r'resource_metadata="([^"]+)"', probe.headers['WWW-Authenticate']).group(1)
@@ -57,12 +63,31 @@ def test_agent_oauth_discovers_and_authorizes_workspace_tools(agent_oauth_api, r
     metadata = metadata_response(client, issuer + '/.well-known/oauth-authorization-server')
     assert metadata['issuer'] == issuer
     assert metadata['authorization_response_iss_parameter_supported'] is True
+    assert method in metadata['token_endpoint_auth_methods_supported']
     registered = client.post(metadata['registration_endpoint'], json={
-        'client_name': 'Gemini', 'token_endpoint_auth_method': 'none',
-        'redirect_uris': GEMINI_REDIRECTS if redirect in GEMINI_REDIRECTS else [redirect],
+        'client_name': 'Google' if is_gemini else 'Gemini CLI', 'token_endpoint_auth_method': method,
+        'redirect_uris': GEMINI_REDIRECTS if is_gemini else [redirect],
+        'grant_types': ['authorization_code', 'refresh_token'], 'response_types': ['code'],
     })
     assert registered.status_code == 201, registered.text
-    client_id = registered.json()['client_id']
+    registration = registered.json()
+    assert registration['token_endpoint_auth_method'] == method
+    client_id = registration['client_id']
+    credentials = {'client_id': client_id}
+    secret_hash = app.state.store.one('SELECT secret_hash FROM oauth_clients WHERE id=?', (client_id,))['secret_hash']
+    if is_gemini:
+        assert registration['client_secret_expires_at'] == 0
+        assert secret_hash == digest(registration['client_secret'])
+        assert registered.headers['cache-control'] == 'no-store'
+        credentials['client_secret'] = registration['client_secret']
+        # Google callbacks can register distinct clients, but consent can only
+        # redirect to one of the six full URIs registered for this client.
+        changed = authorize(client, [WORKSPACE_SCOPE], redirect=redirect + '-other', client_id=client_id,
+                            resource=resource['resource'])
+        assert changed.json()['error']['code'] == 'INVALID_REDIRECT'
+    else:
+        assert 'client_secret' not in registration
+        assert secret_hash is None
 
     start = authorize(client, resource['scopes_supported'], redirect=redirect,
                       client_id=client_id, resource=resource['resource'])
@@ -87,31 +112,40 @@ def test_agent_oauth_discovers_and_authorizes_workspace_tools(agent_oauth_api, r
     assert callback['iss'] == [issuer]
     assert callback['state'] == ['fixture-state']
 
-    request = {'grant_type': 'authorization_code', 'code': callback['code'][0], 'client_id': client_id,
+    request = {**credentials, 'grant_type': 'authorization_code', 'code': callback['code'][0],
                'redirect_uri': redirect, 'resource': resource['resource'], 'code_verifier': VERIFIER}
+    if is_gemini:
+        missing_secret = {k: v for k, v in request.items() if k != 'client_secret'}
+        assert client.post(metadata['token_endpoint'], data=missing_secret).json()['error'] == 'invalid_client'
     wrong_verifier = client.post(metadata['token_endpoint'], data={**request, 'code_verifier': 'x' * 64})
     assert wrong_verifier.json()['error'] == 'invalid_grant'
     exchange = client.post(metadata['token_endpoint'], data=request)
     assert exchange.status_code == 200, exchange.text
     tokens = exchange.json()
-    refresh = client.post(metadata['token_endpoint'], data={
-        'grant_type': 'refresh_token', 'refresh_token': tokens['refresh_token'], 'client_id': client_id,
+    refresh_request = {
+        **credentials, 'grant_type': 'refresh_token', 'refresh_token': tokens['refresh_token'],
         'resource': resource['resource'],
-    })
+    }
+    if is_gemini:
+        wrong = client.post(metadata['token_endpoint'], data={**refresh_request, 'client_secret': 'wrong'})
+        assert wrong.json()['error'] == 'invalid_client'
+    refresh = client.post(metadata['token_endpoint'], data=refresh_request)
     assert refresh.status_code == 200, refresh.text
     fresh = refresh.json()
     assert fresh['refresh_token'] != tokens['refresh_token']
     list_tools = {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'}
     assert rpc(client, fresh['access_token'], list_tools).json()['result']['tools']
-    revoked = client.post(metadata['revocation_endpoint'], data={
-        'client_id': client_id, 'token': fresh['refresh_token'],
-    })
+    if is_gemini:
+        denied = client.post(metadata['revocation_endpoint'], data={'client_id': client_id, 'token': fresh['refresh_token']})
+        assert denied.json()['error'] == 'invalid_client'
+        assert rpc(client, fresh['access_token'], list_tools).status_code == 200
+    revoked = client.post(metadata['revocation_endpoint'], data={**credentials, 'token': fresh['refresh_token']})
     assert revoked.status_code == 200
     assert rpc(client, fresh['access_token'], list_tools).status_code == 401
 
 
 def test_agent_oauth_denial_returns_issuer_and_preserves_callback_query(agent_oauth_api):
-    client, issuer = agent_oauth_api
+    _, client, issuer = agent_oauth_api
     redirect = LOOPBACK_REDIRECT + '?view=setup'
     response = authorize(client, [WORKSPACE_SCOPE], redirect=redirect, resource=issuer + '/mcp')
     assert response.status_code == 303, response.text
@@ -126,15 +160,43 @@ def test_agent_oauth_denial_returns_issuer_and_preserves_callback_query(agent_oa
 
 
 @pytest.mark.parametrize('redirect', [
-    GEMINI_REDIRECTS[0] + '-other',
     GEMINI_REDIRECTS[0] + '?view=setup',
+    GEMINI_REDIRECTS[0].replace('/r/', '/other/'),
+    GEMINI_REDIRECTS[0].replace('googleusercontent.com', 'googleusercontent.com.example'),
+    GEMINI_REDIRECTS[0].replace('https://', 'http://'),
     LOOPBACK_REDIRECT + '?%69ss=other',
 ])
 def test_agent_registration_rejects_unlisted_callback_or_reserved_issuer(agent_oauth_api, redirect):
-    client, _ = agent_oauth_api
+    _, client, _ = agent_oauth_api
     result = client.post('/oauth/register', json={'redirect_uris': [redirect]})
     assert result.status_code == 400, result.text
-    assert result.json()['error']['code'] == 'INVALID_REDIRECT'
+    assert result.json()['error'] == 'invalid_redirect_uri'
+
+
+def test_gemini_callback_default_can_be_disabled_and_an_exact_url_explicitly_allowed(monkeypatch, request):
+    monkeypatch.delenv('OAUTH_REDIRECT_HOSTS', raising=False)
+    monkeypatch.setenv('OAUTH_ALLOW_GEMINI_REDIRECTS', 'false')
+    monkeypatch.setenv('OAUTH_REDIRECT_URIS', GEMINI_REDIRECTS[0])
+    _, client, _ = request.getfixturevalue('api')
+    registration = {'token_endpoint_auth_method': 'client_secret_post'}
+    assert client.post('/oauth/register', json={**registration, 'redirect_uris': GEMINI_REDIRECTS}).status_code == 400
+    assert client.post('/oauth/register', json={**registration, 'redirect_uris': GEMINI_REDIRECTS[:1]}).status_code == 201
+
+
+def test_client_secret_schema_upgrade_preserves_existing_public_registration(tmp_path):
+    directory = tmp_path / 'hub'
+    Store(directory).close()
+    with sqlite3.connect(directory / 'hub.sqlite3') as db:
+        db.execute('ALTER TABLE oauth_clients DROP COLUMN secret_hash')
+        db.execute('INSERT INTO oauth_clients VALUES (?,?,?,?)', ('existing', 'Local client', json.dumps([LOOPBACK_REDIRECT]), 1))
+    store = Store(directory)
+    try:
+        assert store.one('SELECT * FROM oauth_clients WHERE id=?', ('existing',)) == {
+            'id': 'existing', 'name': 'Local client', 'redirects': json.dumps([LOOPBACK_REDIRECT]),
+            'created': 1, 'secret_hash': None,
+        }
+    finally:
+        store.close()
 
 
 def metadata_response(client, path, **kwargs):

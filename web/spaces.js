@@ -364,7 +364,7 @@ window.CodePierSpaces = (() => {
               button('copy-mcp-url', '复制 MCP 地址') +
               '</div>' +
               '<div id="workspace-mcp-oauth-setup"><p class="form-note">在客户端添加此地址并选择 OAuth / 动态客户端注册（DCR）。登录后选择工作空间和 Profile。</p>' +
-              '<p class="form-note">Gemini Apps 需要公开 HTTPS 地址。请在 Hub 的 <code>OAUTH_REDIRECT_URIS</code> 中添加 Google 提供的完整回调地址。Gemini CLI 可使用 <code>/mcp auth</code>。</p></div>' +
+              '<p class="form-note">Gemini Apps：在「已连接的应用」添加自定义应用，粘贴公开 HTTPS 地址。Hub 默认支持 Google 生成的回调地址。Gemini CLI 可使用 <code>/mcp auth</code>。</p></div>' +
               '<div id="workspace-mcp-token-setup" hidden><p class="form-note">创建令牌后，将它作为客户端的 Bearer 凭据。</p>' +
               button('new-connections', '创建访问令牌') +
               '</div>' +

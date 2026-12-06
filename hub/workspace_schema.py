@@ -59,6 +59,8 @@ def initialize(db):
         from hub.vps_model_upgrade import upgrade
         upgrade(db)
         require_current_model(db, tables)
+        if 'secret_hash' not in {row[1] for row in db.execute('PRAGMA table_info(oauth_clients)')}:
+            db.execute('ALTER TABLE oauth_clients ADD COLUMN secret_hash TEXT')
         return
     statement = ''
     for line in SCHEMA.splitlines(keepends=True):
