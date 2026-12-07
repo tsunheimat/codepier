@@ -20,12 +20,14 @@ CORE_ACTIONS = {
         'dashboard': 'workspace_status', 'worktree_create': 'worktrees_create',
         'worktree_list': 'worktrees_list', 'worktree_remove': 'worktrees_remove',
         'lsp_status': 'lsp_status', 'tests': 'project_tests_list',
+        'map': 'project_knowledge_query', 'map_build': 'project_knowledge_build',
     },
     'read': {
+        'batch': 'fs_read_many', 'map': 'project_knowledge_query',
         'changes': 'show_changes', 'artifact': 'artifacts_get', 'artifacts': 'artifacts_list',
         'history': 'history_list', 'symbols': 'code_symbols', 'lsp': 'lsp_query',
     },
-    'write': {'import': 'download_artifact', 'artifact': 'artifacts_register'},
+    'write': {'import': 'download_artifact', 'artifact': 'artifacts_register', 'stage_vps': 'vps_artifact_stage'},
     'edit': {'restore': 'history_restore', 'checkpoint': 'project_checkpoint'},
     'process': {
         'agent': 'agent_diagnostics', 'rch_job': 'routed_job_control',
@@ -64,7 +66,7 @@ class Project(ComputerArgs):
 
 
 class Read(Project):
-    operation: Literal['file', 'changes', 'artifact', 'artifacts', 'history', 'symbols', 'lsp'] = 'file'
+    operation: Literal['file', 'batch', 'map', 'changes', 'artifact', 'artifacts', 'history', 'symbols', 'lsp'] = 'file'
     options: dict[str, Any] = Field(default_factory=dict, description='Specialized operation arguments; discover with workspace.help.')
     path: str = Field(default='', max_length=1024)
     offset: int = Field(default=1, ge=1, le=1000000, description='One-based line number.')
@@ -84,7 +86,7 @@ class Mutation(Project):
 
 
 class Write(Mutation):
-    operation: Literal['file', 'import', 'artifact'] = 'file'
+    operation: Literal['file', 'import', 'artifact', 'stage_vps'] = 'file'
     options: dict[str, Any] = Field(default_factory=dict, description='Specialized operation arguments; discover with workspace.help.')
     file: NativeFile | None = Field(default=None, description='Native host attachment, only for operation=import. Keep file at top-level, never inside options. Destination goes in options.path.')
     path: str = Field(default='', max_length=1024)
@@ -173,7 +175,7 @@ class Workspace(ComputerArgs):
     options: dict[str, Any] = Field(default_factory=dict, description='Specialized operation arguments; discover with help.')
     tool: Literal['', 'workspace', 'read', 'write', 'edit', 'exec', 'process', 'vps', 'browser', 'computer'] = ''
     action: str = Field(default='', max_length=80, description='For help: exact operation to describe.')
-    operation: Literal['sources', 'project_create', 'list', 'open', 'skills', 'skill', 'tasks', 'status', 'readiness', 'tree', 'help', 'resolve', 'context', 'dashboard', 'worktree_create', 'worktree_list', 'worktree_remove', 'lsp_status', 'tests'] = 'list'
+    operation: Literal['sources', 'project_create', 'list', 'open', 'skills', 'skill', 'tasks', 'status', 'readiness', 'tree', 'help', 'resolve', 'context', 'dashboard', 'worktree_create', 'worktree_list', 'worktree_remove', 'lsp_status', 'tests', 'map', 'map_build'] = 'list'
     project: str = Field(default='', max_length=100)
     workspace_id: str = Field(default='', pattern=r'^(|[a-f0-9]{32})$')
     path: str = Field(default='.', max_length=1024)
@@ -204,7 +206,8 @@ class Process(ComputerArgs):
     include_trace: bool = False
     include_output: bool = True
     include_result: bool = True
-    output_limit: int = Field(default=8000, ge=0, le=51200)
+    output_limit: int = Field(default=8000, ge=0, le=131072)
+    output_offset: int | None = Field(default=None, ge=0, le=131072)
     after_output_seq: int | None = Field(default=None, ge=0)
 
     @model_validator(mode='after')

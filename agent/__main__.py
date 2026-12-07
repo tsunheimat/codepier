@@ -47,6 +47,8 @@ def parent_stdin_guard(loop, stop):
 
 
 def main():
+    from agent.memory_relief import configure as configure_memory_relief
+    configure_memory_relief()
     # Redirected Windows service logs can use a legacy code page. Logging a
     # localized status line must never tear down an authenticated connection.
     for stream in (sys.stdout, sys.stderr):

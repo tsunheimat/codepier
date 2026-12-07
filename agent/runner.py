@@ -19,6 +19,8 @@ import websockets
 from agent.filesystem import FileEngine
 from agent.core_files import CoreFiles
 from agent.resource_queue import Claim, ResourceQueue, claims_for, canonical_path, PATH_READ_TOOLS
+from agent.send_priority import PrioritySendLock, is_bulk
+from agent.memory_relief import MemoryRelief
 from shared.core_contracts import CORE_REMOTE
 from agent.journal import Journal
 from agent.telemetry import AgentTelemetry
@@ -73,7 +75,8 @@ class Agent:
             raise
         self.socket = None
         self.channel = None
-        self.send_lock = asyncio.Lock()
+        self.send_lock = PrioritySendLock()
+        self.memory_relief = MemoryRelief()
         self.jobs: dict[str, asyncio.Task] = {}
         self.processes: dict[str, asyncio.subprocess.Process] = {}
         self.cancelled: set[str] = set()
@@ -115,7 +118,7 @@ class Agent:
             raise ValueError("Agent 配置嵌套过深") from exc
 
     async def send(self, body: dict):
-        async with self.send_lock:
+        async with self.send_lock.hold(is_bulk(body)):
             socket, channel = self.socket, self.channel
             if not socket or not channel:
                 return False
@@ -178,6 +181,7 @@ class Agent:
                                  "build": self.build.describe(), "management": self.lifecycle.describe(),
                                  "device_actions": self.lifecycle.actions()})
                 await self.report_outbox()
+                self.memory_relief.observe(idle=not self.jobs)
                 await asyncio.sleep(12)
         except Exception:
             # End the reader too, so a failed outbox task cannot silently leave
@@ -581,7 +585,7 @@ class Agent:
                 self.journal.mark_running(id)
                 result = ({"build": self.build.describe(), "running_jobs": len(self.jobs), "telemetry_errors": self.telemetry.errors}
                           if tool == "agent_diagnostics" else execution_info(self.config, project, spec, root))
-            elif tool == 'session' or tool == 'exec' and project.get('_vps_context'):
+            elif tool == 'session' or tool in {'exec', 'vps_artifact_stage', 'vps_tmux_probe'} and project.get('_vps_context'):
                 args = TOOLS[tool].model.model_validate(args).model_dump()
                 self.journal.mark_running(id)
                 await self.send({'type': 'started', 'id': id})
@@ -717,6 +721,13 @@ class Agent:
             return await (execute if tool == 'routed_exec' else control)(self, id, project, args)
         if tool == 'session':
             return await self.execution_sessions.execute(id, project, args)
+        if tool == 'vps_artifact_stage':
+            from agent.vps_artifact_stage import execute_stage
+            return await execute_stage(self, id, project, args)
+        if tool == 'vps_tmux_probe':
+            from agent.ssh_terminal_tmux import probe_remote_tmux
+            probed = await probe_remote_tmux(self, project, timeout_seconds=args['timeout_seconds'])
+            return {**probed, 'target': args['target']}
         if tool == 'exec':
             if args['task']:
                 from shared.contracts import Task

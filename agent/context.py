@@ -5,6 +5,7 @@ import stat
 import time
 from pathlib import PurePosixPath
 
+from agent import git_freshness
 from agent.shell import execution_info
 from shared.util import DevError
 
@@ -120,6 +121,7 @@ def project_context(engine, project, args):
     return {"project": project.get("alias"), "project_root": str(root), "documents": documents, "skills": skills, "codex_skills": codex_skills, "skills_catalog": skills_catalog,
             "root_entries": tree, "tasks": {"enabled": enabled, "items": allowed_tasks, "next": "tasks_list"},
             "execution": execution_info(engine.config, project, spec, root),
+            "git_freshness": git_freshness.freshness(root),
             "truncated": truncated, "remaining_documents": remaining, "warnings": warnings,
             "budget": {"preview_chars": used, "max_chars": args["max_chars"], "max_files": args["max_files"]},
             "scope": "Known root documents, first-level docs and project skill directories only. NOT a full repository scan.",

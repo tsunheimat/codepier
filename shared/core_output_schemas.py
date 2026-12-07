@@ -73,6 +73,7 @@ OPERATION = obj({
     'result': nullable(RESULT), 'error': either(STR, ERROR, NULL),
     'output': STR, 'output_seq': INT, 'output_chars': INT,
     'output_truncated': BOOL, 'output_omitted': BOOL, 'output_unchanged': BOOL,
+    'output_range': nullable(OBJ), 'output_original_sha256': STR, 'output_next': nullable(OBJ),
     'result_omitted': BOOL, 'execution': OBJ, 'current': OBJ,
     'events': array(OBJ), 'next_after_event_id': nullable(INT),
 })
@@ -207,7 +208,8 @@ def build_core_output_schemas(legacy, *, include_queries=False):
         *variants('projects_resolve', 'open_workspace', 'project_context',
                   'skills_list', 'skills_read', 'tasks_list', 'execution_info',
                   'readiness_get', 'fs_tree', 'workspace_status', 'worktrees_create',
-                  'worktrees_list', 'worktrees_remove', 'lsp_status')]
+                  'worktrees_list', 'worktrees_remove', 'lsp_status',
+                  'project_knowledge_query', 'project_knowledge_build')]
 
     # Core text reads use offset/next_offset, unlike the private fs_read tool.
     file_meta = {'operation_id': STR, 'path': STR, 'sha256': STR, 'bytes': INT,
@@ -219,11 +221,12 @@ def build_core_output_schemas(legacy, *, include_queries=False):
     image_file = obj({**file_meta, **MEDIA},
                      ('operation_id', 'path', 'sha256', 'bytes', 'images',
                       'native_is_error', 'truncated', 'next_offset'))
-    read = [text_file, image_file, *variants('show_changes', 'artifacts_get',
+    read = [text_file, image_file, *variants('fs_read_many', 'project_knowledge_query',
+            'show_changes', 'artifacts_get',
             'artifacts_list', 'history_list', 'code_symbols', 'lsp_query')]
     # Import.created is a boolean; registered artifact.created is a timestamp.
     # Both must be declared before factoring shared fields across the facade.
-    write = [*variants('fs_write', 'download_artifact'),
+    write = [*variants('fs_write', 'download_artifact', 'vps_artifact_stage'),
              copy('artifacts_register', fields={'created': NUM, 'expires': NUM})]
     patch = copy('apply_patch', fields={
         'files': array(FILE_DIFF), 'patch_id': STR, 'added_lines': INT,
@@ -301,7 +304,7 @@ def build_core_output_schemas(legacy, *, include_queries=False):
         result['project_query'] = union([project_list, help_index, help_detail, *variants(
             'fs_tree', 'skills_list', 'skills_read',
             'open_workspace', 'tasks_list', 'execution_info', 'readiness_get',
-            'workspace_status')])
+            'workspace_status', 'project_knowledge_query')])
         result['task_query'] = union([process[0], *variants(
             'diagnostics_get', 'activity_list')])
     return {name: factor(schema) for name, schema in result.items()}

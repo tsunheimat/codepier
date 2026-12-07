@@ -21,6 +21,7 @@ class Store:
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         os.chmod(self.directory, 0o700)
+        os.environ.setdefault("SQLITE_TMPDIR", os.getenv("HUB_STATE_DIR") or str(self.directory))
         connection = sqlite3.connect(self.directory / "hub.sqlite3", check_same_thread=False, timeout=30)
         connection.row_factory = sqlite3.Row
         self.lock = OwnedRLock()

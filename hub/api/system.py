@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 from fastapi import APIRouter
 from hub.db_worker import database_endpoint
 from hub.api.context import HubContext
@@ -21,6 +22,33 @@ def make_system_router(context: HubContext):
     store, runtime, auth = context.store, context.runtime, context.auth
     config, maintenance = context.config, context.maintenance
     public_url, BASE = context.public_url, context.base
+
+    probe = None
+
+    def live() -> bool:
+        return bool(not runtime.stopping and runtime.worker is not None and not runtime.worker.done())
+
+    @router.get("/livez")
+    async def liveness():
+        ok = live()
+        return JSONResponse({"status": "ok" if ok else "unavailable", "version": VERSION}, status_code=200 if ok else 503)
+
+    async def _db_probe() -> bool:
+        try:
+            return bool(await store.run(store.one, "SELECT 1 AS ok"))
+        except (sqlite3.Error, RuntimeError, DevError):
+            return False
+
+    @router.get("/readyz")
+    async def readiness():
+        nonlocal probe
+        if maintenance.active() or not live():
+            return JSONResponse({"status": "unavailable", "version": VERSION}, status_code=503)
+        if probe is None or probe.done():
+            probe = asyncio.create_task(_db_probe())
+        done, _ = await asyncio.wait((probe,), timeout=0.75)
+        ok = bool(done and next(iter(done)).result() and live() and not maintenance.active())
+        return JSONResponse({"status": "ok" if ok else "unavailable", "version": VERSION}, status_code=200 if ok else 503)
 
     @router.get("/healthz")
     @database_endpoint(store)

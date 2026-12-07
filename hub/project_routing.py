@@ -22,7 +22,7 @@ GIT_TOOLS=frozenset({'git_status','git_diff','git_log','worktrees_create','workt
 def family_for(tool,args):
     if tool=='routed_job_control':
         return 'test'
-    if tool in {'exec','routed_exec','session'}:
+    if tool in {'exec','routed_exec','session','vps_artifact_stage','vps_tmux_probe'}:
         return 'ssh' if args.get('target','agent')!='agent' else args.get('action','shell')
     if tool in GIT_TOOLS:
         return 'git'
@@ -139,9 +139,12 @@ class ProjectRouting:
             self.runtime.execution_sessions.validate(caller,project)
             return project,name,args
         if args.get('target','agent')!='agent':
-            selected=self.runtime.vps.execution_project(args,caller)
+            vps_args = {**args, 'project': ''} if name in {'vps_artifact_stage', 'vps_tmux_probe'} else args
+            selected=self.runtime.vps.execution_project(vps_args,caller)
             if project.get('_session_context'):
                 selected['_session_context']=project['_session_context']
+            if project.get('_stage_artifact'):
+                selected['_stage_artifact']=project['_stage_artifact']
             return selected,name,args
         if not project.get('id'):
             return project,name,args

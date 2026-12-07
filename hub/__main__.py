@@ -72,6 +72,7 @@ def main():
     rekey.add_argument("--resume", action="store_true", help="继续已记录的密钥轮换，不创建新的轮换")
     args = parser.parse_args()
     os.environ["HUB_DATA_DIR"] = str(Path(args.data_dir).expanduser().resolve())
+    os.environ.setdefault("SQLITE_TMPDIR", os.getenv("HUB_STATE_DIR") or os.environ["HUB_DATA_DIR"])
     if args.command == "run":
         if not 1 <= args.port <= 65535:
             parser.error("端口范围应为 1–65535")

@@ -13,6 +13,7 @@ import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
 from shared.crypto import digest
+from shared.file_publish import publish_new_file
 from shared.util import DevError, fsync_directory
 from agent.journal import Journal
 
@@ -61,6 +62,75 @@ def relative_path(value: str, allow_dot: bool = True) -> str:
 
 def within(path: Path, root: Path):
     return path == root or root in path.parents
+
+
+def scan_ignored(relative: str) -> bool:
+    parts = PurePosixPath(relative).parts
+    return any(part.lower() in CHECKPOINT_ARTIFACTS or part.lower() in IGNORED_DIRS for part in parts)
+
+
+def _gitignore_regex(pattern: str) -> tuple[re.Pattern[str], bool]:
+    dir_only = pattern.endswith("/")
+    if dir_only:
+        pattern = pattern.rstrip("/")
+    anchored = "/" in pattern
+    pattern = pattern.lstrip("/")
+    out = ["^" if anchored else "(?:^|/)"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if pattern[i : i + 3] == "**/":
+            out.append("(?:.+/)?")
+            i += 3
+        elif pattern[i : i + 3] == "/**":
+            out.append("(?:/.*)?")
+            i += 3
+        elif pattern[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif ch == "*":
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("(?:/.*)?$" if dir_only else "(?:$|/.*$)")
+    return re.compile("".join(out)), dir_only
+
+
+def compile_gitignore(text: str):
+    rules: list[tuple[bool, re.Pattern[str], bool]] = []
+    for raw_line in text.splitlines()[:4096]:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:].strip()
+        if not line:
+            continue
+        try:
+            regex, dir_only = _gitignore_regex(line)
+            rules.append((negated, regex, dir_only))
+        except re.error:
+            continue
+
+    def matches(rel: str, is_dir: bool = False) -> bool:
+        ignored = False
+        for negated, regex, dir_only in rules:
+            if dir_only and not is_dir and "/" not in rel:
+                continue
+            if regex.search(rel):
+                if dir_only and not is_dir and regex.pattern.endswith("(?:$|/.*$)"):
+                    pass
+                ignored = not negated
+        return ignored
+
+    return matches
 
 
 class FileEngine:
@@ -166,7 +236,21 @@ class FileEngine:
         except OSError as exc:
             raise DevError("DURABILITY_UNCONFIRMED", "文件系统已改变，但目录落盘失败；请先核查当前文件和备份，勿盲目重试", 500) from exc
 
-    def read_bytes(self, path: Path, missing: bool = False, *, max_bytes: int = MAX_FILE) -> bytes | None:
+    def agent_private(self, path: Path) -> bool:
+        try:
+            resolved = path.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return True
+        if resolved == self.config_path or within(resolved, self.journal.directory):
+            return True
+        policy = self.config.get("builtin_root_policy")
+        if policy is not None:
+            private = [Path(v) for v in policy["protected_paths"]]
+            if any(within(resolved, p) or within(resolved, p.resolve(strict=False)) for p in private):
+                return True
+        return False
+
+    def read_bytes(self, path: Path, missing: bool = False, *, max_bytes: int = MAX_FILE, verify_path: bool = False) -> bytes | None:
         self._builtin_access(path)
         try:
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -345,10 +429,21 @@ class FileEngine:
         start = self.path(root, args["path"])
         if not start.is_dir():
             raise DevError("NOT_DIRECTORY", "目录不存在", 404)
+        exclude = None
+        if not args.get("include_ignored", False):
+            gi = root / ".gitignore"
+            try:
+                if gi.is_file() and not gi.is_symlink():
+                    gi_bytes = self.read_bytes(gi, True, max_bytes=65536)
+                    if gi_bytes:
+                        matcher = compile_gitignore(gi_bytes.decode("utf-8", errors="replace"))
+                        exclude = lambda rel: matcher(rel, (root / rel).is_dir())
+            except (DevError, OSError):
+                exclude = None
         rows, more = [], False
         scan_error = None
         try:
-            for i, (p, rel, st) in enumerate(self.walk(root, start, args["depth"], deadline=time.monotonic() + 8)):
+            for i, (p, rel, st) in enumerate(self.walk(root, start, args["depth"], exclude=exclude, deadline=time.monotonic() + 8)):
                 if i < args["offset"]:
                     continue
                 if len(rows) >= args["limit"]:
@@ -362,7 +457,7 @@ class FileEngine:
             more, scan_error = True, exc.code
         return {"entries": rows, "truncated": more, "next_offset": args["offset"] + len(rows) if more and rows else None,
                 "scan_error": scan_error,
-                "exclusions": "Credentials, .git, dependencies, Agent state, links and unsupported non-UTF-8 or non-portable filenames are excluded."}
+                "exclusions": "Credentials, .git, .gitignore matches (unless include_ignored=true), dependencies, Agent state, links and unsupported non-UTF-8 or non-portable filenames are excluded."}
 
     def read(self, project, args):
         root, _ = self.root(project)
@@ -494,8 +589,8 @@ class FileEngine:
                     raise DevError("SHA_CONFLICT", "写入临时文件期间本机文件已改变，未覆盖", 409)
                 if before is None:
                     try:
-                        # Atomic, no-clobber publication of a new file (same filesystem).
-                        os.link(tmp, p)
+                        # Atomic, no-clobber publication (hard link, or native exclusive rename on SMB/NAS).
+                        publish_new_file(tmp, p)
                     except FileExistsError as exc:
                         raise DevError("SHA_CONFLICT", "本机刚创建了同名文件，未覆盖", 409) from exc
                 else:
@@ -559,22 +654,22 @@ class FileEngine:
             self.path(root, args["destination"], False)
             if digest(self.read_bytes(src)) != args["expected_sha256"]:
                 raise DevError("SHA_CONFLICT", "移动期间源文件改变，未删除源文件", 409)
+            staged_identity = (os.stat(tmp).st_dev, os.stat(tmp).st_ino)
             try:
-                os.link(tmp, dest)
+                publication = publish_new_file(tmp, dest)
             except FileExistsError as exc:
                 raise DevError("DESTINATION_EXISTS", "本机刚创建了目标文件，未覆盖", 409) from exc
+            expected_identity = publication.identity or staged_identity
             # Persist the destination name before removing the source, including
             # when a move crosses two directories on the same volume.
             self.sync_directory(dest.parent)
             def destination_unchanged():
-                staged_stat = os.stat(tmp)
                 try:
                     destination_stat = dest.lstat()
-                    if ((staged_stat.st_dev, staged_stat.st_ino) !=
-                            (destination_stat.st_dev, destination_stat.st_ino)):
+                    if (destination_stat.st_dev, destination_stat.st_ino) != expected_identity:
                         return False
-                    # tmp and dest intentionally share this staging inode.
-                    with open(tmp, "rb") as staged:
+                    check_path = tmp if publication.source_retained and os.path.exists(tmp) else dest
+                    with open(check_path, "rb") as staged:
                         return staged.read(MAX_FILE + 1) == before
                 except FileNotFoundError:
                     return False
@@ -679,13 +774,23 @@ class FileEngine:
         if tool == "project_context":
             from agent.context import project_context
             return project_context(self, project, args)
+        if tool in {"project_knowledge_build", "project_knowledge_query"}:
+            from agent.project_knowledge import build as build_knowledge, query as query_knowledge
+            return (build_knowledge if tool == "project_knowledge_build" else query_knowledge)(self, project, args)
         if tool == "fs_tree": return self.tree(project, args)
         if tool == "fs_read": return self.read(project, args)
         if tool == "fs_read_many":
             items, used = [], 0
-            for index, path in enumerate(args["paths"]):
+            specs = (
+                [{"path": it["path"], "start_line": it.get("offset", 1), "max_lines": it.get("limit", args.get("max_lines", 200))} for it in args["items"]]
+                if args.get("items")
+                else [{"path": p, "start_line": 1, "max_lines": args.get("max_lines", 200)} for p in args["paths"]]
+            )
+            all_paths = [s["path"] for s in specs]
+            for index, spec in enumerate(specs):
+                path = spec["path"]
                 try:
-                    item = {"ok": True, **self.read(project, {"path": path, "max_lines": args["max_lines"]})}
+                    item = {"ok": True, **self.read(project, spec)}
                 except (DevError, OSError) as exc:
                     item = {"ok": False, "path": path, "error": str(exc)}
                 size = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
@@ -694,7 +799,7 @@ class FileEngine:
                             "message": "该文件的 JSON 编码超出批量预算；请使用 fs_read 单独读取。"}
                     size = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
                 if items and used + size > 2 * MAX_FILE - 4096:
-                    return {"files": items, "truncated": True, "remaining_paths": args["paths"][index:],
+                    return {"files": items, "truncated": True, "remaining_paths": all_paths[index:],
                             "note": "批量返回达到 2 MiB 预算，请继续读取 remaining_paths；未读取的文件不算已扫描。"}
                 items.append(item)
                 used += size

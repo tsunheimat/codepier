@@ -25,7 +25,8 @@ JOURNAL_FILE = "rekey.json"
 CIPHER_COLUMNS = (("devices", "secret"), ("operations", "payload"),
                   ("oidc_providers", "client_secret"), ("external_identities", "upstream_tokens"),
                   ("oidc_transactions", "verifier"), ("gateway_secrets", "secret"), ("gateway_accounts", "secret"),
-                  ("gateway_calls", "result"), ("oauth_refresh_receipts", "response"))
+                  ("gateway_calls", "result"), ("oauth_refresh_receipts", "response"),
+                  ("operations", "sealed_output"), ("operation_output_tails", "sealed_output"))
 
 
 def key_id(key: bytes) -> str:

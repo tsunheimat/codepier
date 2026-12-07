@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -23,6 +24,7 @@ from hub.access_profiles import effective_grant
 from hub.runtime import Runtime
 from shared.crypto import digest, token
 from shared.util import DevError, valid_json_value
+from shared.mcp_protocol import DEFAULT_OAUTH_REDIRECT_HOSTS
 from shared.workspace_contracts import WORKSPACE_SCOPE
 from hub import iam
 
@@ -30,6 +32,8 @@ from hub import iam
 # One OAuth delegation scope; resource actions are selected in workspace Profiles.
 OAUTH_SCOPES = [WORKSPACE_SCOPE]
 CLIENT_AUTH_METHODS = ["none", "client_secret_post"]
+DCR_CLIENT_LIMIT = 4096
+LOGGER = logging.getLogger("uvicorn.error")
 GEMINI_REDIRECT = re.compile(
     r"https://oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com/[ar]/[A-Za-z0-9_-][A-Za-z0-9._~-]*"
 )
@@ -41,7 +45,7 @@ class OAuth:
         self.public_url = public_url
         self.auth.resource = self.resource
         self.store.oauth_resource = self.resource
-        self.redirect_hosts = {host.lower() for host in env_csv("OAUTH_REDIRECT_HOSTS", "chatgpt.com,chat.openai.com,platform.openai.com,localhost,127.0.0.1,::1")}
+        self.redirect_hosts = {host.lower() for host in env_csv("OAUTH_REDIRECT_HOSTS", DEFAULT_OAUTH_REDIRECT_HOSTS)}
         self.redirect_uris = frozenset(env_csv("OAUTH_REDIRECT_URIS"))
         self.allow_gemini_redirects = env_bool("OAUTH_ALLOW_GEMINI_REDIRECTS", True)
         self.router = APIRouter()
@@ -92,14 +96,18 @@ class OAuth:
             return True
         return hmac.compare_digest(client['secret_hash'], digest(form.get('client_secret', '')))
 
-    def auth_request(self, params):
+    def auth_request(self, params, *, validate_only: bool = False):
         client_id = params.get("client_id", "")
         client = self.store.one("SELECT * FROM oauth_clients WHERE id=?", (client_id,))
         if not client:
             raise DevError("INVALID_CLIENT", "未知 OAuth 客户端")
-        redirect = params.get("redirect_uri", "")
+        redirect = params.get("redirect_uri")
+        if not isinstance(redirect, str) or not redirect:
+            raise DevError("INVALID_REDIRECT", "缺少回调地址 redirect_uri；请从原客户端重新发起连接")
+        if any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "\\#*" for c in redirect):
+            raise DevError("INVALID_REDIRECT", "回调地址格式损坏（含空白、控制字符或非法分隔符）；请从原客户端重新发起连接")
         if redirect not in json.loads(client["redirects"]):
-            raise DevError("INVALID_REDIRECT", "回调地址与客户端登记地址不一致")
+            raise DevError("INVALID_REDIRECT", "回调地址与客户端登记地址不一致；请从原客户端重新发起连接")
         self.validate_redirect(redirect)
         if params.get("response_type") != "code":
             raise DevError("UNSUPPORTED_RESPONSE_TYPE", "仅支持授权码流程")
@@ -115,10 +123,28 @@ class OAuth:
         state = params.get("state", "")
         if len(state) > 2048:
             raise DevError("INVALID_STATE", "state 过长")
+        if validate_only:
+            return None
         id = token(24)
         self.store.execute("INSERT INTO oauth_requests(id,client_id,redirect_uri,challenge,state,scopes,resource,expires,used) VALUES (?,?,?,?,?,?,?,?,0)",
              (id, client_id, redirect, challenge, state, json.dumps(sorted(set(scopes))), resource, time.time() + 600))
         return id
+
+    def recover_authorization_link(self, params: dict) -> str | None:
+        """Restart one observed damaged Antigravity callback link on-origin; never authorize it directly."""
+        broken = "h ttps://antigravity.google/oauth-callback"
+        canonical = "https://antigravity.google/oauth-callback"
+        if params.get("redirect_uri") != broken:
+            return None
+        supported = {"client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "resource", "scope", "state"}
+        if set(params) - supported:
+            return None
+        client = self.store.one("SELECT redirects FROM oauth_clients WHERE id=?", (params.get("client_id", ""),))
+        if not client or json.loads(client["redirects"]) != [canonical]:
+            return None
+        corrected = {**params, "redirect_uri": canonical}
+        self.auth_request(corrected, validate_only=True)
+        return "/oauth/authorize?" + urlencode(corrected)
 
     def get_request(self, id):
         row = self.store.one("SELECT r.*,c.name AS client_name FROM oauth_requests r JOIN oauth_clients c ON c.id=r.client_id WHERE r.id=? AND r.used=0 AND r.expires>?", (id, time.time()))
@@ -309,6 +335,8 @@ class OAuth:
                     if not isinstance(redirect, str) or len(redirect) > 2048:
                         raise DevError("INVALID_REDIRECT", "无效回调地址")
                     self.validate_redirect(redirect)
+                if self.store.one("SELECT count(*) AS n FROM oauth_clients")["n"] >= DCR_CLIENT_LIMIT:
+                    raise DevError("DCR_LIMIT_REACHED", "动态客户端登记数量已达上限", 429)
                 method = body.get("token_endpoint_auth_method", "none")
                 if method not in CLIENT_AUTH_METHODS:
                     raise DevError("INVALID_CLIENT_METADATA", "Use token_endpoint_auth_method=none or client_secret_post")
@@ -339,6 +367,9 @@ class OAuth:
             params = dict(request.query_params)
             if len(request.query_params.multi_items()) != len(params):
                 raise DevError("INVALID_REQUEST", "授权参数不能重复")
+            recovered = self.recover_authorization_link(params)
+            if recovered is not None:
+                return RedirectResponse(recovered, status_code=303)
             id = self.auth_request(params)
             return RedirectResponse("/?authorize=" + id, status_code=303)
 
@@ -432,19 +463,39 @@ class OAuth:
                         return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
                     return JSONResponse(result, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
-                return await self.store.run(exchange_form)
+                flow = str(form.get("grant_type", "unknown"))[:32]
+                response = await self.store.run(exchange_form)
             except DevError as exc:
-                return JSONResponse({"error": "invalid_grant" if exc.code == "INVALID_TOKEN" else "invalid_request", "error_description": exc.message}, status_code=400 if exc.code == "INVALID_TOKEN" else exc.status)
+                flow = "error"
+                response = JSONResponse({"error": "invalid_grant" if exc.code == "INVALID_TOKEN" else "invalid_request", "error_description": exc.message}, status_code=400 if exc.code == "INVALID_TOKEN" else exc.status)
+            except Exception:
+                LOGGER.info("oauth.token outcome=exchange_exception")
+                raise
+            outcome = "ok" if response.status_code == 200 else "rejected"
+            LOGGER.info("oauth.token flow=%s status=%s outcome=%s", flow, response.status_code, outcome)
+            return response
 
         @router.post("/oauth/revoke")
         async def revoke(request: Request):
             await self.store.run(self.throttle, request)
             form = await self.form(request)
             def finish():
-                if not self.client_secret_matches(form):
+                supplied_client_id = form.get("client_id")
+                if supplied_client_id is not None and not self.client_secret_matches(form):
                     return JSONResponse({"error": "invalid_client"}, status_code=400)
-                row = self.store.one("SELECT t.grant_id,g.client_id FROM tokens t JOIN grants g ON g.id=t.grant_id WHERE t.hash=?", (digest(form.get("token", "")),))
-                if row and row["client_id"] == form.get("client_id"):
+                row = self.store.one(
+                    "SELECT t.grant_id, g.client_id, c.secret_hash FROM tokens t "
+                    "JOIN grants g ON g.id=t.grant_id "
+                    "LEFT JOIN oauth_clients c ON c.id=g.client_id "
+                    "WHERE t.hash=?",
+                    (digest(form.get("token", "")),),
+                )
+                if row:
+                    if row["secret_hash"] is not None:
+                        if supplied_client_id != row["client_id"] or not self.client_secret_matches(form):
+                            return JSONResponse({"error": "invalid_client"}, status_code=400)
+                    elif supplied_client_id is not None and supplied_client_id != row["client_id"]:
+                        return JSONResponse({})
                     self.store.execute("UPDATE grants SET revoked=1 WHERE id=?", (row["grant_id"],))
                     self.store.audit("oauth:" + str(row["client_id"]), "oauth.revoke", row["grant_id"], target_kind="grant")
                 return JSONResponse({})

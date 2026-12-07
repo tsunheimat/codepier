@@ -74,7 +74,7 @@ class SSHBackend:
     def __init__(self, agent):
         self.agent = agent
 
-    def plan(self, project, args, *, session=False, tty=False):
+    def plan(self, project, args, *, session=False, tty=False, remote_exec: str | None = None):
         target = target_config(self.agent.config, project)
         # Opening a retained shell is not a 3600-second command. The manager
         # bounds connection setup and applies the command ceiling per session.exec.
@@ -83,7 +83,9 @@ class SSHBackend:
         shell = target['shell']
         if session and args.get('shell') is not None and args['shell'] != shell:
             raise DevError('SSH_SHELL_MISMATCH', 'Use the shell configured for this saved SSH target', 409)
-        if session:
+        if remote_exec is not None:
+            script = remote_script(args, remote_exec)
+        elif session:
             script = remote_script(args, 'exec ' + shell + (' -i' if tty else ' -s'))
         else:
             script = remote_script(args, args['command'])

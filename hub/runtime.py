@@ -104,6 +104,9 @@ class Runtime:
         self.workspace_resources = WorkspaceResources(self)
         from hub.execution_sessions import ExecutionSessions
         self.execution_sessions = ExecutionSessions(self)
+        from hub.operation_output import OperationOutput, output_window
+        self.operation_output = OperationOutput(store)
+        self._output_window = output_window
         self.builtin_agent = None
         self._loop = None
         try:
@@ -400,16 +403,25 @@ class Runtime:
         else:
             result.pop("result", None)
             result["result_omitted"] = True
-        output = row["output"] or ""
+        output = self.operation_output.read_text(row)
+        output_offset = options.get("output_offset")
         result["output_chars"] = len(output)
         if include_output:
-            result["output"] = output[-limit:] if limit else ""
-            result["output_truncated"] = len(output) > limit
+            sliced, start = self._output_window(output, limit, output_offset)
+            result["output"] = sliced
+            truncated = start > 0 or (start + len(sliced)) < len(output)
+            result["output_truncated"] = truncated
+            if output_offset is not None or truncated:
+                import hashlib
+                result["output_range"] = {"start": start, "end": start + len(sliced), "total_chars": len(output)}
+                result["output_original_sha256"] = hashlib.sha256(output.encode("utf-8")).hexdigest()
+                if start + len(sliced) < len(output):
+                    result["output_next"] = {"output_offset": start + len(sliced), "output_limit": limit}
         else:
             result.pop("output", None)
             result["output_omitted"] = True
             result["output_unchanged"] = unchanged
-        for key in ("fingerprint", "idem", "payload", "journal_id"):
+        for key in ("fingerprint", "idem", "payload", "journal_id", "sealed_output", "terminal_output_chars"):
             result.pop(key, None)
         result["operation_id"] = id
         result["pending"] = row["state"] in ACTIVE or row["state"] == "unknown"
@@ -536,7 +548,7 @@ class Runtime:
             pass
         else:
             self.authorize(principal,'read')
-            if args.get('project') and not (name in {'exec','session'} and args.get('target','agent')!='agent'):
+            if args.get('project') and not (name in {'exec','session','vps_artifact_stage','vps_tmux_probe'} and args.get('target','agent')!='agent'):
                 scoped_project=self.project(args['project'],principal)
                 self.authorize(principal,tool.scope,project_id=scoped_project['id'])
         from shared.integration_contracts import ADMIN_TOOLS, REMOTE_TOOLS as INTEGRATION_REMOTE_TOOLS
@@ -584,8 +596,20 @@ class Runtime:
         elif name == "operations_cancel":
             return DeferredCall("cancel", args)
         else:
-            if name=='exec' and args.get('target','agent')!='agent':
-                project=self.vps.execution_project(args,principal)
+            if name == 'vps_artifact_stage':
+                artifact_row, _ = self.artifacts.row(args['artifact_id'], principal)
+                project = self.vps.execution_project({**args, 'project': ''}, principal)
+                if artifact_row['device_id'] != project['device_id']:
+                    raise DevError('VPS_STAGE_CROSS_RUNNER', 'Artifact snapshot resides on a different Runner than the saved VPS connection', 409)
+                project['_stage_artifact'] = {
+                    'artifact_id': artifact_row['id'],
+                    'sha256': artifact_row['sha256'],
+                    'bytes': artifact_row['bytes'],
+                    'name': artifact_row['name'],
+                    'root': artifact_row['root'],
+                }
+            elif name in {'exec', 'vps_tmux_probe'} and args.get('target','agent')!='agent':
+                project=self.vps.execution_project({**args, 'project': ''} if name == 'vps_tmux_probe' else args,principal)
             else:
                 pinned=None
                 if name=='routed_job_control':
@@ -635,8 +659,8 @@ class Runtime:
             return {"operation_id": id, "state": op["state"], "cancel_requested": False}
         if op["tool"] in DEVICE_ACTIONS:
             raise DevError("NOT_CANCELLABLE", "Agent 生命周期操作不能在准备或交接过程中取消；请等待结果后再处理", 409)
-        cancellable_reads = {'read', 'fs_tree', 'fs_read', 'fs_read_many', 'fs_search', 'project_context'}
-        if op["tool"] not in PROCESS_TOOLS | cancellable_reads and op["attempts"]:
+        cancellable_reads = {'read', 'fs_tree', 'fs_read', 'fs_read_many', 'fs_search', 'project_context', 'project_knowledge_query', 'vps_tmux_probe'}
+        if op["tool"] not in PROCESS_TOOLS | cancellable_reads | {'vps_artifact_stage'} and op["attempts"]:
             raise DevError("NOT_CANCELLABLE", "已投递的文件操作不能中途撤销；可在完成后使用备份恢复")
         # The Agent atomically cancels accepted jobs still waiting for resources.
         # A read already executing may instead finish; never claim it was stopped
@@ -774,7 +798,7 @@ class Runtime:
             self.authorize(principal,TOOLS[name].scope,project_id=project['id'])
         else:
             raise DevError('RESOURCE_CONTEXT_REQUIRED','Operations require an explicit workspace resource or trusted inventory intent',403)
-        snapshot = {k: project[k] for k in ("id", "alias", "root", "mode", "allow_tasks", "_route_context", "_execution_plan", "_source_boundary", "_validation_context", "_source_context", "_vps_context", "_session_context") if k in project}
+        snapshot = {k: project[k] for k in ("id", "alias", "root", "mode", "allow_tasks", "_route_context", "_execution_plan", "_source_boundary", "_validation_context", "_source_context", "_vps_context", "_session_context", "_stage_artifact") if k in project}
         if (project.get('_source_boundary') or project.get('_vps_context') or project.get('_session_context')) and self.online(project['device_id']):
             self.routing.require_protocol(self.connections.get(project["device_id"]))
         if name in {"open_workspace", "show_changes", "apply_patch", "edit"}:
@@ -786,7 +810,7 @@ class Runtime:
             snapshot["_computer_admin"] = principal.admin
         fingerprint = digest(json.dumps({"tool": name, "args": args, "project": snapshot, "device": project["device_id"]}, sort_keys=True, ensure_ascii=False))
         resources = [{'type': 'project', 'id': project['id']}] if project.get('id') else []
-        if name == 'exec' and args.get('target', '').startswith('vps:'):
+        if name in {'exec', 'vps_artifact_stage', 'vps_tmux_probe'} and args.get('target', '').startswith('vps:'):
             resources.append({'type': 'vps', 'id': args['target'][4:]})
         with self.store.lock:
             old = self.store.one("SELECT * FROM operations WHERE space_id IS ? AND actor=? AND idem=?", (principal.space_id, principal.actor, idem)) if idem else None
@@ -1214,11 +1238,16 @@ class Runtime:
             state = "needs_review"
             error = {"message": "Remote execution outcome is unconfirmed; observe the original operation or session, never replay it"}
         self.routing.complete_control(op, data)
-        output = str(data.get("output", op.get("output", "")))[-131072:]
-        changed = self.store.execute("UPDATE operations SET state=?,result=?,error=?,output=?,updated=?,output_seq=output_seq+?,payload=NULL,transport_error=NULL WHERE id=? AND state NOT IN ('succeeded','failed','cancelled')",
-            (state, encoded, error.get("message"), output, time.time(), int(output != (op.get("output") or "")), op["id"]))
-        if not changed.rowcount:
-            return
+        raw_out = data.get("output") if "output" in data else None
+        final_out, sealed_out, seq_bump = self.operation_output.prepare_terminal(op, raw_out)
+        with self.store.transaction():
+            changed = self.store.db.execute(
+                "UPDATE operations SET state=?,result=?,error=?,output='',sealed_output=?,terminal_output_chars=?,updated=?,output_seq=output_seq+?,payload=NULL,transport_error=NULL WHERE id=? AND state NOT IN ('succeeded','failed','cancelled')",
+                (state, encoded, error.get("message"), sealed_out, len(final_out), time.time(), seq_bump, op["id"]),
+            )
+            if not changed.rowcount:
+                return
+            self.operation_output.cleanup_tail(op["id"])
         # Notify after commit, even if auxiliary auditing subsequently fails.
         self.notify_operation(op["id"])
         self.store.audit(op["actor"], op["tool"], op["id"], state,
@@ -1278,15 +1307,14 @@ class Runtime:
                     self.store.execute("UPDATE operations SET accepted_at=NULL,next_attempt=0,state='queued',attempts=0 WHERE id=?", (id,))
                     self.wake_delivery()
         elif kind == "output" and op["tool"] in PROCESS_TOOLS and op["state"] in ACTIVE | {"unknown", "needs_review"}:
-            if data.get("snapshot"):
-                seq = data.get("seq")
-                if type(seq) is not int or seq <= op["output_seq"]:
-                    return None
-                output = str(data.get("text", ""))[-131072:]
-            else:  # Legacy v1 Agent.
-                seq = op["output_seq"] + 1
-                output = (op["output"] + str(data.get("text", ""))[:8192])[-131072:]
-            self.store.execute("UPDATE operations SET output=?,output_seq=?,updated=? WHERE id=?", (output, seq, time.time(), id))
+            written_seq = self.operation_output.write_live(
+                op,
+                text=str(data.get("text", "")),
+                snapshot=bool(data.get("snapshot")),
+                seq=data.get("seq"),
+            )
+            if written_seq is None:
+                return None
             self.publish("output", {"id": id})
         elif kind == "result":
             result = data.get("result")

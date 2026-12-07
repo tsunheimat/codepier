@@ -211,6 +211,8 @@ async def invoke(runtime, name, raw, principal):
             call = {**options, 'operation_id': identifier}
             if action not in {'cancel', 'trace'}:
                 call.update({k: args[k] for k in ('include_output', 'include_result', 'output_limit', 'after_output_seq')})
+                if args.get('output_offset') is not None:
+                    call['output_offset'] = args['output_offset']
             if action == 'wait':
                 call['wait_seconds'] = args['wait_seconds']
             if action == 'trace' and 'limit' in model.model_fields_set:
