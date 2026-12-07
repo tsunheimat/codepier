@@ -95,6 +95,54 @@ class Auth:
         if request.headers.get("sec-fetch-site") == "cross-site":
             raise DevError("ORIGIN_REJECTED", "不接受跨站面板请求", 403)
 
+    @staticmethod
+    def check_websocket_origin(websocket):
+        from urllib.parse import urlsplit
+        if websocket.headers.get("sec-fetch-site") == "cross-site":
+            raise DevError("ORIGIN_REJECTED", "不接受跨站面板请求", 403)
+        origin = websocket.headers.get("origin")
+        if origin is None:
+            return
+        parsed = urlsplit(origin)
+        scheme = {"ws": "http", "wss": "https"}.get(websocket.url.scheme, websocket.url.scheme)
+        expected = urlsplit(f"{scheme}://{websocket.url.netloc}")
+        def _norm(u):
+            return (
+                u.scheme.lower(),
+                (u.hostname or "").lower(),
+                u.port or (443 if u.scheme.lower() == "https" else 80),
+            )
+        valid = (
+            origin != "null"
+            and parsed.scheme.lower() in {"http", "https"}
+            and bool(parsed.hostname)
+            and not parsed.username
+            and not parsed.password
+            and not parsed.path
+            and not parsed.query
+            and not parsed.fragment
+            and _norm(parsed) == _norm(expected)
+        )
+        if not valid:
+            raise DevError("ORIGIN_REJECTED", "不接受跨站面板请求", 403)
+
+    def panel_websocket(self, websocket):
+        self.check_websocket_origin(websocket)
+        session = self.session(websocket)
+        principal = Principal(
+            "panel:" + session["username"],
+            session["user_id"],
+            {"read"},
+            [],
+            space_id=None,
+            identity_id=session["identity_id"],
+            user_epoch=session["user_epoch"],
+            session_hash=session["id_hash"],
+        )
+        principal = iam.live_principal(self.store, principal)
+        iam.audit_context.set((self.store, principal.actor, principal.space_id, principal.user_id))
+        return principal
+
     def session_write(self, request: Request):
         # Account-local logout/revocation/linking must remain possible when
         # Space membership or periodic entitlement freshness has expired.

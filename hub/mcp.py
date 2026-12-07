@@ -137,7 +137,11 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
         if catalog not in {'default','core','unified','compact'}:return failure(identifier,-32602,'Unknown MCP catalog; choose default or unified',400)
         schemas=request.query_params.get('schemas','full')
         if schemas not in {'full','lean','none'}:return failure(identifier,-32602,'Unknown MCP schema mode; choose full, lean or none',400)
-        instructions=CORE_INSTRUCTIONS
+        if catalog in {'unified','compact'}:
+            from hub.unified_tools import unified_instructions
+            instructions=await runtime.store.run(unified_instructions, runtime.store, principal)
+        else:
+            instructions=CORE_INSTRUCTIONS
         if 'id' not in body:return Response(status_code=202)
         try:
             if method=='initialize' and not modern:
@@ -178,7 +182,7 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
                         result=await runtime.gateway.call(principal,name,arguments,lambda:auth.bearer(request),
                                                           request_key=metadata.get('codepier/idempotencyKey'))
                     elif route.backend == 'unified':
-                        from hub.unified_tools import invoke_unified
+                        from hub.unified_tools import invoke_unified, rewrite_unified_receipt
                         mark('invoke_started')
                         value, render_name, render_args = await invoke_unified(runtime, name, arguments, principal)
                         principal=await runtime.store.run(auth.bearer,request)
@@ -189,7 +193,8 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
                                 runtime.conversations.write_errors += 1
                         if render_name == 'get_access_context':
                             value={**value,'gateway':await runtime.store.run(runtime.gateway.context,principal)}
-                        result=await runtime.store.run(mcp_apps.attach,core_result(render_name,render_args,value),render_name,render_args,value,request_public_url)
+                        rendered=rewrite_unified_receipt(core_result(render_name,render_args,value))
+                        result=await runtime.store.run(mcp_apps.attach,rendered,render_name,render_args,value,request_public_url)
                     else:
                         if arguments.get('project') and isinstance(arguments['project'],str):
                             project=await runtime.store.run(runtime.project, arguments['project'], principal)

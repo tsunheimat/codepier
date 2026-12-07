@@ -80,7 +80,7 @@ def test_track1_trusted_hosts_and_antigravity_link_recovery(shared_v22_stack):
         assert "redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback" in resp.headers["location"]
 
 
-def test_track1_livez_readyz_public_revoke_and_encrypted_outputs(shared_v22_stack):
+def test_track1_livez_readyz_public_revoke_and_plaintext_outputs(shared_v22_stack):
     if True:
         server = shared_v22_stack
         client = server.client
@@ -95,22 +95,21 @@ def test_track1_livez_readyz_public_revoke_and_encrypted_outputs(shared_v22_stac
         rev = client.post("/oauth/revoke", data={"token": "nonexistent-public-token"})
         assert rev.status_code == 200
 
-        # Execute a command producing distinct output and verify encryption at rest in SQLite.
-        secret_marker = "sealed-log-marker-" + uuid.uuid4().hex
+        # Execute a command producing distinct output and verify plaintext persistence + tail cleanup in SQLite.
+        output_marker = "plain-log-marker-" + uuid.uuid4().hex
         exec_started = server.mcp(
             "exec",
             {
                 "project": "codepier",
-                "command": f"printf '{secret_marker}'",
+                "command": f"printf '{output_marker}'",
                 "idempotency_key": uuid.uuid4().hex,
             },
         )
         op_id = exec_started["operation_id"]
         server.finish(exec_started)
         op_view = server.must(server.client.get(f"/api/operations/{op_id}"))
-        assert secret_marker in op_view["output"]
+        assert output_marker in op_view["output"]
 
-        # Inspect raw SQLite row on disk: plaintext `output` must be empty while `sealed_output` is populated!
         import sqlite3
 
         db_file = next(
@@ -120,20 +119,24 @@ def test_track1_livez_readyz_public_revoke_and_encrypted_outputs(shared_v22_stac
         )
         conn = sqlite3.connect(str(db_file))
         try:
+            op_cols = {r[1] for r in conn.execute("PRAGMA table_info(operations)")}
+            assert "sealed_output" not in op_cols
             row = conn.execute(
-                "SELECT output, sealed_output, terminal_output_chars FROM operations WHERE id=?", (op_id,)
+                "SELECT output, terminal_output_chars FROM operations WHERE id=?", (op_id,)
             ).fetchone()
             assert row is not None
-            plain_col, sealed_col, chars_col = row
-            assert plain_col == ""
-            assert sealed_col and secret_marker not in sealed_col
-            assert chars_col == len(secret_marker)
+            plain_col, chars_col = row
+            assert plain_col == output_marker
+            assert chars_col == len(output_marker)
+            tail_row = conn.execute(
+                "SELECT id FROM operation_output_tails WHERE id=?", (op_id,)
+            ).fetchone()
+            assert tail_row is None
         finally:
             conn.close()
 
-        # Verify keyring rotation covers `sealed_output` and `operation_output_tails`.
-        assert ("operations", "sealed_output") in keyring.CIPHER_COLUMNS
-        assert ("operation_output_tails", "sealed_output") in keyring.CIPHER_COLUMNS
+        assert ("operations", "sealed_output") not in keyring.CIPHER_COLUMNS
+        assert ("operation_output_tails", "sealed_output") not in keyring.CIPHER_COLUMNS
 
 
 # ---------------------------------------------------------------------------

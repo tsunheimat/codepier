@@ -281,6 +281,8 @@ async def _run_sftp_batch(
     *,
     timeout: float,
 ) -> tuple[int, str]:
+    if timeout <= 0:
+        raise DevError("VPS_STAGE_TIMEOUT", "VPS SFTP 传包超时，未确认可供安装的文件", 504)
     env = {
         k: v
         for k, v in os.environ.items()
@@ -304,7 +306,7 @@ async def _run_sftp_batch(
         **extra,
     )
     try:
-        stdout, _ = await asyncio.wait_for(proc.communicate(payload), timeout=max(1.0, timeout))
+        stdout, _ = await asyncio.wait_for(proc.communicate(payload), timeout=max(0.05, timeout))
     except TimeoutError as exc:
         await agent.kill_process(proc, include_finished=True)
         raise DevError("VPS_STAGE_TIMEOUT", "VPS SFTP 传包超时，未确认可供安装的文件", 504) from exc
@@ -345,7 +347,7 @@ async def execute_stage(agent, operation_id: str, project: dict, args: dict) -> 
     incomplete = f"{directory}/artifact.part"
     complete = f"{directory}/artifact.bin"
     commit_attempted = False
-    uploaded = False
+    upload_attempted = False
 
     try:
         _check_cancelled(agent, operation_id)
@@ -356,10 +358,10 @@ async def execute_stage(agent, operation_id: str, project: dict, args: dict) -> 
             f"put {_sftp_quote(str(snapshot))} {_sftp_quote(incomplete)}",
             f"chmod 600 {_sftp_quote(incomplete)}",
         ]
+        upload_attempted = True
         code, out = await _run_sftp_batch(
             agent, project, argv, upload_cmds, timeout=budget - (time.monotonic() - started)
         )
-        uploaded = True
         if code != 0:
             low = out.lower()
             if "subsystem request failed" in low or "sftp-server" in low:
@@ -419,13 +421,15 @@ async def execute_stage(agent, operation_id: str, project: dict, args: dict) -> 
             "target": args["target"],
         }
     except BaseException:
-        if uploaded and not commit_attempted:
-            with contextlib.suppress(Exception):
-                await _run_sftp_batch(
-                    agent,
-                    project,
-                    argv,
-                    [f"-rm {_sftp_quote(incomplete)}", f"-rmdir {_sftp_quote(directory)}"],
-                    timeout=10.0,
+        if upload_attempted and not commit_attempted:
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(
+                    _run_sftp_batch(
+                        agent,
+                        project,
+                        argv,
+                        [f"-rm {_sftp_quote(incomplete)}", f"-rmdir {_sftp_quote(directory)}"],
+                        timeout=10.0,
+                    )
                 )
         raise
