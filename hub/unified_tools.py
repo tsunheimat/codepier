@@ -116,6 +116,13 @@ _EXAMPLES: dict[tuple[str, str, str], dict[str, Any]] = {
         "args": {"original_operation_id": _OP_ID, "action": "observe"},
         "idempotency_key": _KEY,
     },
+    ("act", "lsp", "query"): {
+        "action": "lsp",
+        "project": _PROJECT,
+        "path": "hub/mcp.py",
+        "args": {"action": "definition", "line": 1, "column": 1},
+        "idempotency_key": _KEY,
+    },
 }
 
 _GUIDES: dict[tuple[str, str], str] = {
@@ -144,6 +151,7 @@ _GUIDES: dict[tuple[str, str], str] = {
     ("act", "vps_stage"): "Stage an immutable registered artifact to an authorized VPS over Runner OpenSSH batch SFTP with SHA-256 readback verification.",
     ("act", "cancel"): "Request cooperative cancellation for operation IDs (ids=[...]) or incremental searches (view='search').",
     ("act", "rch_job"): "Observe, recover, or cancel an original RCH test job (args.original_operation_id) without replaying the test.",
+    ("act", "lsp"): "Run a language-server query (args.action: definition, references, hover, symbols) on an execution-authorized project.",
 }
 
 
@@ -237,6 +245,7 @@ def visible_directory(store=None, principal=None) -> dict[str, dict[str, list[st
             "changes",
             "history",
             "symbols",
+            "artifacts",
             "search",
             "skills",
             "tasks",
@@ -245,6 +254,9 @@ def visible_directory(store=None, principal=None) -> dict[str, dict[str, list[st
             continue
         if act == "project" and not caps["project_read"]:
             visible["query"][act] = ["list", "dashboard"]
+            continue
+        if act == "job" and not caps["project_read"]:
+            visible["query"][act] = ["list", "get", "wait", "trace", "diagnostics", "activity"]
             continue
         visible["query"][act] = list(views)
 
@@ -257,10 +269,9 @@ def visible_directory(store=None, principal=None) -> dict[str, dict[str, list[st
             "artifact",
             "knowledge",
             "baseline",
-            "lsp",
         } and not caps["project_write"]:
             continue
-        if act in {"worktree", "rch_job", "validate"} and not caps["project_execute"]:
+        if act in {"worktree", "rch_job", "validate", "lsp"} and not caps["project_execute"]:
             continue
         if act in {"exec", "session", "cancel"} and not caps["execute_any"]:
             continue
@@ -338,8 +349,204 @@ def unified_instructions(store, principal) -> str:
     return " ".join(parts)
 
 
-def unified_help(store, principal, help_for: dict[str, Any]) -> dict[str, Any]:
+_QUERY_TOP_FIELDS = frozenset(
+    {"project", "workspace_id", "path", "offset", "limit", "ids", "idempotency_key"}
+)
+_ACT_TOP_FIELDS = frozenset(
+    {
+        "project",
+        "workspace_id",
+        "path",
+        "expected_sha256",
+        "content",
+        "edits",
+        "command",
+        "cwd",
+        "target",
+        "timeout_seconds",
+        "ids",
+        "file",
+        "idempotency_key",
+    }
+)
+_SESSION_VIEW_ALLOWED: dict[str, set[str]] = {
+    "open": {
+        "project",
+        "workspace_id",
+        "target",
+        "execution_device_id",
+        "mode",
+        "persistence",
+        "tmux_session_id",
+        "shell",
+        "cwd",
+        "env",
+        "rows",
+        "cols",
+    },
+    "exec": {"command", "timeout_seconds"},
+    "read": {"cursor", "limit"},
+    "write": {"data", "data_base64"},
+    "resize": {"rows", "cols"},
+    "signal": {"signal"},
+    "status": set(),
+    "close": set(),
+}
+
+
+def _build_view_schemas(
+    chosen_tool: str,
+    req_action: str,
+    view: str,
+    target_tool: str,
+    target_op: str | None,
+    backend: str,
+) -> tuple[dict[str, Any], dict[str, Any], list[str], list[str]]:
+    import json
     from shared.contracts import TOOLS, _compact_input_schema
+    from shared.unified_contracts import MAX_WAIT_SECONDS, NO_WAIT_ACTIONS
+
+    if chosen_tool == "query" and req_action == "help":
+        args_props: dict[str, Any] = {
+            "tool": {"type": "string", "enum": ["query", "act"]},
+            "action": {"type": "string", "maxLength": 64},
+            "view": {"type": "string", "maxLength": 64},
+            "detail": {"type": "string", "enum": ["brief", "schema"], "default": "brief"},
+        }
+        top_props: dict[str, Any] = {
+            "project": {"type": "string", "maxLength": 100},
+            "workspace_id": {"type": "string", "pattern": "^(|[a-f0-9]{32})$"},
+        }
+        args_schema: dict[str, Any] = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": args_props,
+        }
+        input_schema: dict[str, Any] = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "const": "help"},
+                "view": {"type": "string", "const": "help"},
+                **top_props,
+                "args": args_schema,
+            },
+        }
+        return input_schema, args_schema, sorted(top_props), []
+
+    raw = _compact_input_schema(TOOLS[backend].model.model_json_schema())
+    props: dict[str, Any] = copy.deepcopy(raw.get("properties", {}))
+    req: set[str] = set(raw.get("required", []))
+    defs: dict[str, Any] = copy.deepcopy(raw.get("$defs", {}))
+
+    for forbidden in ("operation", "options"):
+        props.pop(forbidden, None)
+        req.discard(forbidden)
+
+    if "operation_id" in props:
+        props.pop("operation_id", None)
+        req.discard("operation_id")
+        props["ids"] = {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 100},
+            "minItems": 1,
+            "maxItems": 16,
+        }
+        req.add("ids")
+        if chosen_tool == "query" and req_action == "job" and view in {"get", "wait"}:
+            props["include_trace"] = {"type": "boolean", "default": False}
+
+    if chosen_tool == "query":
+        for ro_forbidden in ("capture_baseline", "baseline_paths"):
+            props.pop(ro_forbidden, None)
+            req.discard(ro_forbidden)
+
+    if (chosen_tool, req_action, view) == ("act", "baseline", "open"):
+        props.pop("capture_baseline", None)
+        req.discard("capture_baseline")
+        props["idempotency_key"] = {"type": "string", "minLength": 8, "maxLength": 128}
+        req.add("idempotency_key")
+
+    if (chosen_tool, req_action, view) == ("query", "file", "file"):
+        req.add("path")
+
+    if (chosen_tool, req_action, view) == ("act", "edit", "write"):
+        props.pop("file", None)
+        req.discard("file")
+        req.add("path")
+
+    if target_tool == "conversations":
+        if view in {"list", "get"}:
+            for assoc_only in ("identity", "resources", "operations"):
+                props.pop(assoc_only, None)
+                req.discard(assoc_only)
+            if view == "get":
+                req.add("conversation_id")
+
+    if target_tool == "session":
+        keep = {"session_id", "yield_seconds", "idempotency_key"} | _SESSION_VIEW_ALLOWED.get(
+            view, set()
+        )
+        props = {k: val for k, val in props.items() if k in keep}
+        req &= set(props)
+        if view == "open":
+            props.pop("session_id", None)
+            req.discard("session_id")
+            props["idempotency_key"] = {"type": "string", "minLength": 8, "maxLength": 128}
+            req.add("idempotency_key")
+        else:
+            props["session_id"] = {"type": "string", "pattern": "^[a-f0-9]{32}$"}
+            req.add("session_id")
+            if view not in {"read", "status"}:
+                props["idempotency_key"] = {"type": "string", "minLength": 8, "maxLength": 128}
+                req.add("idempotency_key")
+            if view == "exec":
+                req.add("command")
+
+    top_candidates = _QUERY_TOP_FIELDS if chosen_tool == "query" else _ACT_TOP_FIELDS
+    top_props = {k: props[k] for k in list(props) if k in top_candidates}
+    top_req = sorted(req & set(top_props))
+    args_props = {k: props[k] for k in list(props) if k not in top_candidates}
+    args_req = sorted(req & set(args_props))
+
+    args_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": args_props,
+    }
+    if args_req:
+        args_schema["required"] = args_req
+    if defs and "$ref" in json.dumps(args_props):
+        args_schema["$defs"] = copy.deepcopy(defs)
+
+    call_props: dict[str, Any] = {
+        "action": {"type": "string", "const": req_action},
+        "view": {"type": "string", "const": view},
+        **top_props,
+    }
+    if chosen_tool == "act" and req_action not in NO_WAIT_ACTIONS:
+        call_props["wait"] = {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS}
+    if args_props:
+        inner_args = {k: val for k, val in args_schema.items() if k != "$defs"}
+        call_props["args"] = inner_args
+
+    call_req = ["action", *top_req]
+    if args_req:
+        call_req.append("args")
+    input_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": call_req,
+        "properties": call_props,
+    }
+    if defs and "$ref" in json.dumps(call_props):
+        input_schema["$defs"] = copy.deepcopy(defs)
+    return input_schema, args_schema, sorted(top_props), top_req
+
+
+def unified_help(store, principal, help_for: dict[str, Any]) -> dict[str, Any]:
+    from shared.contracts import TOOLS
     from shared.core_contracts import CORE_ACTIONS
     from shared.unified_contracts import _LEAF_TOOLS
 
@@ -427,11 +634,14 @@ def unified_help(store, principal, help_for: dict[str, Any]) -> dict[str, Any]:
         if (chosen_tool, req_action, v) in _EXAMPLES:
             entry["example"] = _EXAMPLES[(chosen_tool, req_action, v)]
         if detail == "schema" and backend in TOOLS:
-            schema = _compact_input_schema(TOOLS[backend].model.model_json_schema())
-            schema.get("properties", {}).pop("operation", None)
-            if "operation" in schema.get("required", []):
-                schema["required"] = [r for r in schema["required"] if r != "operation"]
-            entry["argsSchema"] = schema
+            input_schema, args_schema, top_fields, top_req = _build_view_schemas(
+                chosen_tool, req_action, v, target_tool, target_op, backend
+            )
+            entry["topLevelFields"] = top_fields
+            if top_req:
+                entry["requiredTopLevel"] = top_req
+            entry["inputSchema"] = input_schema
+            entry["argsSchema"] = args_schema
         views_out[v] = entry
 
     return {
@@ -442,61 +652,150 @@ def unified_help(store, principal, help_for: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _to_unified_job_call(call: Any) -> Any:
+_STRING_NEXT_MAP: dict[str, str] = {
+    "task_query": "query",
+    "operations_wait": "query",
+    "operations_get": "query",
+    "project_query": "query",
+    "searches_get": "query",
+    "fs_read": "query",
+    "skills_list": "query",
+    "skills_read": "query",
+    "tasks_list": "query",
+    "project_knowledge_query": "query",
+    "project_knowledge_build": "act",
+    "shell_exec": "act",
+    "exec": "act",
+    "computer_observe": "act",
+    "computer_session_open": "act",
+}
+
+_REVERSE_UNIFIED: dict[tuple[str, str | None], tuple[str, str, str]] = {}
+for _utool, _uacts in UNIFIED_ACTIONS.items():
+    for _uact, _uviews in _uacts.items():
+        for _uview, _target_pair in _uviews.items():
+            _REVERSE_UNIFIED.setdefault(_target_pair, (_utool, _uact, _uview))
+
+
+def _pack_unified_arguments(
+    utool: str,
+    uact: str,
+    uview: str,
+    flat_args: dict[str, Any],
+) -> dict[str, Any]:
+    top_candidates = _QUERY_TOP_FIELDS if utool == "query" else _ACT_TOP_FIELDS
+    default_view = next(iter(UNIFIED_ACTIONS[utool][uact]))
+    out: dict[str, Any] = {"action": uact}
+    if uview != default_view and not (
+        utool == "query"
+        and (
+            (uact == "project" and uview == "open" and flat_args.get("project"))
+            or (uact == "job" and uview == "get" and flat_args.get("ids"))
+        )
+    ):
+        out["view"] = uview
+    elif utool == "query" and uact == "job" and uview in {"get", "wait"}:
+        out["view"] = uview
+
+    nested: dict[str, Any] = {}
+    for k, val in flat_args.items():
+        if val == "" or val is None or val == []:
+            continue
+        if k in top_candidates:
+            out[k] = val
+        else:
+            nested[k] = val
+    if nested:
+        out["args"] = nested
+    return out
+
+
+def _to_unified_call(call: Any) -> Any:
+    from shared.unified_contracts import _LEAF_TOOLS
+
     if not isinstance(call, dict) or not isinstance(call.get("arguments"), dict):
         return call
-    field = "name" if "name" in call else "tool"
-    target = call.get(field)
-    raw_args = dict(call["arguments"])
-    if target in {"operations_wait", "operations_get"}:
-        view = "wait" if target == "operations_wait" else "get"
+    field = "name" if "name" in call else ("tool" if "tool" in call else None)
+    if field is None or not isinstance(call.get(field), str):
+        return call
+    target = call[field]
+    if target in {"query", "act"}:
+        return call
+
+    raw_args = copy.deepcopy(call["arguments"])
+    if target in {"operations_wait", "operations_get", "operations_cancel", "operations_trace"}:
+        suffix = target.removeprefix("operations_")
         op_id = raw_args.pop("operation_id", None)
         ids = [op_id] if isinstance(op_id, str) and op_id else []
+        utool, uact = ("act", "cancel") if suffix == "cancel" else ("query", "job")
         return {
             **call,
-            field: "query",
-            "arguments": {
-                "action": "job",
-                "view": view,
-                "ids": ids,
-                **({"args": raw_args} if raw_args else {}),
-            },
+            field: utool,
+            "arguments": _pack_unified_arguments(utool, uact, suffix, {"ids": ids, **raw_args}),
         }
-    if target in {"task_query", "process"} and raw_args.get("operation") in {"wait", "get"}:
-        view = raw_args.pop("operation")
-        ids = list(raw_args.pop("operation_ids", []))
-        nested_opts = dict(raw_args.pop("options", {}))
-        merged_args = {**raw_args, **nested_opts}
+
+    nested_opts = raw_args.pop("options", None)
+    if isinstance(nested_opts, dict):
+        for k, val in nested_opts.items():
+            raw_args.setdefault(k, val)
+    op = raw_args.pop("operation", None)
+    if "operation_ids" in raw_args:
+        raw_args["ids"] = list(raw_args.pop("operation_ids") or [])
+
+    if target in {"workspace", "project_query"} and op == "open" and raw_args.pop("capture_baseline", False):
         return {
             **call,
-            field: "query",
-            "arguments": {
-                "action": "job",
-                "view": view,
-                "ids": ids,
-                **({"args": merged_args} if merged_args else {}),
-            },
+            field: "act",
+            "arguments": _pack_unified_arguments("act", "baseline", "open", raw_args),
         }
+
+    candidates: list[tuple[str, str | None]] = [(target, op)]
+    if target == "process":
+        candidates.append(("task_query", op))
+    elif target == "workspace":
+        candidates.append(("project_query", op))
+    for (t_tool, t_op), leaf in _LEAF_TOOLS.items():
+        if leaf == target:
+            candidates.append((t_tool, t_op))
+            break
+
+    for pair in candidates:
+        if pair in _REVERSE_UNIFIED:
+            utool, uact, uview = _REVERSE_UNIFIED[pair]
+            return {
+                **call,
+                field: utool,
+                "arguments": _pack_unified_arguments(utool, uact, uview, raw_args),
+            }
     return call
 
 
 def rewrite_unified_receipt(rendered: dict[str, Any]) -> dict[str, Any]:
-    """Rewrite legacy follow-up `next` / `next_call` hints into unified `query(action='job')` form."""
+    """Rewrite legacy follow-up `next` / `next_call` hints into unified `query`/`act` form."""
     import json
 
     def _patch(obj: Any) -> None:
+        if isinstance(obj, list):
+            for elem in obj:
+                _patch(elem)
+            return
         if not isinstance(obj, dict):
             return
-        if obj.get("next") in {"task_query", "operations_wait", "operations_get"}:
-            obj["next"] = "query"
+        nxt = obj.get("next")
+        if isinstance(nxt, str) and nxt in _STRING_NEXT_MAP:
+            obj["next"] = _STRING_NEXT_MAP[nxt]
         for key in ("next", "next_call"):
-            if isinstance(obj.get(key), dict):
-                obj[key] = _to_unified_job_call(obj[key])
-        if isinstance(obj.get("operations"), list):
-            for item in obj["operations"]:
-                _patch(item)
-        if isinstance(obj.get("result"), dict) and isinstance(obj["result"].get("data"), dict):
-            _patch(obj["result"]["data"])
+            val = obj.get(key)
+            if isinstance(val, dict):
+                obj[key] = _to_unified_call(val)
+        for child_key in ("operations", "error"):
+            if child_key in obj:
+                _patch(obj[child_key])
+        res = obj.get("result")
+        if isinstance(res, dict):
+            _patch(res)
+            if isinstance(res.get("data"), dict):
+                _patch(res["data"])
 
     structured = rendered.get("structuredContent")
     if isinstance(structured, dict):

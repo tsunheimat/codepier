@@ -915,3 +915,365 @@ def test_part3_test_workflow_rch_hooks_no_rerun_and_defaults_and_sessions(harden
                 "settings": {"tests": [], "hooks": []},
             },
         )
+
+
+# ---------------------------------------------------------------------------
+# Review Follow-Ups (1-4): Object `next` Rewriting, Legacy `sealed_output` Key Rotation,
+# Unified Help `argsSchema`/`inputSchema` Alignment, and LSP Execute Discovery
+# ---------------------------------------------------------------------------
+
+
+def test_review1_object_next_followups_on_validation_worktree_browser_and_saved_results(hardened_stack):
+    from hub.unified_tools import rewrite_unified_receipt
+    from shared.unified_contracts import translate
+
+    server = hardened_stack
+
+    # 1. Live validation returning a dict `next` (`validations_get`) completes with HTTP 200 (never 500)
+    #    and rewrites `next` into an executable unified `query(action="job", view="validation_get")` call!
+    val_live = server.mcp(
+        "act",
+        {
+            "action": "validate",
+            "project": "codepier",
+            "command": "printf 'REVIEW-VALIDATE-OK\\n'",
+            "args": {"label": "review-live-validation"},
+            "idempotency_key": uuid.uuid4().hex,
+        },
+    )
+    if val_live.get("pending"):
+        val_live = server.finish(val_live)
+    assert "REVIEW-VALIDATE-OK" in val_live["output"]
+    assert isinstance(val_live.get("next"), dict)
+    assert val_live["next"]["tool"] == "query"
+    assert val_live["next"]["arguments"]["action"] == "job"
+    assert val_live["next"]["arguments"]["view"] == "validation_get"
+    assert val_live["next"]["arguments"]["args"]["validation_id"] == val_live["validation_id"]
+
+    # Execute the rewritten `next` call directly through MCP to prove end-to-end validity!
+    fetched_val = server.mcp(val_live["next"]["tool"], val_live["next"]["arguments"])
+    assert fetched_val["validation_id"] == val_live["validation_id"]
+
+    # 2. Rewriting a SAVED validation result via `query(action="job", ids=[...])` also succeeds without 500!
+    val_async = server.mcp(
+        "act",
+        {
+            "action": "validate",
+            "project": "codepier",
+            "command": "printf 'REVIEW-VALIDATE-SAVED\\n'",
+            "wait": 0,
+            "args": {"label": "review-saved-validation"},
+            "idempotency_key": uuid.uuid4().hex,
+        },
+    )
+    val_op_id = val_async["operation_id"]
+    server.finish(val_async)
+    saved_job = server.mcp("query", {"action": "job", "ids": [val_op_id]})
+    saved_next = saved_job["operations"][0]["result"]["data"]["next"]
+    assert isinstance(saved_next, dict) and saved_next["tool"] == "query"
+    assert saved_next["arguments"]["action"] == "job"
+    assert saved_next["arguments"]["view"] == "validation_get"
+
+    # 3. Worktree creation returning a dict `next` (`open_workspace`) + saved job lookup!
+    #    (Initialize a minimal git repo in server.project_root if not yet initialized.)
+    if not (server.project_root / ".git").exists():
+        init_git = server.mcp(
+            "act",
+            {
+                "action": "exec",
+                "project": "codepier",
+                "command": "git init -q && git config user.email t@example.com && git config user.name t && git add . && git commit -qm init",
+                "idempotency_key": uuid.uuid4().hex,
+            },
+        )
+        if init_git.get("pending"):
+            server.finish(init_git)
+
+    wt_created = server.mcp(
+        "act",
+        {
+            "action": "worktree",
+            "view": "create",
+            "project": "codepier",
+            "args": {"label": "review-wt"},
+            "idempotency_key": uuid.uuid4().hex,
+        },
+    )
+    if wt_created.get("pending"):
+        wt_created = server.finish(wt_created)
+    wt_id = wt_created["workspace_id"]
+    try:
+        assert isinstance(wt_created.get("next"), dict)
+        assert wt_created["next"]["tool"] == "query"
+        assert wt_created["next"]["arguments"]["action"] == "project"
+        assert wt_created["next"]["arguments"]["workspace_id"] == wt_id
+        opened_wt = server.mcp(wt_created["next"]["tool"], wt_created["next"]["arguments"])
+        assert opened_wt["workspace"]["project"] == "codepier"
+    finally:
+        rm_wt = server.mcp(
+            "act",
+            {
+                "action": "worktree",
+                "view": "remove",
+                "project": "codepier",
+                "args": {"target_workspace_id": wt_id, "confirm": wt_id},
+                "idempotency_key": uuid.uuid4().hex,
+            },
+        )
+        if rm_wt.get("pending"):
+            server.finish(rm_wt)
+
+    # 4. Browser dict `next` (`browser_snapshot` / `browser.snapshot`) rewrites cleanly and translates without error!
+    browser_rendered = {
+        "content": [{"type": "text", "text": "{}"}],
+        "structuredContent": {
+            "lease_id": "b" * 32,
+            "opened": True,
+            "next": {
+                "tool": "browser",
+                "arguments": {
+                    "operation": "snapshot",
+                    "project": "codepier",
+                    "workspace_id": "",
+                    "lease_id": "b" * 32,
+                },
+            },
+        },
+        "isError": False,
+    }
+    rewritten_browser = rewrite_unified_receipt(browser_rendered)["structuredContent"]
+    assert rewritten_browser["next"] == {
+        "tool": "act",
+        "arguments": {
+            "action": "gui",
+            "view": "snapshot",
+            "project": "codepier",
+            "args": {"lease_id": "b" * 32},
+        },
+    }
+    plan = translate(rewritten_browser["next"]["tool"], rewritten_browser["next"]["arguments"])
+    assert plan.tool == "browser" and plan.args["operation"] == "snapshot"
+
+
+def test_review2_key_rotation_preserves_legacy_v22_sealed_outputs_as_plaintext(tmp_path):
+    from hub.operation_output import OperationOutput
+    from hub.store import Store
+
+    hub_dir = tmp_path / "legacy-v22-hub"
+    store = Store(hub_dir)
+    now = time.time()
+    done_id = "1" * 32
+    live_id = "2" * 32
+    try:
+        with store.transaction():
+            store.db.execute("ALTER TABLE operations ADD COLUMN sealed_output TEXT")
+            store.db.execute("ALTER TABLE operation_output_tails ADD COLUMN sealed_output TEXT")
+            sealed_done = store.encrypt("legacy-v22-completed-output")
+            sealed_live = store.encrypt("legacy-v22-streaming-tail")
+            store.db.execute(
+                """INSERT INTO operations(id, actor, tool, args_summary, fingerprint, state, output, sealed_output, created, updated, output_seq)
+                   VALUES(?, 'panel:alice', 'exec', '{}', 'fp1', 'succeeded', '', ?, ?, ?, 1)""",
+                (done_id, sealed_done, now, now),
+            )
+            store.db.execute(
+                """INSERT INTO operations(id, actor, tool, args_summary, fingerprint, state, output, sealed_output, created, updated, output_seq)
+                   VALUES(?, 'panel:alice', 'exec', '{}', 'fp2', 'running', '', NULL, ?, ?, 2)""",
+                (live_id, now, now),
+            )
+            store.db.execute(
+                """INSERT INTO operation_output_tails(id, output_seq, output, sealed_output, output_chars)
+                   VALUES(?, 2, '', ?, ?)""",
+                (live_id, sealed_live, len("legacy-v22-streaming-tail")),
+            )
+        reader_before = OperationOutput(store)
+        assert reader_before.read_text(store.one("SELECT * FROM operations WHERE id=?", (done_id,))) == "legacy-v22-completed-output"
+        assert reader_before.read_text(store.one("SELECT * FROM operations WHERE id=?", (live_id,))) == "legacy-v22-streaming-tail"
+    finally:
+        store.close()
+
+    # Rotate the Hub encryption key (which retires the original master key)!
+    rot = keyring.rotate_key(hub_dir)
+    assert rot["status"] == "completed"
+    assert rot["records"] >= 2
+
+    reopened = Store(hub_dir)
+    try:
+        reader_after = OperationOutput(reopened)
+        done_row = reopened.one("SELECT * FROM operations WHERE id=?", (done_id,))
+        live_row = reopened.one("SELECT * FROM operations WHERE id=?", (live_id,))
+        tail_row = reopened.one("SELECT * FROM operation_output_tails WHERE id=?", (live_id,))
+        assert reader_after.read_text(done_row) == "legacy-v22-completed-output"
+        assert reader_after.read_text(live_row) == "legacy-v22-streaming-tail"
+        assert done_row["output"] == "legacy-v22-completed-output"
+        assert done_row["sealed_output"] is None
+        assert tail_row["output"] == "legacy-v22-streaming-tail"
+        assert tail_row["sealed_output"] is None
+    finally:
+        reopened.close()
+
+
+def test_review3_help_schemas_match_translator_across_all_unified_views(hardened_stack):
+    import jsonschema
+    from hub.unified_tools import _EXAMPLES, unified_help
+    from shared.unified_contracts import UNIFIED_ACTIONS, translate
+
+    server = hardened_stack
+
+    # 1. Specific reproduction: `query -> job -> get` detail='schema' never advertises `operation_id(s)` in `argsSchema`!
+    job_help = server.mcp(
+        "query",
+        {"action": "help", "args": {"tool": "query", "action": "job", "view": "get", "detail": "schema"}},
+    )
+    get_view = job_help["views"]["get"]
+    args_schema = get_view["argsSchema"]
+    input_schema = get_view["inputSchema"]
+    assert "operation_id" not in args_schema["properties"]
+    assert "operation_ids" not in args_schema["properties"]
+    assert "operation" not in args_schema["properties"]
+    assert args_schema.get("required", []) == []
+    assert get_view["requiredTopLevel"] == ["ids"]
+    assert "ids" in input_schema["properties"] and "ids" in input_schema["required"]
+
+    # Construct a `query(action='job', view='get')` call strictly following the advertised schema and execute it!
+    existing_ops = server.mcp("query", {"action": "job", "limit": 1})["operations"]
+    sample_op_id = existing_ops[0]["id"]
+    schema_guided_call = {
+        "action": "job",
+        "view": "get",
+        "ids": [sample_op_id],
+        "args": {"output_offset": 0, "output_limit": 200, "include_trace": False},
+    }
+    jsonschema.validate(schema_guided_call, input_schema)
+    jsonschema.validate(schema_guided_call["args"], args_schema)
+    fetched = server.mcp("query", schema_guided_call)
+    assert fetched["operations"][0]["operation_id"] == sample_op_id
+
+    # 2. Verify live MCP help on every action visible to `server.pat`, AND audit ALL 73 views in `UNIFIED_ACTIONS`!
+    visible_catalog = server.mcp("query", {"action": "help"})["catalog"]
+    for utool, actions in visible_catalog.items():
+        for uact in actions:
+            live_help = server.mcp(
+                "query",
+                {"action": "help", "args": {"tool": utool, "action": uact, "detail": "schema"}},
+            )
+            assert set(live_help["views"]) == set(actions[uact])
+
+    forbidden_in_args = {"operation", "options", "operation_id", "operation_ids", "ids", "file"}
+    for utool, actions in UNIFIED_ACTIONS.items():
+        for uact, views in actions.items():
+            detail_help = unified_help(
+                None,
+                None,
+                {"tool": utool, "action": uact, "detail": "schema"},
+            )
+            for uview in views:
+                v_entry = detail_help["views"][uview]
+                v_args_schema = v_entry["argsSchema"]
+                v_input_schema = v_entry["inputSchema"]
+                v_top_fields = set(v_entry["topLevelFields"])
+                args_props = set(v_args_schema["properties"])
+
+                assert forbidden_in_args.isdisjoint(args_props), (utool, uact, uview, args_props)
+                if utool == "query":
+                    assert {"capture_baseline", "baseline_paths"}.isdisjoint(args_props)
+                # Zero duplicate advertisement between top-level fields and `argsSchema`!
+                assert v_top_fields.isdisjoint(args_props), (utool, uact, uview, v_top_fields & args_props)
+
+                if (utool, uact, uview) in _EXAMPLES:
+                    ex = _EXAMPLES[(utool, uact, uview)]
+                    jsonschema.validate(ex, v_input_schema)
+                    if "args" in ex:
+                        jsonschema.validate(ex["args"], v_args_schema)
+                    translate(utool, ex)
+
+
+def test_review4_lsp_discovery_matches_execute_permission(hardened_stack):
+    from shared.unified_contracts import translate
+
+    server = hardened_stack
+
+    def make_conn(label: str, actions: list[str]) -> dict:
+        prof = server.must(
+            server.client.post(
+                "/api/spaces/alice/profiles",
+                json={
+                    "label": label,
+                    "policy": {"project_rules": [{"projects": ["project"], "actions": actions}]},
+                    "idempotency_key": uuid.uuid4().hex,
+                },
+            )
+        )
+        return server.must(
+            server.client.post(
+                "/api/spaces/alice/connections",
+                json={
+                    "name": label + " conn",
+                    "profile_id": prof["id"],
+                    "profile_version": prof["version"],
+                    "idempotency_key": uuid.uuid4().hex,
+                },
+            )
+        )
+
+    read_exec_conn = make_conn("ReadPlusExecuteNoWrite", ["read", "execute"])
+    read_write_conn = make_conn("ReadPlusWriteNoExecute", ["read", "write"])
+
+    def list_unified_act_enum(tok: str) -> set[str]:
+        resp = server.client.post(
+            "/mcp?catalog=unified",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        assert resp.status_code == 200
+        tools = {t["name"]: t for t in resp.json()["result"]["tools"]}
+        return set(tools["act"]["inputSchema"]["properties"]["action"]["enum"])
+
+    # 1. `read + execute` connection discovers `lsp` (and `query(action='help')` documents it), while write-only actions remain hidden!
+    rx_acts = list_unified_act_enum(read_exec_conn["token"])
+    assert "lsp" in rx_acts
+    assert {"edit", "restore", "checkpoint", "import", "artifact", "knowledge", "baseline"}.isdisjoint(rx_acts)
+    lsp_help = server.mcp(
+        "query",
+        {"action": "help", "args": {"tool": "act", "action": "lsp", "detail": "schema"}},
+        token=read_exec_conn["token"],
+    )
+    assert lsp_help["views"]["query"]["scope"] == "execute"
+    lsp_plan = translate(
+        "act",
+        {
+            "action": "lsp",
+            "project": "codepier",
+            "path": "README.md",
+            "args": {"action": "symbols"},
+            "idempotency_key": uuid.uuid4().hex,
+        },
+    )
+    assert lsp_plan.tool == "read" and lsp_plan.args["operation"] == "lsp"
+
+    # 2. `read + write` (no `execute`) connection does NOT see `lsp` in discovery/help, and runtime rejects it with WORKSPACE_POLICY_DENIED!
+    rw_acts = list_unified_act_enum(read_write_conn["token"])
+    assert "lsp" not in rw_acts
+    assert {"edit", "restore", "checkpoint", "baseline"} <= rw_acts
+    server.mcp(
+        "query",
+        {"action": "help", "args": {"tool": "act", "action": "lsp"}},
+        token=read_write_conn["token"],
+        expect_error=True,
+    )
+    rw_lsp_denied = server.mcp(
+        "act",
+        {
+            "action": "lsp",
+            "project": "codepier",
+            "path": "README.md",
+            "args": {"action": "symbols"},
+            "idempotency_key": uuid.uuid4().hex,
+        },
+        token=read_write_conn["token"],
+        expect_error=True,
+    )
+    assert rw_lsp_denied["error"]["code"] == "WORKSPACE_POLICY_DENIED"
+

@@ -11,6 +11,34 @@ import time
 
 OUTPUT_LIMIT = 131072
 OUTPUT_STATES = frozenset({"queued", "running", "reconnecting", "cancelling", "unknown", "needs_review"})
+LEGACY_SEALED_COLUMNS = (("operations", "sealed_output"), ("operation_output_tails", "sealed_output"))
+
+
+def unseal_legacy_outputs(store) -> int:
+    """Migrate any legacy v2.2 `sealed_output` ciphertext rows to plaintext `output`."""
+    migrated = 0
+    for table, column in LEGACY_SEALED_COLUMNS:
+        cols = {row[1] for row in store.db.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            continue
+        cursor = store.db.execute(
+            f"SELECT id, output, {column} FROM {table} WHERE {column} IS NOT NULL AND {column} != ''"
+        )
+        while rows := cursor.fetchmany(128):
+            for row in rows:
+                plain = (row["output"] or store.decrypt(row[column]))[-OUTPUT_LIMIT:]
+                if table == "operation_output_tails":
+                    store.db.execute(
+                        f"UPDATE {table} SET output=?, {column}=NULL, output_chars=? WHERE id=?",
+                        (plain, len(plain), row["id"]),
+                    )
+                else:
+                    store.db.execute(
+                        f"UPDATE {table} SET output=?, {column}=NULL WHERE id=?",
+                        (plain, row["id"]),
+                    )
+                migrated += 1
+    return migrated
 
 
 def migrate(db):

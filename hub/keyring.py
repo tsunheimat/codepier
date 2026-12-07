@@ -210,6 +210,8 @@ def rotate_key(directory: str | Path, *, resume: bool = False) -> dict:
         changed = 0
         with store.lock, store.db:
             store.db.execute("BEGIN IMMEDIATE")
+            from hub.operation_output import unseal_legacy_outputs
+            changed += unseal_legacy_outputs(store)
             for table, column in CIPHER_COLUMNS:
                 if column not in {row[1] for row in store.db.execute(f"PRAGMA table_info({table})").fetchall()}:
                     continue
