@@ -49,6 +49,17 @@ class VPSTerminalService:
     def active_count(self) -> int:
         return len(self.active_sockets)
 
+    def maintenance_busy(self) -> bool:
+        if tuple(self.active_sockets.copy()):
+            return True
+        return (
+            self.store.one(
+                "SELECT 1 AS busy FROM execution_sessions "
+                "WHERE vps_id IS NOT NULL AND mode='pty' AND state IN ('opening','active') LIMIT 1"
+            )
+            is not None
+        )
+
     async def _finish_if_pending(self, receipt: dict, principal, wait_seconds: int = 10) -> dict:
         op_id = receipt.get("operation_id") or receipt.get("id")
         latest = receipt
@@ -170,19 +181,16 @@ def make_vps_terminal_router(auth, runtime):
 
     @router.websocket("/api/vps-terminal/sessions/{session_id}/ws")
     async def terminal_websocket(websocket: WebSocket, session_id: str):
-        try:
-            def _auth_ws():
-                token = websocket.cookies.get("rd_session", "")
-                if not token:
-                    raise DevError("UNAUTHORIZED", "缺少登录会话", 401)
-                panel = auth.panel_cookie(token)
-                scoped = in_resource(store, panel, "execution_sessions", session_id)
-                row = runtime.execution_sessions.row(session_id, scoped)
-                if not row.get("vps_id"):
-                    raise DevError("VPS_SESSION_REQUIRED", "此终端通道仅适用于受管 VPS 会话", 403)
-                runtime.vps.require(row["vps_id"], scoped, "execute")
-                return scoped
+        def _auth_ws():
+            panel = auth.panel_websocket(websocket)
+            scoped = in_resource(store, panel, "execution_sessions", session_id)
+            row = runtime.execution_sessions.row(session_id, scoped)
+            if not row.get("vps_id"):
+                raise DevError("VPS_SESSION_REQUIRED", "此终端通道仅适用于受管 VPS 会话", 403)
+            runtime.vps.require(row["vps_id"], scoped, "execute")
+            return scoped
 
+        try:
             principal = await store.run(_auth_ws)
         except DevError:
             await websocket.close(code=4403)
@@ -236,6 +244,7 @@ def make_vps_terminal_router(auth, runtime):
                 if kind == "ping":
                     await websocket.send_json({"type": "pong"})
                 elif kind == "input" and isinstance(frame.get("data"), str) and frame["data"]:
+                    principal = await store.run(_auth_ws)
                     idem = frame.get("idempotency_key") or f"ws-in-{uuid.uuid4().hex}"
                     receipt = await runtime.invoke(
                         "session",
@@ -250,6 +259,7 @@ def make_vps_terminal_router(auth, runtime):
                     )
                     await service._finish_if_pending(receipt, principal, wait_seconds=5)
                 elif kind == "resize":
+                    principal = await store.run(_auth_ws)
                     rows = int(frame.get("rows", 24))
                     cols = int(frame.get("cols", 80))
                     receipt = await runtime.invoke(
@@ -265,13 +275,16 @@ def make_vps_terminal_router(auth, runtime):
                         principal,
                     )
                     await service._finish_if_pending(receipt, principal, wait_seconds=5)
+        except DevError:
+            with contextlib.suppress(Exception):
+                await websocket.close(code=4403)
         except (WebSocketDisconnect, ValueError):
             pass
         finally:
+            service.active_sockets.discard(websocket)
             stop.set()
             pump.cancel()
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await pump
-            service.active_sockets.discard(websocket)
 
     return router

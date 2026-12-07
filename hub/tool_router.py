@@ -26,7 +26,9 @@ class ToolRouter:
     @iam.read_decision
     def definitions(self, principal, *, catalog='default', schemas='full'):
         principal = refresh_principal(self.store, principal)
-        native = catalog_definitions(tool_definitions(), catalog=catalog)
+        native = catalog_definitions(
+            tool_definitions(), catalog=catalog, store=self.store, principal=principal
+        )
         external = self.gateway.tools(principal)
         combined = apply_schema_mode(native + external, schemas=schemas)
         names = [item['name'] for item in combined]

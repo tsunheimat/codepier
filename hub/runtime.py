@@ -768,7 +768,8 @@ class Runtime:
     def _admit_operation_transaction(self, name: str, args: dict, project: dict, principal: Principal, background=False):
         principal = refresh_principal(self.store, principal)
         project, name, args = self.routing.before_admission(project, name, args, principal)
-        if getattr(self, "panel_maintenance", None):
+        is_drain_cleanup = name == "session" and args.get("operation") == "close"
+        if getattr(self, "panel_maintenance", None) and not is_drain_cleanup:
             self.panel_maintenance.guard()
         idem = args.get("idempotency_key")
         if name == "tasks_list" and not idem:
@@ -1239,11 +1240,11 @@ class Runtime:
             error = {"message": "Remote execution outcome is unconfirmed; observe the original operation or session, never replay it"}
         self.routing.complete_control(op, data)
         raw_out = data.get("output") if "output" in data else None
-        final_out, sealed_out, seq_bump = self.operation_output.prepare_terminal(op, raw_out)
+        final_out, seq_bump = self.operation_output.prepare_terminal(op, raw_out)
         with self.store.transaction():
             changed = self.store.db.execute(
-                "UPDATE operations SET state=?,result=?,error=?,output='',sealed_output=?,terminal_output_chars=?,updated=?,output_seq=output_seq+?,payload=NULL,transport_error=NULL WHERE id=? AND state NOT IN ('succeeded','failed','cancelled')",
-                (state, encoded, error.get("message"), sealed_out, len(final_out), time.time(), seq_bump, op["id"]),
+                "UPDATE operations SET state=?,result=?,error=?,output=?,terminal_output_chars=?,updated=?,output_seq=output_seq+?,payload=NULL,transport_error=NULL WHERE id=? AND state NOT IN ('succeeded','failed','cancelled')",
+                (state, encoded, error.get("message"), final_out, len(final_out), time.time(), seq_bump, op["id"]),
             )
             if not changed.rowcount:
                 return

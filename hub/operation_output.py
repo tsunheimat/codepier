@@ -1,10 +1,9 @@
-"""Durable bounded live output tails and encrypted-at-rest operation output.
+"""Durable bounded live output tails and character-range log pagination.
 
-Active streaming outputs write to ``operation_output_tails`` with encrypted
-``sealed_output`` instead of repeatedly rewriting the wide ``operations`` row.
-Terminal completion seals the final output onto ``operations.sealed_output``
-and removes the live tail row in the same transaction. Legacy plaintext
-``output`` values remain transparently readable without rewriting old rows.
+Active streaming outputs write plaintext chunks to ``operation_output_tails``
+instead of repeatedly rewriting the wide ``operations`` row. Terminal completion
+persists the final bounded output on ``operations.output`` and deletes the live
+tail row in the same transaction.
 """
 from __future__ import annotations
 
@@ -16,19 +15,14 @@ OUTPUT_STATES = frozenset({"queued", "running", "reconnecting", "cancelling", "u
 
 def migrate(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(operations)")}
-    if "sealed_output" not in columns:
-        db.execute("ALTER TABLE operations ADD COLUMN sealed_output TEXT")
     if "terminal_output_chars" not in columns:
         db.execute("ALTER TABLE operations ADD COLUMN terminal_output_chars INTEGER")
     db.execute("""CREATE TABLE IF NOT EXISTS operation_output_tails (
         id TEXT PRIMARY KEY REFERENCES operations(id) ON DELETE CASCADE,
         output_seq INTEGER NOT NULL CHECK(output_seq >= 0),
         output TEXT NOT NULL DEFAULT '' CHECK(length(output) <= 131072),
-        sealed_output TEXT,
         output_chars INTEGER NOT NULL DEFAULT 0)""")
     tail_cols = {row[1] for row in db.execute("PRAGMA table_info(operation_output_tails)")}
-    if "sealed_output" not in tail_cols:
-        db.execute("ALTER TABLE operation_output_tails ADD COLUMN sealed_output TEXT")
     if "output_chars" not in tail_cols:
         db.execute("ALTER TABLE operation_output_tails ADD COLUMN output_chars INTEGER NOT NULL DEFAULT 0")
     db.execute("""CREATE INDEX IF NOT EXISTS operations_project_recent
@@ -59,15 +53,18 @@ class OperationOutput:
         self.store = store
 
     def _decode(self, row_dict: dict) -> str:
+        plain = row_dict.get("output")
+        if plain:
+            return plain
         sealed = row_dict.get("sealed_output")
         if sealed:
             return self.store.decrypt(sealed)
-        return row_dict.get("output") or ""
+        return ""
 
     def read_text(self, op_row: dict) -> str:
         if op_row.get("state") in OUTPUT_STATES:
             tail = self.store.one(
-                "SELECT output_seq, output, sealed_output FROM operation_output_tails WHERE id=?",
+                "SELECT * FROM operation_output_tails WHERE id=?",
                 (op_row["id"],),
             )
             if tail and tail["output_seq"] == op_row.get("output_seq"):
@@ -77,7 +74,7 @@ class OperationOutput:
     def write_live(self, op_row: dict, *, text: str, snapshot: bool, seq: int | None = None) -> int | None:
         op_id = op_row["id"]
         with self.store.transaction():
-            current = self.store.one("SELECT id, state, output, sealed_output, output_seq FROM operations WHERE id=?", (op_id,))
+            current = self.store.one("SELECT * FROM operations WHERE id=?", (op_id,))
             if not current or current["state"] not in OUTPUT_STATES:
                 return None
             if snapshot:
@@ -89,29 +86,26 @@ class OperationOutput:
                 prior = self.read_text(current)
                 merged = (prior + str(text or "")[:8192])[-OUTPUT_LIMIT:]
                 next_seq = current["output_seq"] + 1
-            sealed = self.store.encrypt(merged) if merged else None
             self.store.db.execute(
-                """INSERT INTO operation_output_tails(id, output_seq, output, sealed_output, output_chars)
-                   VALUES(?, ?, '', ?, ?)
+                """INSERT INTO operation_output_tails(id, output_seq, output, output_chars)
+                   VALUES(?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET
                      output_seq=excluded.output_seq,
-                     output='',
-                     sealed_output=excluded.sealed_output,
+                     output=excluded.output,
                      output_chars=excluded.output_chars""",
-                (op_id, next_seq, sealed, len(merged)),
+                (op_id, next_seq, merged, len(merged)),
             )
             self.store.db.execute(
-                "UPDATE operations SET output='', sealed_output=NULL, output_seq=?, updated=? WHERE id=?",
+                "UPDATE operations SET output='', output_seq=?, updated=? WHERE id=?",
                 (next_seq, time.time(), op_id),
             )
             return next_seq
 
-    def prepare_terminal(self, op_row: dict, raw_output: str | None) -> tuple[str, str | None, int]:
+    def prepare_terminal(self, op_row: dict, raw_output: str | None) -> tuple[str, int]:
         prior = self.read_text(op_row)
         final_text = str(raw_output if raw_output is not None else prior)[-OUTPUT_LIMIT:]
-        sealed = self.store.encrypt(final_text) if final_text else None
         changed_flag = int(final_text != prior)
-        return final_text, sealed, changed_flag
+        return final_text, changed_flag
 
     def cleanup_tail(self, operation_id: str):
         self.store.db.execute("DELETE FROM operation_output_tails WHERE id=?", (operation_id,))
