@@ -62,7 +62,8 @@ class Store:
         key_path = self.directory / "master.key"
         if not key_path.exists():
             from hub.keyring import CIPHER_COLUMNS
-            for table, column in CIPHER_COLUMNS:
+            from hub.operation_output import LEGACY_SEALED_COLUMNS
+            for table, column in (*CIPHER_COLUMNS, *LEGACY_SEALED_COLUMNS):
                 columns = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
                 if column in columns and self.db.execute(
                     f"SELECT 1 FROM {table} WHERE {column} IS NOT NULL LIMIT 1"

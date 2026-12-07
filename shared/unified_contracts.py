@@ -32,6 +32,7 @@ NO_WAIT_ACTIONS = frozenset({"job", "cancel", "help", "whoami", "vps", "sources"
 ALLOWED_ARGS_ACTION: dict[tuple[str, str], frozenset[str] | None] = {
     ("act", "exec"): None,  # Exec.action: 'shell' | 'git' | 'test'
     ("act", "rch_job"): None,  # RCHJobControl.action: 'observe' | 'recover' | 'cancel'
+    ("act", "lsp"): None,  # LSPQuery.action: 'definition' | 'references' | 'hover' | 'symbols'
     ("act", "gui"): frozenset({"action", "app_action"}),
     ("query", "execution_options"): None,  # get_execution_options.action: 'shell' | 'git' | 'test'
     ("query", "help"): None,  # help filter: args.action
@@ -271,7 +272,7 @@ class UnifiedAct(CodingArgs):
     workspace_id: str = Field(default="", pattern=r"^(|[a-f0-9]{32})$")
     path: str = Field(default="", max_length=1024)
     offset: int | None = Field(default=None, ge=0, le=1048576)
-    limit: int | None = Field(default=None, ge=1, le=2000)
+    limit: int | None = Field(default=None, ge=1, le=65536)
     expected_sha256: str = Field(default="", pattern=r"^(|new|[a-f0-9]{64})$")
     content: str | None = Field(default=None, max_length=1048576)
     edits: list[dict[str, Any]] | None = Field(default=None, max_length=20)
@@ -494,10 +495,16 @@ def translate(name: str, raw: dict[str, Any]) -> UnifiedPlan:
             "Supply view at top-level rather than inside args.",
             422,
         )
-    if {"operation_id", "operation_ids"} & model.args.keys():
+    if {"ids", "operation_id", "operation_ids"} & model.args.keys():
         raise DevError(
             "INVALID_ARGUMENTS",
-            "Supply operation identifiers via top-level ids=[...], not args.operation_id(s).",
+            "Supply operation identifiers via top-level ids=[...], not args.operation_id(s) or args.ids.",
+            422,
+        )
+    if "file" in model.args:
+        raise DevError(
+            "INVALID_ARGUMENTS",
+            "Supply file attachment at top-level (file=...), not inside args.",
             422,
         )
     if name == "query" and ({"capture_baseline", "baseline_paths"} & model.args.keys()):
