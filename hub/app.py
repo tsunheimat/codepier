@@ -38,6 +38,7 @@ from hub.artifacts import make_artifact_router
 from hub.agent_install import make_agent_install_router
 from hub.native_cli import make_native_router
 from hub.vps import make_vps_router
+from hub.vps_terminal import make_vps_terminal_router
 from hub.vps_cutoff import automatic_cutoff
 from hub.panel_update import make_panel_update_router
 from hub.integrations import CallTimingMiddleware
@@ -131,7 +132,7 @@ def create_app(data_dir: str | None = None):
         app.include_router(runtime.oauth.router)
         app.include_router(make_router(auth, runtime, public_url))
         for make in (make_artifact_router, make_native_router,
-                     make_vps_router, make_panel_update_router):
+                     make_vps_router, make_vps_terminal_router, make_panel_update_router):
             app.include_router(make(auth, runtime))
         app.include_router(make_agent_install_router(runtime, auth))
         register_call_log(app, runtime, auth)

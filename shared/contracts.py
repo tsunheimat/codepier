@@ -35,15 +35,30 @@ class Tree(RemoteProject):
     depth: int = Field(default=2, ge=1, le=8)
     offset: int = Field(default=0, ge=0, le=100000)
     limit: int = Field(default=300, ge=1, le=2000)
+    include_ignored: bool = False
 
 class Read(RemoteProject):
     path: str = Field(min_length=1, max_length=1024)
     start_line: int = Field(default=1, ge=1, le=1000000)
     max_lines: int = Field(default=400, ge=1, le=20000)
 
+class ReadManyItem(Args):
+    path: str = Field(min_length=1, max_length=1024)
+    offset: int = Field(default=1, ge=1, le=1000000)
+    limit: int = Field(default=200, ge=1, le=2000)
+
 class ReadMany(RemoteProject):
-    paths: list[str] = Field(min_length=1, max_length=20)
+    paths: list[str] = Field(default_factory=list, max_length=20)
+    items: list[ReadManyItem] = Field(default_factory=list, max_length=20)
     max_lines: int = Field(default=200, ge=1, le=1000)
+
+    @model_validator(mode="after")
+    def has_targets(self):
+        if not self.paths and not self.items:
+            raise ValueError("Supply paths or items to read")
+        if self.paths and self.items:
+            raise ValueError("Supply either paths or items, not both")
+        return self
 
 class Search(RemoteProject):
     query: str = Field(min_length=1, max_length=300)
@@ -157,6 +172,7 @@ class OperationView(Operation):
     include_output: bool = Field(default=True, description="False for compact polling; logs remain available with operations_get.")
     include_result: bool = Field(default=True, description="False omits potentially large result data without deleting it.")
     output_limit: int = Field(default=131072, ge=0, le=131072, description="Maximum trailing output characters, also applied inside result.data.")
+    output_offset: int | None = Field(default=None, ge=0, le=131072, description="Zero-based character offset for paginated terminal output.")
     after_output_seq: int | None = Field(default=None, ge=0, description="Omit unchanged output when this equals the saved output sequence.")
 
 class WaitView(OperationView, Wait):
@@ -409,6 +425,10 @@ register_access_profiles(Tool, Empty, TOOLS, OUTPUT_SCHEMAS)
 
 from shared.integration_contracts import register as register_integrations, decorate as decorate_integration, ADMIN_TOOLS, READ_WITH_SCOPE, APP_ONLY_TOOLS
 register_integrations(Tool, TOOLS, OUTPUT_SCHEMAS)
+from shared.knowledge_contracts import register as register_knowledge, KNOWLEDGE_TOOLS
+register_knowledge(Tool, TOOLS, OUTPUT_SCHEMAS)
+from shared.vps_stage_contracts import register as register_vps_stage, VPS_STAGE_TOOLS
+register_vps_stage(Tool, TOOLS, OUTPUT_SCHEMAS)
 from shared.core_contracts import register as register_core, CORE_TOOLS, CORE_INSTRUCTIONS, REPLACED_MCP_TOOLS
 register_core(Tool, TOOLS, OUTPUT_SCHEMAS)
 from shared.routing_contracts import register as register_routing

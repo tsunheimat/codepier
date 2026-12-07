@@ -61,6 +61,8 @@ def initialize(db):
         require_current_model(db, tables)
         if 'secret_hash' not in {row[1] for row in db.execute('PRAGMA table_info(oauth_clients)')}:
             db.execute('ALTER TABLE oauth_clients ADD COLUMN secret_hash TEXT')
+        from hub.operation_output import migrate as migrate_operation_output
+        migrate_operation_output(db)
         return
     statement = ''
     for line in SCHEMA.splitlines(keepends=True):

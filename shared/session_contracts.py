@@ -13,6 +13,8 @@ class Session(WorkspaceModel):
     execution_device_id: str | None=Field(default=None,pattern=r'^[A-Za-z0-9_-]{1,100}$',
         description='Only for user-requested device selection on open. Omit for the configured default.')
     mode: Literal['persistent_shell','pty']='persistent_shell'
+    persistence: Literal['none','tmux']='none'
+    tmux_session_id: str=Field(default='',pattern=r'^(|[a-f0-9]{32})$')
     shell: Literal['sh','bash','zsh','cmd','powershell'] | None = Field(default=None,
         description='Omit to use the saved SSH target shell or the local Runner default. An explicit SSH shell must match its saved target.')
     cwd: str=Field(default='.',min_length=1,max_length=4096)
@@ -33,7 +35,7 @@ class Session(WorkspaceModel):
     def operation_fields(self):
         public={'operation','session_id','yield_seconds','idempotency_key'}
         allowed={
-            'open':{'project','workspace_id','target','execution_device_id','mode','shell','cwd','env','rows','cols'},
+            'open':{'project','workspace_id','target','execution_device_id','mode','persistence','tmux_session_id','shell','cwd','env','rows','cols'},
             'exec':{'command','timeout_seconds'},'read':{'cursor','limit'},'write':{'data','data_base64'},
             'resize':{'rows','cols'},'signal':{'signal'},'status':set(),'close':set(),
         }
@@ -46,6 +48,10 @@ class Session(WorkspaceModel):
                 raise ValueError('Open needs a local project or a saved VPS target, not a session_id')
             if self.target!='agent' and (self.workspace_id or self.execution_device_id):
                 raise ValueError('SSH Sessions use their saved Runner, not a project worktree/device override')
+            if (self.persistence=='tmux' or self.tmux_session_id) and (self.target=='agent' or self.mode!='pty'):
+                raise ValueError('tmux persistence applies only to saved VPS PTY sessions')
+            if self.tmux_session_id and self.persistence!='tmux':
+                raise ValueError('tmux_session_id requires persistence=tmux')
         elif not self.session_id:
             raise ValueError('Use the original session_id; a new Session does not resume the old Shell state')
         if self.operation not in {'read','status'} and not self.idempotency_key:
@@ -77,6 +83,7 @@ def register(Tool,tools,schemas):
         'Ordinary opens omit shell to use the saved target/Runner default. '
         'Ordinary local opens omit execution_device_id; choose another only when the user explicitly requests it.',True,False)
     schemas['session']={'type':'object','properties':{'session_id':{'type':'string'},'operation_id':{'type':'string'},
-        'mode':{'type':'string'},'state':{'type':'string'},'pending':{'type':'boolean'},'result':{'type':'object'},
+        'mode':{'type':'string'},'persistence':{'type':'string'},'tmux':{'type':['object','null']},
+        'state':{'type':'string'},'pending':{'type':'boolean'},'result':{'type':'object'},
         'cursor':{'type':'integer'},'data':{'type':'string'},'data_base64':{'type':'string'},
         'lost_bytes':{'type':'integer'},'exit_code':{'type':['integer','null']}}}

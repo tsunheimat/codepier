@@ -13,6 +13,17 @@ PREFIX='io.modelcontextprotocol/'
 SERVER_INFO={'name':'codepier-agent','version':VERSION,'title':'CodePier Workspace'}
 MIME='text/html;profile=mcp-app'
 TASK_METHODS=frozenset({'tasks/get','tasks/update','tasks/cancel'})
+TRUSTED_CLIENT_HOSTS = (
+    'chatgpt.com',
+    'chat.openai.com',
+    'platform.openai.com',
+    'claude.ai',
+    'grok.com',
+    'gemini.google.com',
+    'antigravity.google',
+    'antigravity.google.com',
+)
+DEFAULT_OAUTH_REDIRECT_HOSTS = ','.join((*TRUSTED_CLIENT_HOSTS, 'localhost', '127.0.0.1', '::1'))
 
 class ProtocolError(Exception):
     def __init__(self,code,message,data=None):self.code,self.message,self.data=code,message,data

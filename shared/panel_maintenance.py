@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from starlette.responses import JSONResponse
 from shared.util import DevError
@@ -30,9 +31,24 @@ class PanelMaintenance:
 
     def status(self):
         active = self.active()
-        operations = self.runtime.store.one("SELECT count(*) AS n FROM operations WHERE state IN ('queued','running','reconnecting','cancelling')")['n'] if active else 0
+        operations = (
+            self.runtime.store.one(
+                "SELECT count(*) AS n FROM operations WHERE state IN ('queued','running','reconnecting','cancelling')"
+            )['n']
+            if active
+            else 0
+        )
         native = len(getattr(getattr(self.runtime, 'native', None), 'pending', {}))
-        return {'maintenance': active, 'ready': active and not (self.inflight or operations or native)}
+        terminals = getattr(self.runtime, 'vps_terminal', None)
+        terminal_busy = bool(active and terminals is not None and terminals.maintenance_busy())
+        drain_ready = active and not (self.inflight or operations or native or terminal_busy)
+        return {
+            'drain_ready': drain_ready,
+            'ready_semantics': 'maintenance_drain_only',
+            'phase': 'inactive' if not active else ('drain_ready' if drain_ready else 'draining'),
+            'maintenance': active,
+            'ready': drain_ready,
+        }
 
 
 class PanelMaintenanceMiddleware:
@@ -43,17 +59,45 @@ class PanelMaintenanceMiddleware:
         if scope['type'] not in {'http', 'websocket'}:
             return await self.app(scope, receive, send)
         path = scope.get('path', '')
-        safe = scope['type'] == 'http' and scope.get('method') in {'GET', 'HEAD'} and (
-            path in {'/', '/healthz', '/api/session', '/api/settings', '/api/panel-update/status', '/agent/manifest.json'} or path.startswith('/static/'))
-        if not safe and self.gate.active():
+        safe = (
+            scope['type'] == 'http'
+            and scope.get('method') in {'GET', 'HEAD'}
+            and (
+                path
+                in {
+                    '/',
+                    '/livez',
+                    '/healthz',
+                    '/api/session',
+                    '/api/settings',
+                    '/api/panel-update/status',
+                    '/agent/manifest.json',
+                }
+                or path.startswith('/static/')
+            )
+        )
+        drain_close = (
+            scope['type'] == 'http'
+            and scope.get('method') == 'POST'
+            and re.fullmatch(r'/api/vps-terminal/sessions/[0-9a-f]{32}/close', path) is not None
+        )
+        if not safe and not drain_close and self.gate.active():
             if scope['type'] == 'websocket':
                 return await send({'type': 'websocket.close', 'code': 1013})
-            return await JSONResponse({'error': {'code': 'PANEL_UPDATING',
-                'message': '面板正在更新维护；请保留当前页面，连接恢复后可继续查看进度'}},
-                status_code=503, headers={'Retry-After': '3', 'Cache-Control': 'no-store'})(scope, receive, send)
+            return await JSONResponse(
+                {
+                    'error': {
+                        'code': 'PANEL_UPDATING',
+                        'message': '面板正在更新维护；请保留当前页面，连接恢复后可继续查看进度',
+                    }
+                },
+                status_code=503,
+                headers={'Retry-After': '3', 'Cache-Control': 'no-store'},
+            )(scope, receive, send)
         counted = scope['type'] == 'http' and not safe
         if counted:
             self.gate.inflight += 1
+
         async def observed_send(message):
             nonlocal counted
             if counted and scope.get('method') in {'GET', 'HEAD'} and message['type'] == 'http.response.start':
@@ -63,6 +107,7 @@ class PanelMaintenanceMiddleware:
                     self.gate.inflight -= 1
                     counted = False
             await send(message)
+
         try:
             await self.app(scope, receive, observed_send)
         finally:
