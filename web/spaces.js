@@ -238,7 +238,7 @@ window.CodePierSpaces = (() => {
       conflict: '策略冲突',
     }[route.provider];
     return `<strong>${esc(provider)}</strong> · ${esc(sources.join(' + ') || (route.error ? route.error : '默认'))}
-      ${pin ? `<br>Worker · ${esc(pin.worker || '自动')} · Profile · ${esc(pin.profile || '自动')} · ${esc(pin.mode)}` : ''}
+      ${pin ? `<br>Worker · ${esc(pin.worker || '自动')} · ${esc(pin.mode)}` : ''}
       ${route.device_id ? `<br>Runner · ${esc(route.device_name)} <code>${esc(route.device_id)}</code>` : ''}
       ${route.readiness ? `<br>${esc(clientStates[route.readiness])}${pin && route.workspace === 'shared' ? ' · 共享工作区' : ''}` : ''}
       ${route.message ? `<p role="alert">${esc(route.message)}</p>` : ''}`;
@@ -351,7 +351,7 @@ window.CodePierSpaces = (() => {
       }
       ${select('rule', '编辑测试规则', [...rules, ['new', '新增规则']], rules[0]?.[0] || 'new')}
       <div data-test-hook></div>
-      <p class="form-note">要求 RCH 时禁止本机回退。Worker 和 Profile 留空表示自动选择。仅修改所选规则，保留其他规则和高级选项。</p>
+      <p class="form-note">要求 RCH 时禁止本机回退。Worker 留空表示自动选择。仅修改所选规则，保留其他规则和高级选项。</p>
       ${inheritedTasks ? `<h3>继承的命名测试</h3>${inheritedTasks}` : ''}
       <h3>${id ? '项目' : '工作空间'}命名测试</h3>
       <div data-tests></div>
@@ -398,18 +398,12 @@ window.CodePierSpaces = (() => {
           h?.rch?.worker,
           'maxlength="100" pattern="[a-zA-Z0-9_.\\-]*" placeholder="自动"',
         ) +
-        field(
-          'profile',
-          'Profile',
-          h?.rch?.profile,
-          'maxlength="100" pattern="[a-zA-Z0-9_.\\-]*" placeholder="自动"',
-        ) +
         '</div>' +
         field('reason', '拒绝原因', h?.reason, 'maxlength="300"');
       v.handler.onchange = () => {
         $('[data-rch-options]', f).hidden = v.handler.value !== 'require_rch';
         v.reason.parentElement.hidden = v.handler.value !== 'deny';
-        v.worker.disabled = v.profile.disabled = v.handler.value !== 'require_rch';
+        v.worker.disabled = v.handler.value !== 'require_rch';
       };
       v.handler.onchange();
     }
@@ -471,7 +465,6 @@ window.CodePierSpaces = (() => {
             require_remote: true,
             ...h?.rch,
             worker: v.worker.value,
-            profile: v.profile.value,
           };
         else rule.reason = v.reason.value;
         if (h) hooks[i] = rule;

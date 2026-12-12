@@ -18,6 +18,7 @@ from shared.workspace_tools import WORKSPACE_TOOLS
 from hub.principal import Principal, refresh_principal
 from hub.dispatch_plan import DeferredCall
 from shared.config import RuntimeConfig
+from shared.rch_result import rch_test_status
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
@@ -1203,10 +1204,19 @@ class Runtime:
                 isinstance(result.get("error"), dict) and any(
                     k in result["error"] and not isinstance(result["error"][k], str) for k in ("code", "message"))):
             result = {"ok": False, "error": {"code": "INVALID_AGENT_RESULT", "message": "Agent 返回的结果格式无效，请检查本机执行结果"}}
-        if result["ok"] and isinstance(result.get("data"), dict) and "exit_code" in result["data"]:
-            data = dict(result["data"])
-            data["command_ok"] = type(data["exit_code"]) is int and data["exit_code"] == 0 and not data.get("timed_out") and not data.get("cancelled") and not data.get("remote_execution_uncertain")
-            result = {**result, "data": data}
+        rch_test = False
+        if result["ok"]:
+            data = result.get("data") or {}
+            # Re-evaluate older Runner receipts. Job controls have their own
+            # exit status, independent of the test they observe or recover.
+            if op['tool'] == 'routed_exec':
+                plan = json.loads(op.get('authorization_context') or '{}').get('_execution_plan', {})
+                rch_test = plan.get('provider') == 'rch' or data.get('provider') == 'rch'
+            if rch_test:
+                result = {**result, 'data': {**data, **rch_test_status(data)}}
+            elif 'exit_code' in data:
+                ok = type(data["exit_code"]) is int and data["exit_code"] == 0 and not data.get("timed_out") and not data.get("cancelled") and not data.get("remote_execution_uncertain")
+                result = {**result, "data": {**data, "command_ok": ok}}
         from hub.runner_settings import remember as remember_settings
         remember_settings(self, op, result)
         self.integrations.complete(op, result)
@@ -1231,7 +1241,9 @@ class Runtime:
         elif op["tool"] in {"routed_exec", "routed_job_control", "tasks_run", "shell_exec", "ssh_exec", "vps_exec", "exec", "validation_run", "git_status", "git_diff", "git_log"} and result["ok"]:
             if not data.get("command_ok", False):
                 state = "failed"
-                if data.get('provider') == 'rch':
+                if rch_test and data.get('rch_outcome') == 'failed':
+                    error = {'message': f"RCH 客户端退出码 {data.get('exit_code')}，远程测试退出码 {data['rch'].get('exit_code')}，请查看任务输出"}
+                elif data.get('provider') == 'rch':
                     error = {'message': f"RCH 退出码 {data.get('exit_code')}，请查看远程任务输出"}
                 else:
                     error = {"message": "本机任务执行超时" if data.get("timed_out") else f"本机任务退出码 {data.get('exit_code')}；请查看操作输出"}
@@ -1248,6 +1260,8 @@ class Runtime:
                 error = {'message': 'RCH cannot share this working directory with the selected worker. Check the shared workspace mapping and inspect the original operation.'}
             elif data.get('rch_outcome') == 'worker_unavailable':
                 error = {'message': 'No eligible RCH worker available. Inspect the original operation. Local fallback is disabled.'}
+            elif data.get('rch_outcome') == 'insufficient_capacity':
+                error = {'message': 'RCH has insufficient free worker slots. Inspect the original operation. Local fallback is disabled.'}
         self.routing.complete_control(op, data)
         raw_out = data.get("output") if "output" in data else None
         final_out, seq_bump = self.operation_output.prepare_terminal(op, raw_out)

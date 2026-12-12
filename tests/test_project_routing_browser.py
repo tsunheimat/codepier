@@ -245,6 +245,9 @@ def test_execution_editor_preview_inheritance_and_verification(routing_stack, ro
         page.locator('[data-ws-action="edit-execution"][data-id=""]').click()
         form = page.locator('.test-editor')
         form.locator('[name=handler]').select_option('require_rch')
+        expect(form.locator('[name=profile]')).to_have_count(0)
+        expect(form.locator('[name=worker]')).to_be_enabled()
+        expect(form).not_to_contain_text('Profile')
         form.locator('[data-add-test]').click()
         added = form.locator('[data-test-index="-1"]')
         added.locator('[name=test_name]').fill('unit')
@@ -260,6 +263,7 @@ def test_execution_editor_preview_inheritance_and_verification(routing_stack, ro
         page.locator('[data-save-tests]').click()
         expect(form).to_have_count(0)
         expect(page.locator('[data-test-routes]')).to_contain_text('禁止本机回退')
+        expect(page.locator('[data-test-routes]')).not_to_contain_text('Profile')
         saved = r.get(url)
         assert saved['settings']['hooks'][0] == old['settings']['hooks'][0]
         assert saved['settings']['tests'][0] == old['settings']['tests'][0]
@@ -305,6 +309,21 @@ def test_execution_editor_preview_inheritance_and_verification(routing_stack, ro
         page.locator('[data-ws-action="edit-execution"][data-id=""]').click()
         expect(form.locator('[name=handler]')).to_have_value('')
         expect(form.locator('[name=worker]')).to_have_value('')
+        page.locator('.modal-footer [data-action=close-modal]').click()
+        expect(form).to_have_count(0)
+        other_url = '/api/spaces/' + other['id'] + '/execution'
+        r.put(other_url, {'expected_version': 0, 'idempotency_key': uuid.uuid4().hex,
+            'settings': {'hooks': [{'name': 'existing', 'actions': ['test'], 'handler': 'require_rch',
+                                    'rch': {'profile': 'legacy', 'worker': 'old'}}]}})
+        page.locator('[data-ws-action="edit-execution"][data-id=""]').click()
+        expect(form.locator('[name=worker]')).to_have_value('old')
+        expect(form.locator('[name=profile]')).to_have_count(0)
+        form.locator('[name=worker]').fill('new')
+        page.locator('[data-preview]').click()
+        page.locator('[data-save-tests]').click()
+        expect(form).to_have_count(0)
+        pin = r.get(other_url)['settings']['hooks'][0]['rch']
+        assert pin['profile'] == 'legacy' and pin['worker'] == 'new'
         assert r.get(url)['version'] == saved['version']
         assert not errors, errors
     finally:

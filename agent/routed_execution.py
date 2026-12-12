@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from agent.shell import shell_denial
+from shared.rch_result import rch_test_status
 from shared.routing_contracts import RCHConfig, relative_source
 from shared.util import DevError, atomic_json
 
@@ -302,24 +303,13 @@ async def execute(agent, identifier, project, args):
             # never report a definitely finished test or retry its argv.
             raise DevError('RCH_EXECUTION_UNCERTAIN', 'RCH launch/result handling was interrupted; inspect the original operation identity before releasing its source hold', 409) from exc
         lease = await asyncio.to_thread(read_lease, directory)
-        known = public_lease(lease)
-        # Killing an SSH client/wrapper is not evidence that remote work stopped.
-        build = known.get('identity', {}).get('remote_build_id')
-        uncertain = not known['terminal_acknowledged'] or not build
-        outcome = 'uncertain' if uncertain else 'passed' if result.get('exit_code') == 0 else 'failed'
-        # RCH checks the actual cwd and worker mapping before creating its
-        # lease. Keep the hold if a wrapper failed without a durable receipt.
-        if not build and result.get('exit_code'):
-            detail = result.get('output', '').lower()
-            if workspace == 'shared' and 'shared workspace mapping' in detail:
-                outcome = 'source_unshared'
-            elif 'no eligible worker' in detail or 'no worker' in detail or 'worker unavailable' in detail:
-                outcome = 'worker_unavailable'
-        return {**result, 'route': project['_route_context'], 'provider': 'rch', 'rch': known,
-            'rch_workspace': workspace, 'rch_outcome': outcome,
-            'remote_execution_uncertain': uncertain, 'local_fallback': False,
-            'original_operation_id': identifier, 'cwd': str(cwd),
-            'next_action': 'Use process(operation=rch_job) with the original operation ID' if uncertain else None}
+        data = {**result, 'route': project['_route_context'], 'provider': 'rch', 'rch': public_lease(lease),
+                'rch_workspace': workspace, 'local_fallback': False,
+                'original_operation_id': identifier, 'cwd': str(cwd)}
+        data.update(rch_test_status(data))
+        data['next_action'] = ('Use process(operation=rch_job) with the original operation ID'
+                               if data['remote_execution_uncertain'] else None)
+        return data
     finally:
         finished.set()
         tracker.cancel()

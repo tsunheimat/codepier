@@ -162,7 +162,8 @@ window.CodePierCallLog = (() => {
     const outcome = {
       source_unshared: '目录未映射',
       worker_unavailable: '无可用 Worker',
-      failed: '远程任务失败',
+      insufficient_capacity: 'Worker 空闲执行槽不足',
+      failed: 'RCH 测试失败',
       passed: '远程任务完成',
       uncertain: '结束状态未确认',
     }[data.rch_outcome];
@@ -178,13 +179,13 @@ window.CodePierCallLog = (() => {
       ? '检查 Runner 设置。本次请求没有启动测试。'
       : r.pending
         ? '操作尚未结束。刷新原回执查看进度。'
-        : !ack || !build
+        : data.remote_execution_uncertain || !ack || !build
           ? '无法确认远程执行结果。请勿重复提交命令。'
           : '';
     return `<section class="test-receipt"><h3>测试路由 · RCH</h3>
       <p>配置要求远程执行 · Runner <code>${esc(r.device_id)}</code></p>
       <p>${esc(outcome || r.result?.error?.code || '请核对执行回执')} · Worker <code>${esc(job?.worker_id || '未确认')}</code> · Build <code>${esc(build || '未确认')}</code></p>
-      <p>远程退出码 ${esc(job?.exit_code ?? '未知')} · 终态确认 ${ack ? '已收到' : '未收到'}</p>
+      <p>客户端退出码 ${esc(data.exit_code ?? '未知')} · 远程退出码 ${esc(job?.exit_code ?? '未知')} · 终态确认 ${ack ? '已收到' : '未收到'}</p>
       ${guidance ? `<p>${guidance}</p>` : ''}
       ${beforeLaunch ? '' : `<p>通过原连接调用 <code>process(operation="rch_job", project="${esc(r.project_id)}", options={original_operation_id:"${esc(original)}", action:"observe"}, idempotency_key=…)</code>。可选 recover 或 cancel。</p>`}</section>`;
   }

@@ -295,7 +295,8 @@ def make_workspace_router(auth, runtime):
         row=store.one('SELECT * FROM '+table+' WHERE '+column+'=?',(identifier,))
         result = {'settings':json.loads(row['settings']) if row else SpaceExecutionSettings().model_dump(),'version':row['version'] if row else 0}
         if details:
-            result['routes'] = runtime.routing.test_routes(principal, project_id, SpaceExecutionSettings.model_validate(result['settings']))
+            result['routes'] = runtime.routing.test_routes(principal, project_id,
+                SpaceExecutionSettings.model_validate(result['settings']), saved=True)
         return result
 
     @router.post('/api/spaces/{space_id}/execution/preview')

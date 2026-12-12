@@ -285,11 +285,17 @@ class ProjectRouting:
             result['route_error'] = exc.code
         return result
 
-    def test_routes(self, principal, project_id, proposed, *, validate_only=False):
+    def test_routes(self, principal, project_id, proposed, *, validate_only=False, saved=False):
         """Resource management preview. Do not dispatch or query a Runner here."""
         if project_id:
             projects = [iam.project_in_space(self.store, principal, project_id)]
         else:
+            # Future projects inherit these requirements too. A deny rule may
+            # temporarily stop dispatch, but must not mask contradictory pins.
+            # Keep existing settings readable so an admin can repair them.
+            if not saved:
+                requirements = [h for h in proposed.hooks if h.handler == 'require_rch']
+                plan_hooks('test', {'provider': 'device'}, requirements)
             projects = self.store.all('SELECT * FROM projects WHERE space_id=? ORDER BY alias,id', (principal.space_id,))
         routes = []
         for project in projects:

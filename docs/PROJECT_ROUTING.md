@@ -27,7 +27,8 @@ See [Workspace setup and contracts](WORKSPACES.md) for the complete development 
    The Runner needs shell access for the project and a writable source that allows commands.
 2. With workspace `resources` permission open **Resources → Execution → Test routing**
    and choose the workspace. Open **工作空间策略** and select **Require RCH for tests**.
-   Leave Worker and Profile blank for automatic selection or set an administrator pin.
+   Leave Worker blank for automatic selection or pin a worker. The editor preserves
+   existing profile values. RCH 2.1.36 does not apply profile presets.
 3. Optionally define named tests. Enter the program and each argument separately,
    including arguments with spaces. Use a relative working directory and a timeout in
    seconds. Agents can also supply direct argv without defining any tasks.
@@ -38,7 +39,11 @@ See [Workspace setup and contracts](WORKSPACES.md) for the complete development 
 5. Use **运行验证** on a project to submit one `hostname` test. This requires project
    execution permission. Opening, previewing and saving settings do not submit tests.
    Check the original receipt for the actual worker, remote build ID and terminal
-   acknowledgement. The last verified panel execution is historical, independent
+   acknowledgement. A pass requires both the client (`exit_code`) and the confirmed
+   remote test (`rch.exit_code`) to exit zero. A missing terminal acknowledgement,
+   build ID or remote exit code leaves the operation in `needs_review`.
+   `RCH-I001` means no eligible worker and `RCH-I003` means insufficient free slots.
+   The last verified panel execution is historical, independent
    of the current configuration.
 
 The editor reads and updates `/api/spaces/{space_id}/execution` or

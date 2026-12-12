@@ -288,3 +288,20 @@ def test_rch_detail_retains_exact_build_id_and_uncertain_recovery(log_page):
     text = page.locator('.test-receipt').inner_text()
     assert '30149874808782861' in text and 'worker-1' in text
     assert original in text and 'rch_job' in text and '未收到' in text
+
+
+@pytest.mark.parametrize('outcome,remote,summary', [
+    ('failed', 23, 'RCH 测试失败'),
+    ('insufficient_capacity', None, 'Worker 空闲执行槽不足'),
+])
+def test_rch_detail_distinguishes_client_status_from_remote_result(log_page, outcome, remote, summary):
+    page, rows, details, _ = log_page
+    client = 0 if remote is not None else 103
+    details[rows[0]['id']].update(tool='routed_exec', configured_provider='rch',
+        result={'ok': True, 'data': {'provider': 'rch', 'rch_outcome': outcome, 'exit_code': client,
+            'rch': {'build_id': '42' if remote is not None else '', 'exit_code': remote,
+                    'terminal_acknowledged': remote is not None}}})
+    page.locator('[data-call-id]').first.locator('summary').first.click()
+    text = page.locator('.test-receipt').inner_text()
+    assert summary in text and f'客户端退出码 {client}' in text
+    assert ('远程退出码 23' if remote is not None else '远程退出码 未知') in text

@@ -11,6 +11,7 @@ import pytest
 
 from agent import routed_execution
 from hub.store import Store
+from shared.rch_result import rch_test_status
 from shared.routing_contracts import RoutedExecution
 from shared.util import DevError
 from tests.routing_support import routing_stack
@@ -125,12 +126,61 @@ def test_cancel_after_policy_rollback_only_controls_original_job(routing_stack):
     assert r.fake.with_suffix('.count').read_text().splitlines() == ['exec']
 
 
-def test_unavailable_worker_never_runs_test_or_releases_uncertain_hold(routing_stack):
+@pytest.mark.parametrize('client,remote,ack,state,outcome', [
+    (0, 0, True, 'succeeded', 'passed'),
+    (0, 23, True, 'failed', 'failed'),
+    (1, 0, True, 'failed', 'failed'),
+    (0, 0, False, 'needs_review', 'uncertain'),
+    (0, None, True, 'needs_review', 'uncertain'),
+])
+def test_rch_operation_checks_both_exit_codes_and_ack(routing_stack, client, remote, ack, state, outcome):
+    r = routing_stack
+    r.fake.write_text(r.fake.read_text().replace('terminal_acknowledged=True', f'terminal_acknowledged={ack!r}')
+        .replace('exit_code=result.returncode', f'exit_code={remote!r}')
+        .replace('sys.exit(result.returncode)', f'sys.exit({client})'))
+    # A real test can print RCH diagnostics without changing its own outcome.
+    result = r.exec([sys.executable, '-c', 'print("[RCH-I003] in test output")'])
+    data = result['result']['data']
+    assert result['state'] == state and data['rch_outcome'] == outcome
+    assert data['command_ok'] is (state == 'succeeded')
+    assert data['remote_execution_uncertain'] is (state == 'needs_review')
+    assert data['exit_code'] == client and data['rch']['exit_code'] == remote
+    if state == 'failed':
+        assert f'客户端退出码 {client}' in result['error'] and f'远程测试退出码 {remote}' in result['error']
+    if state == 'needs_review':
+        assert not result['source_lock_released']
+    assert 'in test output' in result['output']
+    assert data['local_fallback'] is False
+    assert r.fake.with_suffix('.count').read_text().splitlines() == ['exec']
+
+
+@pytest.mark.parametrize('job', [
+    None, {}, {'identity': {}}, {'identity': {'remote_build_id': True}},
+    {'exit_code': False}, {'exit_code': '0'}, {'terminal_acknowledged': 1},
+])
+def test_optimistic_runner_status_cannot_replace_a_confirmed_rch_result(job):
+    receipt = {'identity': {'remote_build_id': 42}, 'terminal_acknowledged': True, 'exit_code': 0}
+    if job:
+        job = {**receipt, **job}
+    data = {'exit_code': 0, 'rch': job, 'command_ok': True, 'rch_outcome': 'passed'}
+    assert rch_test_status(data) == {
+        'rch_outcome': 'uncertain', 'command_ok': False, 'remote_execution_uncertain': True}
+
+
+@pytest.mark.parametrize('diagnostic,outcome,message', [
+    ('no eligible worker', 'worker_unavailable', 'No eligible RCH worker'),
+    ('[RCH-I001] requested worker set [missing] refused', 'worker_unavailable', 'No eligible RCH worker'),
+    ('{"reason_code":"RCH-I003","message":"no worker has slots"}', 'insufficient_capacity', 'insufficient free worker slots'),
+    ('[RCH-I003] requested worker set [busy] refused', 'insufficient_capacity', 'insufficient free worker slots'),
+    ('[RCH-I015] ambiguous queue', 'uncertain', 'unconfirmed'),
+])
+def test_unavailable_worker_never_runs_test_or_releases_uncertain_hold(routing_stack, diagnostic, outcome, message):
     r = routing_stack
     r.fake.write_text(r.fake.read_text().replace("if args[0] == 'exec':",
-        "if args[0] == 'exec':\n    print('no eligible worker'); sys.exit(101)"))
+        f"if args[0] == 'exec':\n    print({diagnostic!r}); sys.exit(101)"))
     result = r.exec([sys.executable, '-c', 'open("must-not-run","w").close()'])
     assert result['state'] == 'needs_review' and not result['source_lock_released']
-    assert result['result']['data']['rch_outcome'] == 'worker_unavailable'
+    assert result['result']['data']['rch_outcome'] == outcome and message in result['error']
+    assert result['result']['data']['local_fallback'] is False
     assert not r.s.imago.joinpath('must-not-run').exists()
     assert not r.fake.with_suffix('.count').exists()

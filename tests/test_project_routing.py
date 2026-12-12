@@ -145,6 +145,55 @@ def test_missing_local_rch_has_no_fallback(routing_stack):
     assert not r.s.imago.joinpath('should-not-exist').exists()
 
 
+def test_hub_rechecks_legacy_rch_success_against_the_original_plan(web):
+    _, app = web
+    store = app.state.store
+    for fields, expected in [
+        ({'provider': 'rch', 'rch': {'identity': {'remote_build_id': 42},
+          'terminal_acknowledged': True, 'exit_code': 23}}, 'failed'),
+        ({}, 'needs_review'),
+    ]:
+        identifier = uuid.uuid4().hex
+        store.execute("""INSERT INTO operations
+            (id,actor,tool,args_summary,fingerprint,state,created,updated,space_id,owner_user_id,authorization_context)
+            VALUES (?, 'panel:alice','routed_exec','{}','hash','running',0,0,'alice','alice',?)""",
+            (identifier, json.dumps({'_execution_plan': {'provider': 'rch'}})))
+        app.state.runtime.complete({'id': identifier}, {'ok': True, 'data': {
+            'exit_code': 0, 'command_ok': True, 'rch_outcome': 'passed', **fields}})
+        row = store.one('SELECT state,result FROM operations WHERE id=?', (identifier,))
+        data = json.loads(row['result'])['data']
+        assert row['state'] == expected and data['command_ok'] is False
+        assert data['rch_outcome'] == ('failed' if fields else 'uncertain')
+
+
+def test_empty_workspace_validates_future_test_policy_on_preview_and_save(web):
+    client, app = web
+    space = client.post('/api/spaces', json={'label': 'Empty', 'idempotency_key': uuid.uuid4().hex}).json()
+    url = '/api/spaces/' + space['id'] + '/execution'
+    before = client.get(url + '?details=true').json()
+    assert before['version'] == 0 and before['routes'] == []
+    first = {'name': 'first', 'actions': ['test'], 'handler': 'require_rch', 'rch': {'worker': 'one'}}
+    second = {**first, 'name': 'second', 'rch': {'worker': 'two'}}
+    deny = {'name': 'maintenance', 'actions': ['test'], 'handler': 'deny'}
+    for hooks in ([first, second], [deny, first, second]):
+        body = {'expected_version': 0, 'settings': {'hooks': hooks}}
+        for response in (client.post(url + '/preview', json=body),
+                         client.put(url, json={**body, 'idempotency_key': uuid.uuid4().hex})):
+            assert response.status_code == 409 and response.json()['error']['code'] == 'EXECUTION_HOOK_CONFLICT'
+        assert client.get(url + '?details=true').json() == before
+    # A previously saved conflict must remain accessible for repair.
+    app.state.store.execute('INSERT INTO space_execution_settings(space_id,settings) VALUES(?,?)',
+        (space['id'], json.dumps({'hooks': [first, second], 'tests': []})))
+    current = client.get(url + '?details=true').json()
+    assert current['settings']['hooks'] == [first, second]
+    for hooks in ([first, {**first, 'name': 'same'}], [deny]):
+        body = {'expected_version': current['version'], 'settings': {'hooks': hooks}}
+        assert client.post(url + '/preview', json=body).json() == {'routes': []}
+        saved = client.put(url, json={**body, 'idempotency_key': uuid.uuid4().hex})
+        assert saved.status_code == 200, saved.text
+        current = saved.json()
+
+
 def test_workspace_preview_conflict_inheritance_and_new_projects(routing_stack):
     r = routing_stack
     url = r.space_path+'/execution'
