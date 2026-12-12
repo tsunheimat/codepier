@@ -115,8 +115,17 @@ jobs:
           expected = os.environ['VERSION']
           if health.get('status') != 'ok' or health.get('version') != expected:
               raise SystemExit(f"healthz reported status {health.get('status')!r} version {health.get('version')!r}; expected ok {expected!r}")
-          if health.get('panel_update') != {'maintenance': False, 'ready': False}:
-              raise SystemExit('Unexpected maintenance state without a host updater: ' + json.dumps(health.get('panel_update')))
+          # Readiness here refers to draining for maintenance, not serving traffic.
+          panel = health.get('panel_update')
+          if not (
+              isinstance(panel, dict)
+              and panel.get('maintenance') is False
+              and panel.get('ready') is False
+              and panel.get('drain_ready') is False
+              and panel.get('phase') == 'inactive'
+              and panel.get('ready_semantics') == 'maintenance_drain_only'
+          ):
+              raise SystemExit('Unexpected maintenance state without a host updater: ' + json.dumps(panel))
           print(json.dumps(health, ensure_ascii=False))
           PY
           curl --silent --show-error --fail --max-time 5 --output /dev/null http://127.0.0.1:8765/agent/manifest.json

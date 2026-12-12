@@ -354,7 +354,12 @@ def test_production_hub_maintenance_and_health(tmp_path,monkeypatch):
     monkeypatch.setenv('HUB_PANEL_UPDATE_SOCKET',str(gate_dir/'updater.sock'))
     app=create_app(str(tmp_path/'real-hub'))
     with TestClient(app) as client:
-        assert client.get('/healthz').json()['panel_update']=={'maintenance':False,'ready':False}
+        panel = client.get('/healthz').json()['panel_update']
+        assert panel['maintenance'] is False
+        assert panel['ready'] is False
+        assert panel['drain_ready'] is False
+        assert panel['phase'] == 'inactive'
+        assert panel['ready_semantics'] == 'maintenance_drain_only'
         (gate_dir/'maintenance.json').write_text('{}')
         result=client.get('/healthz')
         assert result.status_code==200 and result.json()['panel_update']['ready']
