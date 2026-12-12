@@ -5,6 +5,30 @@ panel-only, device-owner/instance-admin operation; a Space role, MCP grant,
 Project execution permission or `allowed_roots` entry does not authorize it.
 The built-in Hub Runner still exposes only its existing Hub-managed roots.
 
+## RCH test dispatch
+
+In **Runner settings → RCH** enable the client and enter its absolute executable
+path. Keep an existing adapter until the stable client has passed a separate
+remote verification with the same state directory behavior. The optional
+`rch.workspace` setting is independent of the hook's job or compilation mode.
+
+| Workspace setting | Behavior |
+| --- | --- |
+| `default` or omitted | Preserve the existing invocation and adapter. |
+| `shared` | Use verified shared paths. In job mode run `rch exec --workspace shared --job -- <argv...>` with any reviewed tool, result and worker options before `--`. |
+
+For shared NFS, configure RCH's shared workspace mapping for the project directory
+and eligible worker. RCH checks the actual cwd and worker mapping. A refusal stops
+the job without switching to a mirror or replaying locally. The Runner supplies
+`RCH_REQUIRE_REMOTE=1` and a private `RCH_STATE_HOME` for each operation.
+Wrappers must honor this directory. Keep it available through recovery.
+
+Disabled, missing and incompatible clients block dispatch. A ready client has
+passed the capability and isolated lease probes. Shared mode also checks CLI
+support. Worker eligibility and directory sharing are checked at dispatch.
+Use **Resources → Execution → Test routing** for [workspace policy and verification](PROJECT_ROUTING.md#require-rch-for-tests).
+Only an acknowledged build identifies a completed remote job.
+
 ## Local approval is independent
 
 Remote writes default to **off**, including on existing Runner installations.

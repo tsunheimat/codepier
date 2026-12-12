@@ -140,8 +140,9 @@ _GUIDES: dict[tuple[str, str], str] = {
     ("query", "vps"): "List saved Runner-owned OpenSSH VPS targets visible to this workspace connection.",
     ("act", "exec"): (
         "Run one-shot execution: supply command for shell (or whole-VPS SSH with target='vps:<id>'), "
-        "args={action:'git', argv:['git',...]} for Git, or args={action:'test', task:'<name>'|argv:[...]} "
-        "for configured/explicit tests preserving RCH hooks."
+        "args={action:'git', argv:['git',...]} for Git. For tests use args={action:'test', task:'unit'} "
+        "or args={action:'test', argv:['bash','scripts/test.sh']}. "
+        "Observe pending work via query(action='job', ids=[operation_id])."
     ),
     ("act", "session"): (
         "Operate persistent shells or interactive PTYs on the original local or saved VPS target "
@@ -323,7 +324,7 @@ def unified_instructions(store, principal) -> str:
     if "exec" in a_acts:
         parts.append(
             "Use act(action='exec') with args={action:'git', argv:['git',...]} for Git, and "
-            "args={action:'test', task:'<name>'} or args={action:'test', argv:[...]} for tests. "
+            "args={action:'test', task:'<name>'} or args={action:'test', argv:['bash','scripts/test.sh']} for tests. "
             "Mandatory RCH test hooks retain their original job; recover via act(action='rch_job') and never replay an uncertain test."
         )
     if "vps" in q_acts:

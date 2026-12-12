@@ -91,8 +91,16 @@ class ProjectRouting:
         else:
             view=select_view(self.store,project,family,selected)
         require_target_consent(self.store,principal,project,view)
-        space,local,_,_=settings(self.store,project)
-        plan=plan_hooks(family,{'provider':'device'},space.hooks,local.hooks)
+        if tool == 'routed_job_control':
+            # A policy edit governs new submissions. A control must still pass
+            # live authorization and match the original source, device and owner.
+            original = self.runtime.operation_row(args['original_operation_id'], principal)
+            plan = json.loads(original.get('authorization_context') or '{}').get('_execution_plan', {})
+            if plan.get('provider') != 'rch' or original['tool'] != 'routed_exec':
+                raise DevError('RCH_ORIGINAL_SCOPE', 'Select the original RCH test operation', 403)
+        else:
+            space,local,_,_=settings(self.store,project)
+            plan=plan_hooks(family,{'provider':'device'},space.hooks,local.hooks)
         if plan['provider']=='rch' and tool not in {'exec','routed_exec','routed_job_control','project_tests_list','get_execution_options'}:
             raise DevError('RCH_EXPLICIT_TEST_REQUIRED','Use exec action=test with direct argv or a configured test task',409)
         context={'family':family,'device_id':view['device_id'],'source_key':view['source_key'],
@@ -117,6 +125,8 @@ class ProjectRouting:
                 raise DevError('TEST_COMMAND_OVERRIDE','A configured test uses its reviewed cwd and environment',400)
             values.update(argv=recipe.argv,command='',task='',cwd=recipe.cwd,
                           timeout_seconds=min(values.get('timeout_seconds',3600),recipe.timeout_seconds))
+        if project.get('_execution_plan', {}).get('provider') == 'rch' and values.get('env'):
+            raise DevError('RCH_ENV_DENIED', 'RCH tests do not accept client environment overrides', 403)
         values.pop('execution_device_id',None)  # Trusted selection is already pinned in the project envelope.
         return 'routed_exec',RoutedExecution.model_validate(values).model_dump()
 
@@ -248,7 +258,9 @@ class ProjectRouting:
             raise DevError('RCH_ORIGINAL_SCOPE','RCH recovery must use the original connection, source, plan and launcher',403)
 
     def complete_control(self,operation,data):
-        if operation['tool']!='routed_job_control' or not data.get('command_ok') or (data.get('rch') or {}).get('terminal_acknowledged') is not True:
+        if (operation['tool']!='routed_job_control' or not data.get('command_ok')
+                or (data.get('rch') or {}).get('terminal_acknowledged') is not True
+                or not (data['rch'].get('identity') or {}).get('remote_build_id')):
             return
         original=self.store.one('SELECT * FROM operations WHERE id=?',(data.get('original_operation_id'),))
         if not original or any(original[k]!=operation[k] for k in ('project_id','device_id','grant_id','owner_user_id','route_context')):
@@ -262,8 +274,68 @@ class ProjectRouting:
         recipes={r.name:r.model_dump() for r in space.tests}
         recipes.update({r.name:r.model_dump() for r in local.tests})
         plan=plan_hooks('test',{'provider':'device'},space.hooks,local.hooks)
-        return {'tests':list(recipes.values()),'provider':plan['provider'],
-                'invocation':{'tool':'exec','action':'test','task':'<name>'}}
+        result = {'tests':list(recipes.values()),'provider':plan['provider'], 'hooks':plan['hooks'],
+                'invocation':{'tool':'exec','action':'test','task':'<name>'},
+                'direct':{'tool':'exec','action':'test','argv':['bash','scripts/test.sh']}}
+        try:
+            view = select_view(self.store, project, 'test')
+            require_target_consent(self.store, principal, project, view)
+            result['device_id'] = view['device_id']
+        except DevError as exc:
+            result['route_error'] = exc.code
+        return result
+
+    def test_routes(self, principal, project_id, proposed, *, validate_only=False):
+        """Resource management preview. Do not dispatch or query a Runner here."""
+        if project_id:
+            projects = [iam.project_in_space(self.store, principal, project_id)]
+        else:
+            projects = self.store.all('SELECT * FROM projects WHERE space_id=? ORDER BY alias,id', (principal.space_id,))
+        routes = []
+        for project in projects:
+            space, local, _, _ = settings(self.store, project)
+            if project_id:
+                local = proposed
+            else:
+                space = proposed
+            row = {'id': project['id'], 'alias': project['alias']}
+            routes.append(row)
+            try:
+                plan = plan_hooks('test', {'provider': 'device'}, space.hooks, local.hooks)
+                row.update(provider=plan['provider'], hooks=plan['hooks'], rch=plan['rch'])
+            except DevError as exc:
+                if validate_only and exc.code != 'EXECUTION_HOOK_DENIED':
+                    raise
+                row.update(error=exc.code, message=exc.message, hooks=exc.details.get('hooks', []),
+                           provider='denied' if exc.status == 403 else 'conflict')
+                continue
+            if validate_only:
+                continue
+            try:
+                view = select_view(self.store, project, 'test')
+            except DevError as exc:
+                row.update(readiness='unavailable', message=exc.message)
+                continue
+            device = view['device_id']
+            info = json.loads(self.store.one('SELECT info FROM devices WHERE id=?', (device,))['info'])
+            status = info.get('rch_status', 'unverified') if plan['provider'] == 'rch' else 'device'
+            row.update(device_id=device, device_name=view['device_name'],
+                       readiness=status if self.runtime.online(device) else 'offline',
+                       workspace=info.get('rch_workspace', 'default'))
+            # Never share another connection's receipt through resource settings.
+            last = self.store.one("""SELECT id,updated FROM operations WHERE space_id=? AND project_id=? AND device_id=?
+                AND owner_user_id=? AND grant_id IS NULL AND tool='routed_exec' AND state IN ('succeeded','failed')
+                AND json_extract(result,'$.data.provider')='rch'
+                AND json_extract(result,'$.data.rch.terminal_acknowledged')=1
+                AND json_extract(result,'$.data.rch.identity.remote_build_id')>0 ORDER BY updated DESC LIMIT 1""",
+                (principal.space_id, project['id'], device, principal.user_id))
+            if last:
+                try:
+                    self.runtime.operation_row(last['id'], principal, status_only=True)
+                except DevError:
+                    continue
+                row['last_verified'] = last
+        return routes
 
     def options(self,project,principal,action='shell'):
         return execution_options(self.store,self.runtime,principal,project,action)

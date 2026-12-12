@@ -647,7 +647,7 @@ def build_act_description(actions: list[str]) -> str:
     ]
     if "exec" in actions:
         parts.append(
-            "exec runs shell commands, git (args={action:'git', argv:['git',...]}), configured/argv tests (args={action:'test', task|argv}), or whole-VPS SSH (target='vps:<id>')."
+            "exec runs shell commands, git (args={action:'git', argv:['git',...]}), tests (args={action:'test', task:'unit'} or args={action:'test', argv:['bash','scripts/test.sh']}), or whole-VPS SSH (target='vps:<id>')."
         )
     if "session" in actions:
         parts.append(
@@ -743,12 +743,24 @@ def compact_unified_definitions(
         if "import" in act_actions:
             act_props["file"] = NativeFile.model_json_schema()
             act_meta["openai/fileParams"] = ["file"]
+        if "exec" in act_actions:
+            act_props["args"]["description"] = (
+                "For exec tests use args.action='test' with exactly one of argv or task."
+            )
         act_schema: dict[str, Any] = {
             "type": "object",
             "additionalProperties": False,
             "required": ["action"],
             "properties": act_props,
         }
+        if "exec" in act_actions:
+            from shared.core_contracts import Exec
+            properties = Exec.model_json_schema()["properties"]
+            act_schema["if"] = {"properties": {"action": {"const": "exec"}}}
+            act_schema["then"] = {"properties": {"args": {
+                "properties": {k: properties[k] for k in ("action", "argv", "task")},
+                "propertyNames": {"enum": list(properties)},
+            }}}
         definitions.append(
             {
                 "name": "act",

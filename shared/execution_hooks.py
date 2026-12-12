@@ -21,13 +21,13 @@ def plan_hooks(family, route_settings, space_hooks=(), project_hooks=()):
             hook = value if isinstance(value, ExecutionHook) else ExecutionHook.model_validate(value)
             if family not in hook.actions:
                 continue
+            applied.append({'source': source, 'name': hook.name, 'handler': hook.handler})
             if hook.handler == 'deny':
-                raise DevError('EXECUTION_HOOK_DENIED', hook.reason or 'Execution denied by ' + source + ' hook ' + hook.name, 403)
+                raise DevError('EXECUTION_HOOK_DENIED', hook.reason or 'Execution denied by ' + source + ' hook ' + hook.name, 403, hooks=applied)
             if hook.handler == 'require_rch':
                 proposed = hook.rch.model_dump()
                 if required is not None and proposed != required:
-                    raise DevError('EXECUTION_HOOK_CONFLICT', 'Conflicting mandatory RCH policies; no command was dispatched', 409)
+                    raise DevError('EXECUTION_HOOK_CONFLICT', 'Conflicting mandatory RCH policies; no command was dispatched', 409, hooks=applied)
                 provider, rch, required = 'rch', proposed, proposed
-            applied.append({'source': source, 'name': hook.name, 'handler': hook.handler})
     return {'provider': provider, 'rch': rch if provider == 'rch' else None,
             'hooks': applied, 'hook_protocol': 1, 'local_fallback': False}

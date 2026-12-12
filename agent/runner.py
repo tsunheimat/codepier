@@ -226,7 +226,11 @@ class Agent:
                 print(f"[Agent] 新配置无效，继续使用原配置：{exc}", file=sys.stderr)
 
     async def connect_once(self):
+        from agent.routed_execution import client_readiness
         config = self.config
+        self.rch_status = await client_readiness(self)
+        if config is not self.config:
+            return
         base = config["hub_url"]
         ws_url = ("wss://" if base.startswith("https://") else "ws://") + base.split("://", 1)[1] + "/agent/ws/" + config["device_id"]
         async with websockets.connect(ws_url, open_timeout=15, ping_interval=20, ping_timeout=25,
@@ -246,6 +250,8 @@ class Agent:
                       "version": VERSION, "build": self.build.describe(), "platform": platform.system(), "hostname": platform.node(),
                       "python": platform.python_version(), "roots": config["allowed_roots"], "capabilities": list(TOOLS),
                       "shell_enabled": bool(config.get("shell", {}).get("enabled")), "workspace_protocol": 1,
+                      "rch_status": getattr(self, "rch_status", "disabled"),
+                      "rch_workspace": config.get("rch", {}).get("workspace", "default"),
                       "ssh_enabled": bool(config.get("ssh", {}).get("enabled")),
                       "execution_sessions": {"enabled": bool(config.get("sessions", {}).get("enabled")),
                           "persistent_shell": True, "pty": os.name == "posix"},

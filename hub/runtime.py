@@ -375,6 +375,9 @@ class Runtime:
         row = self.operation_row(id, principal)
         result = dict(row)
         result.pop('authorization_context',None)
+        if row['tool'] in {'routed_exec', 'routed_job_control'}:
+            plan = json.loads(row.get('authorization_context') or '{}').get('_execution_plan', {})
+            result['configured_provider'] = plan.get('provider')
         if principal.grant_id:
             result.pop('space_id',None)
             result.pop('owner_user_id',None)
@@ -1228,7 +1231,10 @@ class Runtime:
         elif op["tool"] in {"routed_exec", "routed_job_control", "tasks_run", "shell_exec", "ssh_exec", "vps_exec", "exec", "validation_run", "git_status", "git_diff", "git_log"} and result["ok"]:
             if not data.get("command_ok", False):
                 state = "failed"
-                error = {"message": "本机任务执行超时" if data.get("timed_out") else f"本机任务退出码 {data.get('exit_code')}；请查看操作输出"}
+                if data.get('provider') == 'rch':
+                    error = {'message': f"RCH 退出码 {data.get('exit_code')}，请查看远程任务输出"}
+                else:
+                    error = {"message": "本机任务执行超时" if data.get("timed_out") else f"本机任务退出码 {data.get('exit_code')}；请查看操作输出"}
         if op['tool'] in COMPUTER_TOOLS and data.get('native_is_error'):
             state = 'needs_review' if data.get('action_outcome') == 'uncertain' else 'failed'
             error = {'message': '原生桌面工具报错；检查本机权限与界面，勿盲目重放输入'}
@@ -1238,6 +1244,10 @@ class Runtime:
         if data.get("remote_execution_uncertain") or error.get("code") in {"RCH_ALREADY_SUBMITTED", "RCH_JOB_IDENTITY_CHANGED", "RCH_EXECUTION_UNCERTAIN"}:
             state = "needs_review"
             error = {"message": "Remote execution outcome is unconfirmed; observe the original operation or session, never replay it"}
+            if data.get('rch_outcome') == 'source_unshared':
+                error = {'message': 'RCH cannot share this working directory with the selected worker. Check the shared workspace mapping and inspect the original operation.'}
+            elif data.get('rch_outcome') == 'worker_unavailable':
+                error = {'message': 'No eligible RCH worker available. Inspect the original operation. Local fallback is disabled.'}
         self.routing.complete_control(op, data)
         raw_out = data.get("output") if "output" in data else None
         final_out, seq_bump = self.operation_output.prepare_terminal(op, raw_out)
@@ -1414,6 +1424,10 @@ class Runtime:
                 info["device_actions"] = sorted(set(actions) & DEVICE_ACTIONS)
             info["management"] = public_management(hello.get("management"))
             info["shell_enabled"] = hello.get("shell_enabled") is True
+            if hello.get('rch_status') in ('disabled', 'missing', 'incompatible', 'ready'):
+                info['rch_status'] = hello['rch_status']
+            if hello.get('rch_workspace') in ('default', 'shared'):
+                info['rch_workspace'] = hello['rch_workspace']
             info["ssh_enabled"] = hello.get("ssh_enabled") is True
             info["workspace_protocol"] = connection.workspace_protocol
             info["execution_sessions"] = hello.get("execution_sessions", {})

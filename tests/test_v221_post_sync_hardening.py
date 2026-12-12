@@ -709,6 +709,18 @@ def test_part3_test_workflow_rch_hooks_no_rerun_and_defaults_and_sessions(harden
         )
         names = [t["name"] for t in tests_view["tests"]]
         assert "unit-check" in names
+        assert tests_view["provider"] == "rch"
+        help_view = server.mcp("query", {"action": "help", "args": {
+            "tool": "act", "action": "exec", "detail": "schema"}})["views"]["run"]
+        assert "type" not in help_view["argsSchema"]["properties"]
+        assert "test" in help_view["argsSchema"]["properties"]["action"]["enum"]
+        assert help_view["example"]["args"] == {"action": "test", "task": "smoke"}
+        for invalid in ({"type": "test", "argv": ["echo"]}, {"type": "test", "task": "unit-check"},
+                        {"type": "test", "action": "test", "task": "unit-check"}):
+            denied = server.mcp("act", {"action": "exec", "project": "codepier", "args": invalid,
+                "idempotency_key": uuid.uuid4().hex}, expect_error=True)
+            assert denied["error"]["code"] == "INVALID_ARGUMENTS"
+        assert not rch_count_file.exists()
 
         # Configured test enforces reviewed cwd/env (`TEST_COMMAND_OVERRIDE` if caller tries to inject `env`)!
         override_err = server.mcp(
@@ -724,16 +736,20 @@ def test_part3_test_workflow_rch_hooks_no_rerun_and_defaults_and_sessions(harden
         assert override_err["error"]["code"] == "TEST_COMMAND_OVERRIDE"
 
         # 2. Named test `act(action="exec", args={"action":"test","task":"unit-check"})` runs via RCH!
+        named_key = uuid.uuid4().hex
         named_run = server.mcp(
             "act",
             {
                 "action": "exec",
                 "project": "codepier",
                 "args": {"action": "test", "task": "unit-check"},
-                "idempotency_key": uuid.uuid4().hex,
+                "idempotency_key": named_key,
             },
         )
         named_op_id = named_run["operation_id"]
+        retry = server.mcp("act", {"action": "exec", "project": "codepier",
+            "args": {"action": "test", "task": "unit-check"}, "idempotency_key": named_key})
+        assert retry["operation_id"] == named_op_id
         if named_run.get("pending"):
             named_run = server.finish(named_run)
         named_op_data = server.must(server.client.get(f"/api/operations/{named_op_id}"))["result"]["data"]
@@ -765,7 +781,7 @@ def test_part3_test_workflow_rch_hooks_no_rerun_and_defaults_and_sessions(harden
         assert counter_file.read_text(encoding="utf-8") == "1"
         assert len(rch_count_file.read_text(encoding="utf-8").splitlines()) == 1
 
-        # 4. Explicit argv test `act(action="exec", args={"action":"test","argv":[...]})` retains `family='test'` & RCH!
+        # 4. Direct argv uses the same explicit test route as a named task.
         argv_run = server.mcp(
             "act",
             {

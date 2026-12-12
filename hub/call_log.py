@@ -194,6 +194,8 @@ def register_call_log(app, runtime, auth):
             return runtime.session_activity.detail(identifier, principal)
         original = runtime.operation(identifier, principal)
         row = public_row({key: value for key, value in original.items() if key not in {"result", "output"}})
+        if original.get('configured_provider'):
+            row['configured_provider'] = original['configured_provider']
         row.update(kind='native', sessions=runtime.session_activity.session_refs('native', identifier, principal),
                    resources=runtime.session_activity.resources('native', identifier, principal, original.get('project_id')),
                    observations=runtime.session_activity.observations('native', identifier, principal))

@@ -46,6 +46,7 @@ window.CodePierSpaces = (() => {
     ['projects', 'Projects'],
     ['sources', 'Folder / Storage Pool'],
     ['devices', 'Devices'],
+    ['execution', 'Execution · 测试路由'],
     ['vps', 'VPS'],
     ['profiles', 'Profiles'],
     ['connections', 'MCP Connections'],
@@ -62,7 +63,10 @@ window.CodePierSpaces = (() => {
     if (rules.some((rule) => rule.all_vps)) return 'VPS 策略范围：全部当前及未来';
     const count = new Set(rules.flatMap((rule) => rule.vps || [])).size;
     if (count) return 'VPS 策略范围：' + count + ' 项（连接状态另计）';
-    return 'VPS 策略范围：0 项' + (emptyConsent ? ' · 固定连接未获 VPS 授权。核对成员与 Profile 后，重新授权新连接。' : '');
+    return (
+      'VPS 策略范围：0 项' +
+      (emptyConsent ? ' · 固定连接未获 VPS 授权。核对成员与 Profile 后，重新授权新连接。' : '')
+    );
   }
 
   function viewIntent() {
@@ -193,11 +197,376 @@ window.CodePierSpaces = (() => {
     );
   }
 
+  async function executionSpaces() {
+    const out = await api('/api/spaces');
+    return panel(
+      'Test routing · 测试路由',
+      out.spaces
+        .filter((s) => manage(s, 'resources'))
+        .map((s) =>
+          row(
+            s.label,
+            '配置所有当前和未来项目的默认测试策略，查看项目覆盖。',
+            `<a class="btn" href="#spaces/${enc(s.id)}/execution">管理测试路由</a>`,
+          ),
+        )
+        .join('') || empty('需要工作空间资源管理权限。'),
+    );
+  }
+
+  const executionPath = (space, id) =>
+    (id ? '/api/projects/' + enc(id) : root(space.id)) + '/execution';
+  const clientStates = {
+    disabled: 'RCH 未启用',
+    missing: '找不到可执行文件',
+    incompatible: '客户端不兼容',
+    unverified: '尚未检查客户端',
+    ready: '可提交 · 尚需验证工作目录与 Worker',
+    offline: 'Runner 离线',
+    unavailable: 'Runner 不可用',
+    device: '使用常规执行设备',
+  };
+  function routeSummary(route) {
+    const sources = (route.hooks || []).map(
+      (h) => (h.source === 'space' ? '工作空间' : '项目') + ' / ' + h.name,
+    );
+    const pin = route.rch;
+    const provider = {
+      rch: 'RCH · 禁止本机回退',
+      device: 'Runner',
+      denied: '已拒绝',
+      conflict: '策略冲突',
+    }[route.provider];
+    return `<strong>${esc(provider)}</strong> · ${esc(sources.join(' + ') || (route.error ? route.error : '默认'))}
+      ${pin ? `<br>Worker · ${esc(pin.worker || '自动')} · Profile · ${esc(pin.profile || '自动')} · ${esc(pin.mode)}` : ''}
+      ${route.device_id ? `<br>Runner · ${esc(route.device_name)} <code>${esc(route.device_id)}</code>` : ''}
+      ${route.readiness ? `<br>${esc(clientStates[route.readiness])}${pin && route.workspace === 'shared' ? ' · 共享工作区' : ''}` : ''}
+      ${route.message ? `<p role="alert">${esc(route.message)}</p>` : ''}`;
+  }
+  function executionPage(data) {
+    const hooks = data.settings.hooks.filter((h) => h.actions.includes('test'));
+    return panel(
+      'Test routing · 测试路由',
+      `<p>工作空间默认策略适用于当前及未来项目。只有显式测试请求受此规则约束，普通 Shell 命令不会被重新分类。</p>
+      <p class="form-note">${esc(hooks.map((h) => h.name + ' · ' + h.handler).join('，') || '无工作空间测试规则')} · ${data.settings.tests.length} 个命名测试 · v${data.version}</p>
+      <p>代理可直接提交 argv。保存和预览不会执行测试。「运行验证」会单独提交一次 <code>hostname</code>。<a href="#resources/devices">Devices → Runner 设置</a></p>
+      <div data-test-routes>${
+        data.routes
+          .map((r) =>
+            row(
+              r.alias,
+              routeSummary(r) +
+                (r.last_verified
+                  ? `<p>上次已确认的面板执行 · ${esc(timeText(r.last_verified.updated))} ${button('test-receipt', '查看回执', r.last_verified.id)}</p>`
+                  : r.provider === 'rch'
+                    ? '<p>尚无已确认的面板执行</p>'
+                    : ''),
+              button('edit-execution', '项目策略', r.id) +
+                (r.provider === 'rch'
+                  ? button(
+                      'verify-test',
+                      '运行验证',
+                      r.id,
+                      ['offline', 'missing', 'disabled', 'incompatible', 'unavailable'].includes(
+                        r.readiness,
+                      )
+                        ? 'disabled'
+                        : '',
+                    )
+                  : ''),
+            ),
+          )
+          .join('') || empty('新建项目后将自动继承工作空间策略。')
+      }</div>`,
+      button('edit-execution', '工作空间策略'),
+    );
+  }
+
+  async function verifyTest(id) {
+    // A resource refresh may replace the clicked row before admission returns.
+    // Bind the receipt to this dialog and login instead of that transient node.
+    const dialog = modal(
+      'RCH · 运行验证',
+      '<p role="status">正在提交 hostname…</p>',
+      '<button class="btn" data-resume-verification hidden>核对原请求</button>',
+    );
+    const current = viewIntent(),
+      key = newKey(),
+      resume = $('[data-resume-verification]', dialog);
+    let operation;
+    const observe = async () => {
+      if (!current() || !dialog.isConnected) return;
+      try {
+        if (!operation) {
+          const receipt = await post(executionPath(null, id) + '/verify', { idempotency_key: key });
+          operation = receipt.operation_id;
+        }
+        if (current() && dialog.isConnected) await operationDetail(operation);
+      } catch (error) {
+        if (!current() || !dialog.isConnected) return;
+        operation ||= error.operation_id;
+        $('[role="status"]', dialog).textContent = error.message + ' · ' + (operation || key);
+        resume.hidden = !operation && error.status >= 400 && error.status < 500;
+      }
+    };
+    resume.onclick = () => busy(resume, observe);
+    await observe();
+  }
+
+  async function executionEditor(space, id, warning = '') {
+    const intent = viewIntent(),
+      url = executionPath(space, id);
+    const [saved, parent] = await Promise.all([
+      api(url + '?details=true'),
+      id ? api(executionPath(space)) : null,
+    ]);
+    if (!intent()) return;
+    const settings = saved.settings;
+    const inherited = parent?.settings;
+    const rules = settings.hooks.flatMap((h, i) =>
+      h.actions.length === 1 && h.actions[0] === 'test' ? [[String(i), h.name]] : [],
+    );
+    const inheritedTasks = (inherited?.tests || [])
+      .map((task) =>
+        row(
+          task.name,
+          `${esc(task.description)} · <code>${esc(json(task.argv))}</code> · ${esc(task.cwd)} · ${task.timeout_seconds}s`,
+          `<button type="button" class="btn small" data-override="${esc(task.name)}">覆盖</button>`,
+        ),
+      )
+      .join('');
+    const d = modal(
+      '测试路由 · ' + (id ? saved.routes[0].alias : space.label),
+      `<form id="workspace-form" class="test-editor">
+      <p class="form-note">${id ? '项目规则不能移除工作空间要求。同名测试会覆盖继承的定义。' : '适用于此工作空间的所有当前及未来项目。'} 保存不会启动测试。</p>
+      ${
+        inherited
+          ? `<h3>继承的规则</h3>${esc(
+              inherited.hooks
+                .filter((h) => h.actions.includes('test'))
+                .map((h) => h.name + ' · ' + h.handler + ' · ' + (h.rch?.worker || '自动'))
+                .join('，') || '无',
+            )}`
+          : ''
+      }
+      ${select('rule', '编辑测试规则', [...rules, ['new', '新增规则']], rules[0]?.[0] || 'new')}
+      <div data-test-hook></div>
+      <p class="form-note">要求 RCH 时禁止本机回退。Worker 和 Profile 留空表示自动选择。仅修改所选规则，保留其他规则和高级选项。</p>
+      ${inheritedTasks ? `<h3>继承的命名测试</h3>${inheritedTasks}` : ''}
+      <h3>${id ? '项目' : '工作空间'}命名测试</h3>
+      <div data-tests></div>
+      <button type="button" class="btn" data-add-test>添加测试</button>
+      <p data-test-status role="status">${esc(warning)}</p><div data-review></div></form>`,
+      `<button class="btn ghost" data-action="close-modal">取消</button>
+       <button class="btn" data-preview>预览变更</button>
+       <button class="btn primary" data-save-tests disabled>保存</button>`,
+      true,
+    );
+    const f = $('#workspace-form', d),
+      v = f.elements,
+      review = $('[data-review]', d),
+      saveButton = $('[data-save-tests]', d),
+      status = $('[data-test-status]', d),
+      list = $('[data-tests]', d),
+      current = viewIntent();
+    let approved = null,
+      revision = 0;
+    function invalidate() {
+      revision++;
+      approved = null;
+      saveButton.disabled = true;
+      review.replaceChildren();
+      status.textContent = '预览影响范围后保存。';
+    }
+    function drawHook() {
+      const h = settings.hooks[v.rule.value];
+      $('[data-test-hook]', f).innerHTML =
+        select(
+          'handler',
+          '执行策略',
+          [
+            ['', id ? '无项目规则 · 保留继承' : '不要求 RCH'],
+            ['require_rch', 'Require RCH for tests · 要求 RCH'],
+            ['deny', '拒绝测试'],
+          ],
+          h?.handler || '',
+        ) +
+        '<div data-rch-options class="test-fields">' +
+        field(
+          'worker',
+          'Worker',
+          h?.rch?.worker,
+          'maxlength="100" pattern="[a-zA-Z0-9_.\\-]*" placeholder="自动"',
+        ) +
+        field(
+          'profile',
+          'Profile',
+          h?.rch?.profile,
+          'maxlength="100" pattern="[a-zA-Z0-9_.\\-]*" placeholder="自动"',
+        ) +
+        '</div>' +
+        field('reason', '拒绝原因', h?.reason, 'maxlength="300"');
+      v.handler.onchange = () => {
+        $('[data-rch-options]', f).hidden = v.handler.value !== 'require_rch';
+        v.reason.parentElement.hidden = v.handler.value !== 'deny';
+        v.worker.disabled = v.profile.disabled = v.handler.value !== 'require_rch';
+      };
+      v.handler.onchange();
+    }
+    drawHook();
+    v.rule.onchange = drawHook;
+    const argument = (value) =>
+      `<div class="test-arg">${textArea('arg', '参数', value, 'maxlength="8192"')}<button type="button" class="btn small" data-remove-arg>移除参数</button></div>`;
+    function addTest(task = {}, index = -1) {
+      list.insertAdjacentHTML(
+        'beforeend',
+        `<fieldset data-test-index="${index}"><legend>命名测试</legend>
+        <div class="test-fields">${field('test_name', '名称', task.name, 'required maxlength="80"')}
+        ${field('cwd', '相对工作目录', task.cwd || '.', 'required maxlength="1024"')}
+        ${field('timeout', '超时秒数', task.timeout_seconds ?? 3600, 'type="number" required min="1" max="86400"')}</div>
+        ${textArea('description', '说明', task.description, 'maxlength="500"')}
+        <p class="form-note">首项是可执行文件。每项只传递一个参数，保留空格和空参数。</p>
+        <div data-argv>${(task.argv || ['']).map(argument).join('')}</div>
+        <div class="actions"><button type="button" class="btn small" data-add-arg>添加参数</button>
+        <button type="button" class="btn small danger" data-remove-test>移除测试</button></div></fieldset>`,
+      );
+    }
+    settings.tests.forEach(addTest);
+    f.dataset.address = location.hash;
+    f.oninput = f.onchange = (event) => {
+      const group = event.target.closest('[data-test-index]');
+      if (group) group.dataset.changed = 'true';
+      invalidate();
+    };
+    f.onsubmit = (event) => event.preventDefault();
+    f.onclick = (event) => {
+      const b = event.target.closest('button');
+      if (!b) return;
+      const group = b.closest('[data-test-index]');
+      if (group) group.dataset.changed = 'true';
+      if (b.hasAttribute('data-add-test')) addTest();
+      if (b.dataset.override) {
+        const existing = $$('[name="test_name"]', f).find((el) => el.value === b.dataset.override);
+        if (existing) return existing.focus();
+        addTest(inherited.tests.find((t) => t.name === b.dataset.override));
+      }
+      if (b.hasAttribute('data-remove-test')) group.remove();
+      if (b.hasAttribute('data-add-arg'))
+        $('[data-argv]', group).insertAdjacentHTML('beforeend', argument(''));
+      if (b.hasAttribute('data-remove-arg')) b.closest('.test-arg').remove();
+      invalidate();
+      d.dataset.editorDirty = 'true';
+    };
+    function draft() {
+      const hooks = [...settings.hooks],
+        i = v.rule.value,
+        h = hooks[i];
+      if (v.handler.value) {
+        let name = 'remote-tests';
+        for (let n = 2; hooks.some((entry) => entry.name === name); n++) name = 'remote-tests-' + n;
+        const rule = { ...(h || { name, actions: ['test'] }), handler: v.handler.value };
+        if (rule.handler === 'require_rch')
+          rule.rch = {
+            mode: 'job',
+            require_remote: true,
+            ...h?.rch,
+            worker: v.worker.value,
+            profile: v.profile.value,
+          };
+        else rule.reason = v.reason.value;
+        if (h) hooks[i] = rule;
+        else hooks.push(rule);
+      } else if (h) hooks.splice(Number(i), 1);
+      const tests = $$('[data-test-index]', list).map((group) => {
+        const original = settings.tests[group.dataset.testIndex];
+        // Textareas normalize CRLF. Do not rewrite a reviewed argv when the
+        // administrator only edits a rule or another test.
+        if (original && !group.dataset.changed) return original;
+        const get = (name) => $('[name="' + name + '"]', group).value;
+        const argv = $$('[name="arg"]', group).map((el) => el.value);
+        if (!argv[0]?.trim()) throw new Error('每个测试都需要可执行文件。');
+        return {
+          ...original,
+          name: get('test_name'),
+          description: get('description'),
+          cwd: get('cwd'),
+          timeout_seconds: Number(get('timeout')),
+          argv,
+        };
+      });
+      return { ...settings, hooks, tests };
+    }
+    const stale = async (error) => {
+      if (!current() || !d.isConnected) return;
+      if (error.code === 'VERSION_CHANGED') {
+        await executionEditor(space, id, '版本冲突，已重新读取保存的设置。请重新核对修改。');
+      } else status.textContent = error.message;
+    };
+    $('[data-preview]', d).onclick = (event) =>
+      busy(event.currentTarget, async () => {
+        if (!current() || !f.reportValidity()) return;
+        invalidate();
+        const seq = revision;
+        try {
+          const next = draft();
+          const out = await post(url + '/preview', {
+            expected_version: saved.version,
+            settings: next,
+          });
+          if (!current() || !d.isConnected || revision !== seq) return;
+          const conflict = out.routes.some((r) => r.provider === 'conflict');
+          const changes = ['hooks', 'tests'].flatMap((key) => {
+            const before = settings[key],
+              after = next[key];
+            const updated = after.filter((x) => !before.some((y) => json(y) === json(x)));
+            const removed = before.filter((x) => !after.some((y) => x.name === y.name));
+            return [
+              ...updated.map((x) => '新增或修改 · ' + x.name),
+              ...removed.map((x) => '移除 · ' + x.name),
+            ];
+          });
+          review.innerHTML = `<h3>审核变更 · v${saved.version}</h3><p>${esc(changes.join('，') || '没有变更')}</p>
+          <h3>影响范围 · ${out.routes.length} 个项目${id ? '' : '及未来项目'}</h3>${out.routes.map((r) => row(r.alias, routeSummary(r))).join('')}`;
+          status.textContent = conflict ? '策略冲突，未保存。' : '预览完成，未启动测试。';
+          if (!conflict && changes.length) {
+            approved = change(saved, { settings: next }, newKey());
+            saveButton.disabled = false;
+          }
+          status.scrollIntoView({ block: 'nearest' });
+        } catch (error) {
+          await stale(error);
+        }
+      });
+    saveButton.onclick = () =>
+      busy(saveButton, async () => {
+        if (!current() || !approved || !d.isConnected) return;
+        const body = approved;
+        for (const control of f.elements) control.disabled = true;
+        $('[data-preview]', d).disabled = true;
+        try {
+          await save(url, body, true);
+          if (!current() || !d.isConnected) return;
+          await closeModal(d);
+          if (route().id === space.id) await renderPage(false);
+          toast('已保存，未启动测试。');
+        } catch (error) {
+          await stale(error);
+          if (d.isConnected) {
+            for (const control of f.elements) control.disabled = false;
+            $('[data-preview]', d).disabled = false;
+            v.handler.onchange();
+          }
+        }
+      });
+  }
+
   async function html() {
     const address = route(),
       login = S.session,
       page = location.hash,
       renderSeq = S.renderSeq;
+    const editor = $('.test-editor');
+    if (editor && editor.dataset.address !== page) await closeModal(editor.closest('.modal'));
     if (!address.id) {
       const out = await api('/api/spaces');
       if (login !== S.session || page !== location.hash || renderSeq !== S.renderSeq) return '';
@@ -207,13 +576,16 @@ window.CodePierSpaces = (() => {
     const space = await api(root(address.id));
     const allowedTabs = tabs.filter(
       ([id]) =>
-        !['members', 'sources', 'devices', 'mcp'].includes(id) ||
+        !['members', 'sources', 'devices', 'execution', 'mcp'].includes(id) ||
         manage(space, id === 'members' ? 'members' : 'resources'),
     );
     if (!allowedTabs.some(([id]) => id === address.tab))
       throw new Error('这个工作空间没有提供该管理页面。');
     let data, content;
-    if (address.tab === 'mcp') {
+    if (address.tab === 'execution') {
+      data = await api(root(space.id) + '/execution?details=true');
+      content = executionPage(data);
+    } else if (address.tab === 'mcp') {
       content =
         (await CodePierGateway.html(space.id)) + (await CodePierExternalPlugins.html(space.id));
     } else {
@@ -1880,6 +2252,12 @@ window.CodePierSpaces = (() => {
             const id = b.dataset.id,
               old = find(id);
             switch (b.dataset.wsAction) {
+              case 'edit-execution':
+                return executionEditor(space, id);
+              case 'verify-test':
+                return verifyTest(id);
+              case 'test-receipt':
+                return operationDetail(id);
               case 'new-space':
                 return newSpace();
               case 'settings':
@@ -1986,6 +2364,7 @@ window.CodePierSpaces = (() => {
     projectEditor,
     projectDetail,
     projectCollection,
+    executionSpaces,
     newConnection,
     consent,
     inventoryHTML,

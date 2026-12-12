@@ -151,6 +151,44 @@ window.CodePierCallLog = (() => {
     if (text === undefined || text === null || text === '') return '';
     return `<details class="call-section" data-call-section="${name}" ${open ? 'open' : ''}><summary>${esc(title)}<small>${text.length.toLocaleString()} 字符${truncated ? ' · 已截断' : ''}</small></summary><div class="call-section-tools"><button type="button" class="btn ghost small" data-call-copy="${name}">${icon('copy')}复制已脱敏内容</button></div><pre tabindex="0">${esc(text)}</pre></details>`;
   }
+  function executionReceipt(r) {
+    const data = r.result?.data || {},
+      job = data.rch;
+    if (r.configured_provider !== 'rch' && data.provider !== 'rch') return '';
+    const build =
+      job?.build_id ||
+      (Number.isSafeInteger(job?.identity?.remote_build_id) ? job.identity.remote_build_id : '');
+    const ack = job?.terminal_acknowledged === true;
+    const outcome = {
+      source_unshared: '目录未映射',
+      worker_unavailable: '无可用 Worker',
+      failed: '远程任务失败',
+      passed: '远程任务完成',
+      uncertain: '结束状态未确认',
+    }[data.rch_outcome];
+    const original = data.original_operation_id || r.id;
+    const beforeLaunch = [
+      'RCH_INCOMPATIBLE',
+      'RCH_ENV_DENIED',
+      'RCH_MISSING',
+      'RCH_LOCAL_DISABLED',
+      'RCH_SOURCE_UNSHARED',
+    ].includes(r.result?.error?.code);
+    const guidance = beforeLaunch
+      ? '检查 Runner 设置。本次请求没有启动测试。'
+      : r.pending
+        ? '操作尚未结束。刷新原回执查看进度。'
+        : !ack || !build
+          ? '无法确认远程执行结果。请勿重复提交命令。'
+          : '';
+    return `<section class="test-receipt"><h3>测试路由 · RCH</h3>
+      <p>配置要求远程执行 · Runner <code>${esc(r.device_id)}</code></p>
+      <p>${esc(outcome || r.result?.error?.code || '请核对执行回执')} · Worker <code>${esc(job?.worker_id || '未确认')}</code> · Build <code>${esc(build || '未确认')}</code></p>
+      <p>远程退出码 ${esc(job?.exit_code ?? '未知')} · 终态确认 ${ack ? '已收到' : '未收到'}</p>
+      ${guidance ? `<p>${guidance}</p>` : ''}
+      ${beforeLaunch ? '' : `<p>通过原连接调用 <code>process(operation="rch_job", project="${esc(r.project_id)}", options={original_operation_id:"${esc(original)}", action:"observe"}, idempotency_key=…)</code>。可选 recover 或 cancel。</p>`}</section>`;
+  }
+
   function detailHTML(d) {
     if (d.kind && d.kind !== 'native')
       return `<div class="call-detail-toolbar"><code>${esc(d.id)}</code><button class="btn ghost small" data-call-copy="all">复制已脱敏详情</button><button class="btn ghost small" data-call-action="detail-refresh">刷新详情</button></div><p>${correlation(d)}</p><p>${esc(d.state_note)}</p><dl class="call-facts"><div><dt>方法 / 动作</dt><dd>${esc(d.method)} · ${esc(d.action || d.tool)}</dd></div><div><dt>请求跟踪编号</dt><dd><code>${esc(d.request_id || '未记录')}</code></dd></div><div><dt>最近观测</dt><dd>${esc(stamp(d.updated))}</dd></div></dl>${d.error ? `<p class="notice">${esc(d.error)}</p>` : ''}${(d.receipts || []).map((r) => `<p><a href="#audit/operation/${esc(r.id)}">查看 ${esc(r.tool)} 回执 · ${esc(r.id)}</a></p>`).join('')}${section('调用与关联证据（最多 100 条）', d.observations, 'observations')}${d.kind === 'activity' ? '<p class="form-note">调用观测只保存工具名、授权资源引用与返回状态，未另存参数或结果正文。</p>' : section('外部调用返回结果（不是下游任务完成证明）', d.result, 'result', { truncated: d.display?.truncated })}`;
@@ -175,7 +213,7 @@ window.CodePierCallLog = (() => {
             .join('') || '<li>没有可用的阶段记录，可能由旧版 Agent 执行。</li>'
         }</ol><p class="form-note">只展示已保存的阶段，最多最近 200 项；Hub 时间是收到事件的时刻，不是同步的 Agent 时钟。</p></details>`
       : '';
-    return `<div class="call-detail-toolbar"><span class="muted tiny">${esc(d.actor)}</span><button type="button" class="btn ghost small" data-call-copy="all">${icon('copy')}复制调用详情</button><button type="button" class="btn ghost small" data-call-action="detail-refresh">${icon('refresh')}刷新详情</button></div><dl class="call-facts"><div><dt>操作编号</dt><dd><code>${esc(d.id)}</code></dd></div><div><dt>总历时</dt><dd>${duration(d.elapsed_ms)}</dd></div><div><dt>执行前等待（Hub 观测）</dt><dd>${duration(t.wait_ms)}</dd></div><div><dt>实际执行（本次 Agent 计时）</dt><dd>${duration(t.execution_ms)}</dd></div><div><dt>投递次数</dt><dd>${esc(d.attempts ?? '未记录')}</dd></div><div><dt>当前阶段</dt><dd>${esc(trace?.current?.reason || '未记录')}</dd></div></dl>${d.error ? `<div class="notice call-error" role="note">${esc(typeof d.error === 'string' ? d.error : json(d.error))}</div>` : ''}${d.transport_error ? `<p class="form-note">连接状态：${esc(d.transport_error)}</p>` : ''}${d.display?.truncated ? '<p class="form-note">此详情是有长度限制的已脱敏副本；部分输出或结果已截断，不代表完整记录。</p>' : ''}${section('参数摘要', d.args_summary, 'arguments', { open: true, truncated: d.arguments_truncated })}${section('任务输出（保存的尾部）', d.output, 'output', { truncated: d.output_truncated, open: !!d.error })}${section('保存的返回结果', d.result, 'result', { truncated: d.display?.sections?.result })}${timeline}${section('调用与关联证据（最多 100 条）', d.observations, 'observations')}${d.trace_error ? `<p class="form-note">执行链路暂不可用：${esc(d.trace_error)}</p>` : ''}<p class="form-note">工具状态以执行回执为准；HTTP 200 仅表示请求被接收。未采集的耗时不补造，自动脱敏不能识别所有无标签的秘密值。</p>`;
+    return `<div class="call-detail-toolbar"><span class="muted tiny">${esc(d.actor)}</span><button type="button" class="btn ghost small" data-call-copy="all">${icon('copy')}复制调用详情</button><button type="button" class="btn ghost small" data-call-action="detail-refresh">${icon('refresh')}刷新详情</button></div><dl class="call-facts"><div><dt>操作编号</dt><dd><code>${esc(d.id)}</code></dd></div><div><dt>总历时</dt><dd>${duration(d.elapsed_ms)}</dd></div><div><dt>执行前等待（Hub 观测）</dt><dd>${duration(t.wait_ms)}</dd></div><div><dt>实际执行（本次 Agent 计时）</dt><dd>${duration(t.execution_ms)}</dd></div><div><dt>投递次数</dt><dd>${esc(d.attempts ?? '未记录')}</dd></div><div><dt>当前阶段</dt><dd>${esc(trace?.current?.reason || '未记录')}</dd></div></dl>${executionReceipt(d)}${d.error ? `<div class="notice call-error" role="note">${esc(typeof d.error === 'string' ? d.error : json(d.error))}</div>` : ''}${d.transport_error ? `<p class="form-note">连接状态：${esc(d.transport_error)}</p>` : ''}${d.display?.truncated ? '<p class="form-note">此详情是有长度限制的已脱敏副本；部分输出或结果已截断，不代表完整记录。</p>' : ''}${section('参数摘要', d.args_summary, 'arguments', { open: true, truncated: d.arguments_truncated })}${section('任务输出（保存的尾部）', d.output, 'output', { truncated: d.output_truncated, open: !!d.error })}${section('保存的返回结果', d.result, 'result', { truncated: d.display?.sections?.result })}${timeline}${section('调用与关联证据（最多 100 条）', d.observations, 'observations')}${d.trace_error ? `<p class="form-note">执行链路暂不可用：${esc(d.trace_error)}</p>` : ''}<p class="form-note">工具状态以执行回执为准；HTTP 200 仅表示请求被接收。未采集的耗时不补造，自动脱敏不能识别所有无标签的秘密值。</p>`;
   }
   async function html(seq) {
     ensureOwner();
@@ -521,5 +559,16 @@ window.CodePierCallLog = (() => {
     opened.clear();
     await renderPage(false);
   }
-  return { html, bind, detach, clear, refresh, schedule, reset, tabs, stateBadge };
+  return {
+    html,
+    bind,
+    detach,
+    clear,
+    refresh,
+    schedule,
+    reset,
+    tabs,
+    stateBadge,
+    executionReceipt,
+  };
 })();

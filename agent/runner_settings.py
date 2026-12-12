@@ -100,6 +100,7 @@ def owner_view(config):
     # saved object only supplied a path or command, without rewriting the file.
     value.setdefault('name', '')
     value.setdefault('checkpoint_max_mib', 100)
+    value.setdefault('rch', {}).setdefault('workspace', 'default')
     for root in value.get('allowed_roots', []):
         root.setdefault('writable', True)
         root.setdefault('allow_tasks', False)
@@ -143,6 +144,7 @@ def readiness(config):
     ssh_available = executable('ssh')
     from agent.computer import discover_provider
     provider = discover_provider(config['computer'])
+    rch_available = executable(config['rch']['executable'])
     return {
         'shell': {'enabled': shell['enabled'], 'executable_available': executable(shell['command'][0]),
                   'scope': 'Runner OS account; not a directory sandbox'},
@@ -151,7 +153,9 @@ def readiness(config):
         'sessions': {'enabled': config['sessions']['enabled'], 'persistent_shell': True,
                      'pty': os.name == 'posix' or bool(__import__('importlib.util', fromlist=['find_spec']).find_spec('winpty')),
                      'restart_recovery': False, 'target_authorization_required': True},
-        'rch': {'enabled': config['rch']['enabled'], 'executable_available': executable(config['rch']['executable']),
+        'rch': {'enabled': config['rch']['enabled'], 'executable_available': rch_available,
+                'workspace': config['rch'].get('workspace', 'default'),
+                'status': 'disabled' if not config['rch']['enabled'] else 'unverified' if rch_available else 'missing',
                 'route_tested': False, 'local_fallback': False},
         'tasks': {name: {'executable_available': executable(task['command'][0]), 'projects': task.get('projects', [])}
                   for name, task in config['tasks'].items()},
@@ -352,7 +356,11 @@ async def execute(agent, operation_id, raw_args, origin):
     if agent.config.get('builtin_root_policy'):
         raise DevError('BUILTIN_ROOTS_ONLY', 'Use Hub-managed roots for the built-in Runner', 403)
     if operation == 'snapshot':
-        return await asyncio.to_thread(store.snapshot)
+        result = await asyncio.to_thread(store.snapshot)
+        rch = result['readiness']['rch']
+        if rch['status'] == 'unverified':
+            rch['status'] = getattr(agent, 'rch_status', 'unverified')
+        return result
     if operation == 'discover':
         return await asyncio.to_thread(discover, agent.config)
     if operation == 'probe':

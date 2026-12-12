@@ -60,6 +60,24 @@ Task 绑定原 operation、Space、用户和确切创建 grant，每次查询/�
 
 `write` 需要 `expected_sha256`，创建新文件用 `new`，自动创建父目录并保存备份。`edit` 的所有 `old_text` 都匹配同一份原文件；重复、缺失或重叠匹配不会修改文件。保留 UTF-8 BOM 和原文件换行。也可传入 `changes` 做带 SHA 检查的多文件写入、删除、移动，或用 `dry_run` 预览。
 
+## 显式测试
+
+收到测试请求时，使用 `exec(action="test")`，在 `argv` 和 `task` 之间二选一。无需指定 Runner、Worker 或 RCH 参数。
+
+```json
+{"name":"exec","arguments":{"project":"project-a","action":"test","argv":["bash","scripts/test.sh","--unit"],"idempotency_key":"project-a-unit-001"}}
+{"name":"project_query","arguments":{"operation":"tests","project":"project-b"}}
+{"name":"exec","arguments":{"project":"project-b","action":"test","task":"unit","idempotency_key":"project-b-unit-001"}}
+```
+
+统一目录使用 `query(action="project",view="tests",project="project-b")` 发现命名测试。执行时外层保持 `action="exec"`，选择器放在 `args`，例如 `act(action="exec",project="project-b",args={"action":"test","task":"unit"},idempotency_key="project-b-unit-002")`。
+
+测试不接受 `command` 字符串。命名测试使用已审核的工作目录，调用方只能缩短超时。RCH 不接受调用方环境变量。普通 Shell 文本仍走 Shell 路由。每次有意执行使用新键，同一请求重试保留原键。
+
+收到 pending 后，用 `task_query(operation="get",operation_ids=[operation_id])` 或统一目录 `query(action="job",ids=[operation_id])` 查看原操作。核对输出、退出码、`rch.worker_id`、精确字符串 `rch.build_id` 和 `rch.terminal_acknowledged`。仅选择了 Worker 不能证明执行成功。
+
+完成状态不确定时，保留原操作与来源锁。通过原连接调用 `process(operation="rch_job",project="project-b",options={"original_operation_id":"原操作编号","action":"observe"},idempotency_key="project-b-observe-001")`。`observe` 跟踪原任务，`recover` 核对完成状态并取回待交付的输出，`cancel` 请求停止原任务。每次新控制请求使用新的幂等键，重试同一请求时复用该键。控制操作有独立的操作编号。请核对 `rch.exit_code` 和 `rch.terminal_acknowledged`，不要重新提交测试。
+
 ## 专项能力按需发现
 
 先调用 `workspace(operation="help")` 获得操作索引，再调用例如 `workspace(operation="help", tool="process", action="validate")` 获得所需权限、必填项和准确参数 schema。专项参数放在 `options`，`project`、`workspace_id`、`idempotency_key` 放在顶层，不允许从 `options` 覆盖。常用操作的额外筛选、分页参数也可放在 `options`，仍按该操作的原始类型校验。宿主上传附件时使用 `write(operation="import", file=宿主文件对象, options={"path":"目标路径"})`。
@@ -97,7 +115,7 @@ Task 绑定原 operation、Space、用户和确切创建 grant，每次查询/�
 命令可声明 `resources`：
 
 ```json
-{"name":"exec","arguments":{"project":"Imago","command":"npm test","resources":[{"kind":"path","name":"src","mode":"read"},{"kind":"path","name":".cache","mode":"write"},{"kind":"service","name":"test-database","mode":"write"}],"idempotency_key":"test-intent-001"}}
+{"name":"exec","arguments":{"project":"Imago","action":"test","argv":["npm","test"],"resources":[{"kind":"path","name":"src","mode":"read"},{"kind":"path","name":".cache","mode":"write"},{"kind":"service","name":"test-database","mode":"write"}],"idempotency_key":"test-intent-001"}}
 ```
 
 相同路径的读取可共享，写入与重叠读取/写入互斥；服务按名称协调。相对本机路径基于命令 `cwd` 解析，VPS 资源按已保存的资源身份与目标指纹隔离，而不是调用者提供的主机或端口。远程相对路径因无法预先确认登录目录，按服务器根目录保守协调。等待者按发生冲突的顺序进入，不影响不相关路径。

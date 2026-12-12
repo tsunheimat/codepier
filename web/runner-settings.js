@@ -9,7 +9,7 @@ window.CodePierRunnerSettings = (() => {
     shell: '本机 Shell',
     ssh: 'SSH / Host 授权',
     sessions: '持久会话 / PTY',
-    rch: '远端编译 RCH',
+    rch: 'RCH · 远程测试与编译',
     mcp_policy: 'MCP 执行策略',
     skills: '技能目录',
     computer: 'Computer / 原生权限',
@@ -102,6 +102,11 @@ window.CodePierRunnerSettings = (() => {
     function input(value, path) {
       const name = pathText(path),
         attr = pathAttr(path);
+      if (name === 'rch.workspace')
+        return `<label class="field">工作区模式<select data-rs-value="${attr}" aria-label="rch.workspace">
+          <option value="default" ${value === 'default' ? 'selected' : ''}>默认 · 保留现有 RCH 行为</option>
+          <option value="shared" ${value === 'shared' ? 'selected' : ''}>已验证共享工作区 · Verified shared workspace</option>
+          </select><small>仅适用于已映射的共享路径。映射失败时停止，不转镜像或本机执行。任务与编译模式由测试策略决定。</small></label>`;
       if (typeof value === 'boolean')
         return `<label class="check"><input type="checkbox" data-rs-value="${attr}" ${value ? 'checked' : ''}>${esc(path.at(-1))}</label>`;
       if (Array.isArray(value)) {
@@ -142,6 +147,7 @@ window.CodePierRunnerSettings = (() => {
             group,
           ) => `<details class="runner-setting-group" data-rs-group="${esc(group.key)}" ${expanded.has(group.key) ? 'open' : ''}>
         <summary>${esc(labels[group.key] || group.key)} <small>${esc(group.status)} · ${group.management === 'local_only' ? '仅本机' : snapshot.editable ? '本机已授权远程管理' : '远程写入未授权'}</small></summary>
+        ${group.key === 'rch' ? `<p class="form-note">客户端检查 · ${esc(snapshot.readiness?.rch?.status || 'unverified')}。在工作空间的测试路由中单独运行验证并查看任务回执。</p>` : ''}
         ${group.restart_required ? '<p class="form-note">本组变更可能需要正常重启；保存不会终止现有任务。</p>' : ''}
         ${input(draft[group.key] ?? snapshot.defaults?.[group.key] ?? '', [group.key])}</details>`,
         )

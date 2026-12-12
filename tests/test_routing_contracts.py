@@ -148,3 +148,60 @@ def test_ui_lease_coordination_does_not_claim_source_bytes(family,source):
     # its bytes. This is not a fallback to another source or an implicit release.
     previous.update(tool="routed_exec",route_context=json.dumps({**context,"family":"shell"}))
     assert routing.source_blocker(current)=="prior"
+
+
+@pytest.mark.parametrize('form', [{'task': 'unit'}, {'argv': ['bash', 'a b.sh', '', '$literal']}])
+def test_exec_action_is_the_only_selector_in_both_catalogs(form):
+    from jsonschema import Draft202012Validator
+    from hub.unified_tools import apply_schema_mode
+    from shared.contracts import tool_definitions
+    from shared.core_contracts import Exec
+    from shared.unified_contracts import translate, compact_unified_definitions
+    base = {'project': 'p', 'idempotency_key': 'same-intent'}
+    payload = {**base, 'action': 'test', **form}
+    call = {**base, 'action': 'exec', 'args': {'action': 'test', **form}}
+    assert translate('act', call).args == payload
+    assert 'type' not in Exec.model_fields
+    removed = {'type': 'test', **form}
+    for mode in ('full', 'lean', 'none'):
+        for name, definitions, valid, invalid in (
+            ('exec', tool_definitions('full'), payload, {**base, **removed}),
+            ('act', compact_unified_definitions('codepier.workspace'), call, {**call, 'args': removed}),
+        ):
+            schema = next(t['inputSchema'] for t in apply_schema_mode(definitions, mode) if t['name'] == name)
+            validator = Draft202012Validator(schema)
+            validator.validate(valid)
+            assert not validator.is_valid(invalid)
+
+
+@pytest.mark.parametrize('args', [
+    {'type': 'shell', 'argv': ['x']}, {'type': 'git', 'argv': ['git']},
+    {'type': None, 'argv': ['x']}, {'type': 'test', 'action': 'test', 'argv': ['x']},
+    {'type': 'test', 'argv': ['x']}, {'type': 'test', 'task': 'unit'},
+    {'type': 'test', 'action': 'shell', 'command': 'true'}, {'action': 'test', 'command': 'true'},
+    {'action': 'test', 'argv': [], 'task': 'unit'}, {'action': 'test', 'task': 'unit', 'argv': ['x']},
+    {'action': 'test'}, {'action': 'test', 'argv': ['x'], 'target': 'vps:'+'1'*32},
+    {'action': 'test', 'argv': ['x'], 'cwd': '../outside'},
+])
+def test_invalid_exec_requests_are_rejected_by_both_translators(args):
+    from shared.core_contracts import Exec
+    from shared.unified_contracts import translate
+    base = {'project': 'p', 'idempotency_key': 'must-not-launch'}
+    with pytest.raises(ValidationError):
+        Exec.model_validate({**base, **args})
+    with pytest.raises(DevError) as error:
+        translate('act', {**base, 'action': 'exec', 'args': args})
+    assert error.value.code == 'INVALID_ARGUMENTS'
+
+
+def test_shared_argv_keeps_worker_profile_tools_and_result_options(tmp_path):
+    argv = ['bash', 'test suite.sh', '--unit', '', '$(literal)']
+    command, env = plan_rch('/rch', {}, argv, tmp_path, 'shared')
+    assert command == ['/rch', 'exec', '--workspace', 'shared', '--job', '--', *argv]
+    assert env == {'RCH_REQUIRE_REMOTE': '1', 'RCH_STATE_HOME': str(tmp_path)}
+    command, env = plan_rch('/rch', {'worker': 'w', 'profile': 'p', 'required_tools': ['cc'],
+        'result_dirs': ['artifacts']}, argv, tmp_path, 'shared')
+    assert command[4:] == ['--job', '--require-tool', 'cc', '--result-dir', 'artifacts', '--worker', 'w', '--', *argv]
+    assert env['RCH_WORKER'] == 'w' and env['RCH_PROFILE'] == 'p'
+    compiled, _ = plan_rch('/rch', {'mode': 'compilation'}, argv, tmp_path, 'shared')
+    assert '--job' not in compiled and '--require-remote' in compiled

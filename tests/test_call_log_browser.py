@@ -273,3 +273,18 @@ def test_filter_response_preserves_search_typed_while_request_is_pending(log_pag
     assert any(parse_qs(urlsplit(path).query).get('q')==['README pending draft'] for path in requests)
     page.evaluate('CodePierCallLog.clear()')
     assert page.evaluate('S.callLog===null')
+
+
+def test_rch_detail_retains_exact_build_id_and_uncertain_recovery(log_page):
+    page, rows, details, _ = log_page
+    identifier = rows[0]['id']
+    original = 'd' * 32
+    details[identifier].update(tool='routed_exec', project_id='p1', configured_provider='rch',
+        result={'ok': True, 'data': {'provider': 'rch', 'rch_outcome': 'uncertain',
+            'original_operation_id': original, 'rch': {'worker_id': 'worker-1',
+                'identity': {'remote_build_id': 30149874808782861}, 'build_id': '30149874808782861',
+                'terminal_acknowledged': False}}})
+    page.locator('[data-call-id]').first.locator('summary').first.click()
+    text = page.locator('.test-receipt').inner_text()
+    assert '30149874808782861' in text and 'worker-1' in text
+    assert original in text and 'rch_job' in text and '未收到' in text

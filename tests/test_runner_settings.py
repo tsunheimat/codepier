@@ -295,3 +295,20 @@ def test_new_root_template_requires_an_explicit_path_and_never_grants_config_dir
     with pytest.raises(DevError) as error:
         settings.apply({'allowed_roots':[root]}, snapshot['revision'], preview=True)
     assert error.value.code == 'CONFIG_VALIDATION_FAILED'
+
+
+def test_rch_workspace_preserves_owner_switch_and_separates_readiness(settings):
+    before = settings.snapshot()
+    assert before['configuration']['rch']['workspace'] == 'default'
+    assert before['readiness']['rch']['status'] == 'disabled'
+    for workspace in ['mirror', 'job', None, False, []]:
+        with pytest.raises(DevError, match='rch.workspace'):
+            settings.apply({'rch': {'workspace': workspace}}, before['revision'], preview=True)
+    saved = {'enabled': True, 'executable': str(settings.path.parent/'missing'), 'workspace': 'shared'}
+    settings.apply({'rch': saved}, before['revision'])
+    settings.effective = read_config(settings.path)[2]
+    after = settings.snapshot()
+    assert after['configuration']['rch'] == saved
+    assert after['configuration']['shell'] == before['configuration']['shell']
+    assert after['readiness']['rch']['status'] == 'missing'
+    assert not after['readiness']['rch']['route_tested']

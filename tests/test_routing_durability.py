@@ -78,9 +78,9 @@ def test_routed_commands_preserve_source_and_declared_service_claims(tmp_path):
     claims = claims_for(engine, 'routed_exec', {}, {'cwd': '.', 'resources': [
         {'kind': 'service', 'name': 'shared-test-database', 'mode': 'write'},
         {'kind': 'path', 'name': 'fixtures', 'mode': 'read'}]}, tmp_path)
-    assert claims == [Claim('agent', 'path', canonical_path(tmp_path), True),
-        Claim('agent', 'service', 'shared-test-database', True),
-        Claim('agent', 'path', canonical_path(tmp_path / 'fixtures'), False)]
+    assert claims == [Claim('agent', 'path', canonical_path(tmp_path), True, 'process'),
+        Claim('agent', 'service', 'shared-test-database', True, 'process'),
+        Claim('agent', 'path', canonical_path(tmp_path / 'fixtures'), False, 'process')]
 
 
 @pytest.mark.asyncio
@@ -108,3 +108,29 @@ async def test_routed_execution_waits_for_another_projects_service(tmp_path):
             raise
     await asyncio.wait_for(task, 2)
     assert entered.is_set()
+
+
+def test_cancel_after_policy_rollback_only_controls_original_job(routing_stack):
+    import uuid
+    r = routing_stack
+    uncertain = r.exec([sys.executable, '-c', 'import time; time.sleep(20)'], timeout_seconds=1)
+    assert uncertain['state'] == 'needs_review' and not uncertain['source_lock_released']
+    r.put(r.space_path+'/execution', {'expected_version': r.execution['version'],
+        'settings': {}, 'idempotency_key': uuid.uuid4().hex})
+    control = r.call('process', {'operation': 'rch_job', 'idempotency_key': uuid.uuid4().hex,
+        'options': {'original_operation_id': uncertain['id'], 'action': 'cancel'}})
+    data = control['result']['data'] if 'result' in control else control
+    assert data['rch']['terminal_acknowledged'] and data['command_replayed'] is False
+    assert r.get('/api/operations/'+uncertain['id'])['source_lock_released'] == 1
+    assert r.fake.with_suffix('.count').read_text().splitlines() == ['exec']
+
+
+def test_unavailable_worker_never_runs_test_or_releases_uncertain_hold(routing_stack):
+    r = routing_stack
+    r.fake.write_text(r.fake.read_text().replace("if args[0] == 'exec':",
+        "if args[0] == 'exec':\n    print('no eligible worker'); sys.exit(101)"))
+    result = r.exec([sys.executable, '-c', 'open("must-not-run","w").close()'])
+    assert result['state'] == 'needs_review' and not result['source_lock_released']
+    assert result['result']['data']['rch_outcome'] == 'worker_unavailable'
+    assert not r.s.imago.joinpath('must-not-run').exists()
+    assert not r.fake.with_suffix('.count').exists()

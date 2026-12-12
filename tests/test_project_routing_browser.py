@@ -222,3 +222,90 @@ def test_source_can_be_deactivated_from_list_with_runner_offline(routing_stack,r
         assert (r.s.lumen/'README.md').is_file()
     finally:
         page.context.close()
+
+
+@pytest.mark.parametrize('width', [1280, 390])
+def test_execution_editor_preview_inheritance_and_verification(routing_stack, routing_browser, width):
+    r = routing_stack
+    url = r.space_path + '/execution'
+    old = r.put(url, {'expected_version': r.execution['version'], 'idempotency_key': uuid.uuid4().hex,
+        'settings': {'hooks': [{'name': 'protect-git', 'handler': 'deny', 'actions': ['git'], 'reason': 'fixture'}],
+                     'tests': [{'name': 'original', 'argv': ['bash', 'a b.sh', '', '$1'], 'cwd': 'src'}]}})
+    page = routing_browser.new_page(viewport={'width': width, 'height': 860})
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    try:
+        page.goto(r.s.url+'/#resources/execution')
+        page.fill('#username', 'admin')
+        page.fill('#password', r.s.password)
+        page.click('#login-form button')
+        page.locator('a[href="#spaces/'+r.s.space_id+'/execution"]').click()
+        expect(page.locator('[data-test-routes]')).to_contain_text('Routed-Nexus')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        page.locator('[data-ws-action="edit-execution"][data-id=""]').click()
+        form = page.locator('.test-editor')
+        form.locator('[name=handler]').select_option('require_rch')
+        form.locator('[data-add-test]').click()
+        added = form.locator('[data-test-index="-1"]')
+        added.locator('[name=test_name]').fill('unit')
+        added.locator('[name=description]').fill('Unit suite')
+        added.locator('[name=arg]').fill('bash')
+        added.locator('[data-add-arg]').click()
+        added.locator('[name=arg]').last.fill('scripts/unit check.sh')
+        expect(page.locator('[data-save-tests]')).to_be_disabled()
+        page.locator('[data-preview]').click()
+        expect(form.locator('[data-review]')).to_contain_text('Routed-Nexus')
+        assert form.evaluate('el=>el.scrollWidth <= el.clientWidth + 1')
+        assert not r.fake.with_suffix('.count').exists()
+        page.locator('[data-save-tests]').click()
+        expect(form).to_have_count(0)
+        expect(page.locator('[data-test-routes]')).to_contain_text('禁止本机回退')
+        saved = r.get(url)
+        assert saved['settings']['hooks'][0] == old['settings']['hooks'][0]
+        assert saved['settings']['tests'][0] == old['settings']['tests'][0]
+        assert saved['settings']['tests'][1]['argv'] == ['bash', 'scripts/unit check.sh']
+        assert saved['settings']['hooks'][1]['rch']['worker'] == ''
+        assert not r.fake.with_suffix('.count').exists()
+        identifier = r.project['id']
+        page.locator('[data-ws-action="edit-execution"][data-id="'+identifier+'"]').click()
+        expect(form).to_contain_text('remote-tests')
+        form.locator('[data-override="unit"]').click()
+        expect(form.locator('[name=arg]').last).to_have_value('scripts/unit check.sh')
+        form.locator('[name=handler]').select_option('require_rch')
+        form.locator('[name=worker]').fill('wrong')
+        page.locator('[data-preview]').click()
+        expect(form.locator('[data-test-status]')).to_contain_text('冲突')
+        expect(page.locator('[data-save-tests]')).to_be_disabled()
+        form.locator('[name=handler]').select_option('')
+        page.locator('[data-preview]').click()
+        expect(page.locator('[data-save-tests]')).to_be_enabled()
+        r.put('/api/projects/'+identifier+'/execution', {'expected_version': 0, 'settings': {},
+            'idempotency_key': uuid.uuid4().hex})
+        page.locator('[data-save-tests]').click()
+        expect(form.locator('[data-test-status]')).to_contain_text('版本冲突')
+        expect(form.locator('[name=test_name]')).to_have_count(0)
+        page.locator('.modal-footer [data-action=close-modal]').click()
+        expect(form).to_have_count(0)
+        assert not r.fake.with_suffix('.count').exists()
+        with page.expect_response(lambda res: res.url.endswith('/execution/verify')) as verification:
+            page.locator('[data-ws-action="verify-test"][data-id="'+identifier+'"]').click()
+        result = r.s.poll(verification.value.json()['operation_id'], timeout=45)
+        assert result['state'] == 'succeeded', result
+        page.locator('#refresh-operation').click()
+        expect(page.locator('.test-receipt')).to_contain_text('fixture-worker')
+        expect(page.locator('.test-receipt')).to_contain_text('42')
+        assert r.fake.with_suffix('.count').read_text().splitlines() == ['exec']
+        page.locator('.modal-footer [data-action=close-modal]').click()
+        page.locator('[data-ws-action="edit-execution"][data-id=""]').click()
+        form.locator('[name=worker]').fill('discard-me')
+        other = r.post('/api/spaces', {'label': 'Separate space', 'idempotency_key': uuid.uuid4().hex})
+        page.evaluate('(id)=>navigate("spaces/"+id+"/execution")', other['id'])
+        expect(form).to_have_count(0)
+        expect(page.locator('#workspace-page h1')).to_have_text('Separate space')
+        page.locator('[data-ws-action="edit-execution"][data-id=""]').click()
+        expect(form.locator('[name=handler]')).to_have_value('')
+        expect(form.locator('[name=worker]')).to_have_value('')
+        assert r.get(url)['version'] == saved['version']
+        assert not errors, errors
+    finally:
+        page.context.close()

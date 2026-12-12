@@ -13,6 +13,7 @@ import uuid
 from hub.store import Store
 from shared.util import atomic_json
 from tests.routing_support import routing_stack  # noqa: F401
+from tests.test_workspace_http import web  # noqa: F401
 
 
 def source_settings(r, **changes):
@@ -73,8 +74,14 @@ def test_space_recipes_hooks_and_unknown_rch_recovery(routing_stack):
     assert 'configured space test' in result['result']['data']['output']
     uncertain=r.exec([sys.executable,'-c','import time; time.sleep(20)'],timeout_seconds=1)
     assert uncertain['state']=='needs_review',uncertain
-    control=r.call('routed_job_control',{'original_operation_id':uncertain['id'],'action':'recover',
-        'timeout_seconds':3,'idempotency_key':uuid.uuid4().hex})
+    observed=r.call('process',{'operation':'rch_job','idempotency_key':uuid.uuid4().hex,
+        'options':{'original_operation_id':uncertain['id'],'action':'observe','timeout_seconds':3}})
+    assert observed['id'] != uncertain['id']
+    assert observed['result']['data']['original_operation_id'] == uncertain['id']
+    assert not observed['result']['data']['rch']['terminal_acknowledged']
+    assert not r.get('/api/operations/'+uncertain['id'])['source_lock_released']
+    control=r.call('process',{'operation':'rch_job','idempotency_key':uuid.uuid4().hex,
+        'options':{'original_operation_id':uncertain['id'],'action':'recover','timeout_seconds':3}})
     assert control['state']=='succeeded',control
     assert control['result']['data']['command_replayed'] is False
     assert control['result']['data']['rch']['terminal_acknowledged']
@@ -136,3 +143,91 @@ def test_missing_local_rch_has_no_fallback(routing_stack):
     assert result['state']=='failed',result
     assert result['result']['error']['code']=='RCH_LOCAL_DISABLED'
     assert not r.s.imago.joinpath('should-not-exist').exists()
+
+
+def test_workspace_preview_conflict_inheritance_and_new_projects(routing_stack):
+    r = routing_stack
+    url = r.space_path+'/execution'
+    first, second = r.projects
+    local = '/api/projects/'+first['id']+'/execution'
+    def discover(p):
+        return r.call('project_query', {'operation': 'tests', 'project': p['id']})
+    def save(path, version, settings):
+        return r.put(path, {'expected_version': version, 'settings': settings, 'idempotency_key': uuid.uuid4().hex})
+    blank = save(url, r.execution['version'], {})
+    assert {discover(p)['provider'] for p in r.projects} == {'device'}
+    other = r.post('/api/spaces', {'label': 'Independent', 'idempotency_key': uuid.uuid4().hex})
+    separate = '/api/spaces/'+other['id']+'/execution'
+    before = r.get(separate)
+    hook = {'name': 'remote-tests', 'actions': ['test'], 'handler': 'require_rch'}
+    recipe = {'name': 'unit', 'argv': [sys.executable, '-c', 'print("workspace")']}
+    changes = {'hooks': [hook], 'tests': [recipe]}
+    preview = r.post(url+'/preview', {'expected_version': blank['version'], 'settings': changes})
+    assert all(p['provider'] == 'rch' and p['device_id'] == r.s.device for p in preview['routes'])
+    assert r.get(url)['version'] == blank['version']
+    save(url, blank['version'], changes)
+    third = r.post(r.space_path+'/projects', {'alias': 'Later', 'source_id': r.folder['id'],
+        'subpath': 'Lumen', 'idempotency_key': uuid.uuid4().hex})
+    assert {discover(p)['provider'] for p in [first, second, third]} == {'rch'}
+    assert r.get(separate) == before
+    conflict = {'hooks': [{**hook, 'rch': {'worker': 'conflicting'}}]}
+    assert r.post(local+'/preview', {'expected_version': 0, 'settings': conflict})['routes'][0]['provider'] == 'conflict'
+    rejected = r.client.put(local, json={'settings': conflict, 'expected_version': 0, 'idempotency_key': uuid.uuid4().hex})
+    assert rejected.status_code == 409 and rejected.json()['error']['code'] == 'EXECUTION_HOOK_CONFLICT'
+    assert not r.fake.with_suffix('.count').exists()
+    project = save(local, 0, {'hooks': [hook], 'tests': [{**recipe, 'argv': [sys.executable, '-c',
+        'import os;print(os.path.basename(os.getcwd()));raise SystemExit(19)'], 'cwd': 'src', 'timeout_seconds': 20}]})
+    assert discover(first)['tests'][0]['cwd'] == 'src' and discover(second)['tests'][0]['cwd'] == '.'
+    args = {'project': first['id'], 'task': 'unit', 'yield_seconds': 0, 'idempotency_key': uuid.uuid4().hex}
+    discovery = discover(first)
+    for key in ('invocation', 'direct'):
+        assert discovery[key]['action'] == 'test' and 'type' not in discovery[key]
+    rejected = r.s.call('exec', {**args, 'type': 'test'}, raw=True)
+    assert rejected.json()['error']['code'] == 'INVALID_ARGUMENTS'
+    assert not r.fake.with_suffix('.count').exists()
+    pending = r.s.call('exec', {**args, 'action': 'test'})
+    result = r.s.poll(pending['operation_id'], timeout=45)
+    assert result['state'] == 'failed' and result['result']['data']['exit_code'] == 19
+    assert 'src' in result['output'] and result['result']['data']['rch']['terminal_acknowledged']
+    assert r.s.call('exec', {**args, 'action': 'test'})['operation_id'] == result['id']
+    assert r.fake.with_suffix('.count').read_text().splitlines() == ['exec']
+    save(local, project['version'], {})
+    assert discover(first)['provider'] == 'rch' and discover(first)['tests'][0]['cwd'] == '.'
+
+
+def test_shared_mode_compatibility_probes_and_argument_boundaries(routing_stack):
+    r = routing_stack
+    r.s.stop_agent()
+    r.s.config['rch']['workspace'] = 'shared'
+    atomic_json(r.s.config_path, r.s.config)
+    r.s.start_agent()
+    assert r.get(r.space_path+'/execution?details=true')['routes'][0]['readiness'] == 'incompatible'
+    assert r.exec(['echo', 'never'])['result']['error']['code'] == 'RCH_INCOMPATIBLE'
+    assert not r.fake.with_suffix('.count').exists()
+    r.fake.write_text(r.fake.read_text().replace("if args[:1] == ['capabilities']:",
+        "if args == ['exec', '--help']:\n    print('--workspace shared --job');sys.exit(0)\nif args[:1] == ['capabilities']:").replace(
+        "if args[0] == 'exec':", "if args[0] == 'exec':\n    assert args[1:5] == ['--workspace','shared','--job','--']"))
+    argv = [sys.executable, '-c', 'import sys;print(repr(sys.argv[1:]))', 'test script', '', '$ARG']
+    result = r.exec(argv)
+    assert result['state'] == 'succeeded' and repr(argv[3:]) in result['output']
+    assert result['result']['data']['rch_workspace'] == 'shared'
+    assert r.fake.with_suffix('.count').read_text().splitlines() == ['exec']
+
+
+def test_preview_and_verification_require_resource_management_and_execution(web):
+    client, app = web
+    store = app.state.store
+    url = '/api/projects/project/execution'
+    verify = {'idempotency_key': uuid.uuid4().hex}
+    preview = {'expected_version': 0, 'settings': {}}
+    assert client.post(url+'/verify', json=verify).json()['error']['code'] == 'RCH_REQUIRED'
+    for policy in ({'manage': ['resources']}, {'project_rules': [{'all_projects': True, 'actions': ['read', 'execute']}]}):
+        store.execute("UPDATE memberships SET policy=? WHERE space_id='alice' AND user_id='alice'", (json.dumps(policy),))
+        assert client.post(url+'/verify', json=verify).status_code == 403
+        if policy.get('manage'):
+            assert client.post(url+'/preview', json=preview).status_code == 200
+        else:
+            assert client.get(url+'?details=true').status_code == 403
+            assert client.post(url+'/preview', json=preview).status_code == 403
+            assert client.put(url, json={**preview, **verify}).status_code == 403
+    assert not store.one("SELECT id FROM operations WHERE tool='routed_exec'")

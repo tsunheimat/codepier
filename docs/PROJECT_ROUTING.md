@@ -20,3 +20,40 @@ Shared-source holds use source identity/path across workspaces, not mount spelli
 They do not lock external writers or imply identical clones were synchronized.
 
 See [Workspace setup and contracts](WORKSPACES.md) for the complete development model.
+
+## Require RCH for tests
+
+1. Have each participating Runner owner enable [RCH](RUNNER_SETTINGS.md#rch-test-dispatch).
+   The Runner needs shell access for the project and a writable source that allows commands.
+2. With workspace `resources` permission open **Resources → Execution → Test routing**
+   and choose the workspace. Open **工作空间策略** and select **Require RCH for tests**.
+   Leave Worker and Profile blank for automatic selection or set an administrator pin.
+3. Optionally define named tests. Enter the program and each argument separately,
+   including arguments with spaces. Use a relative working directory and a timeout in
+   seconds. Agents can also supply direct argv without defining any tasks.
+4. Preview the affected projects, Runner and policy sources. Resolve conflicting
+   requirements before saving. New projects inherit the saved workspace policy.
+   The project editor can override a named test, add an identical requirement or
+   deny tests. Removing its own rule leaves the workspace policy intact.
+5. Use **运行验证** on a project to submit one `hostname` test. This requires project
+   execution permission. Opening, previewing and saving settings do not submit tests.
+   Check the original receipt for the actual worker, remote build ID and terminal
+   acknowledgement. The last verified panel execution is historical, independent
+   of the current configuration.
+
+The editor reads and updates `/api/spaces/{space_id}/execution` or
+`/api/projects/{project_id}/execution` using the saved version and a mutation key.
+`?details=true` includes effective routes. POST to the matching `/preview` path
+evaluates a draft with the dispatch planner. POST to a project's `/verify` path
+requires a saved RCH policy and goes through normal operation admission.
+
+The policy applies to [explicit tests](CORE_TOOLS.md#显式测试). Shell commands,
+including a script with the same name, follow the shell route. Independent PATH
+shims can still offload commands. A mandatory hook disables CodePier fallback.
+Use a test denial rule during outages if the remote requirement must stay in force.
+
+To roll back, restore the original settings at each scope with the latest
+`expected_version` and a fresh key. Restore Runner settings independently.
+Keep the original Runner, state directory, source and access available for
+outstanding jobs. A policy change cannot redirect an earlier job. Observe,
+recover or cancel it with its original connection and operation ID.

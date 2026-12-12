@@ -22,8 +22,10 @@ from shared.util import DevError, atomic_json
 
 
 def validate_rch_config(value):
-    if not isinstance(value, dict) or set(value) - {'enabled', 'executable'}:
-        raise ValueError('rch accepts only enabled and an absolute executable path')
+    if not isinstance(value, dict) or set(value) - {'enabled', 'executable', 'workspace'}:
+        raise ValueError('rch accepts only enabled, executable and workspace')
+    if value.get('workspace', 'default') not in ('default', 'shared'):
+        raise ValueError('rch.workspace must be default or shared')
     # Disabled optional RCH must not prevent an ordinary Windows Runner from
     # starting merely because the Unix default has no Windows drive. Windows
     # deployments which enable RCH must explicitly configure their executable.
@@ -101,6 +103,7 @@ def public_lease(lease):
     if lease is None:
         return {'identity_known': False, 'terminal_acknowledged': False}
     return {'identity_known': True, 'identity': lease['identity'], 'worker_id': lease.get('worker_id'),
+            'build_id': str(lease['identity'].get('remote_build_id') or ''),
             'state': lease.get('state'), 'phase': lease.get('phase'), 'exit_code': lease.get('exit_code'),
             'terminal_acknowledged': lease.get('terminal_acknowledged') is True}
 
@@ -115,15 +118,26 @@ def local_rch(agent):
     return str(executable)
 
 
-def plan_rch(executable, config, argv, directory):
+def plan_rch(executable, config, argv, directory, workspace='default'):
     config = RCHConfig.model_validate(config)
     command = [executable, 'exec']
+    if workspace == 'shared':
+        command.extend(['--workspace', 'shared'])
+    elif workspace != 'default':
+        raise ValueError('Unknown RCH workspace mode')
     if config.mode == 'job':
         command.append('--job')
         for name in config.required_tools:
             command.extend(['--require-tool', name])
         for name in config.result_dirs:
             command.extend(['--result-dir', name])
+    if workspace == 'shared':
+        # Explicit shared jobs refuse local execution. Compilations need the
+        # CLI guarantee even under a controller force_local configuration.
+        if config.mode != 'job':
+            command.append('--require-remote')
+        if config.worker:
+            command.extend(['--worker', config.worker])
     command.extend(['--', *argv])
     env = {'RCH_REQUIRE_REMOTE': '1', 'RCH_STATE_HOME': str(directory)}
     if config.worker:
@@ -159,6 +173,22 @@ async def probe_rch(agent, identifier, executable, root, project):
         document = json.dumps(value, ensure_ascii=False)
         if 'RCH_REQUIRE_REMOTE' not in document:
             raise ValueError('Required strict-remote control is unavailable')
+        if agent.config.get('rch', {}).get('workspace') == 'shared':
+            help_result = await agent.run_process(identifier + '-rch-flags', [executable, 'exec', '--help'], root, 10,
+                task_env=agent.config['shell']['env'], full_access=True,
+                inherit_env=agent.config['shell']['inherit_env'], execution_project=project)
+            options = help_result.get('output', '')
+            config = RCHConfig.model_validate((project or {}).get('_execution_plan', {}).get('rch') or {})
+            flags = ['--workspace', 'shared', '--job' if config.mode == 'job' else '--require-remote']
+            if config.worker:
+                flags.append('--worker')
+            if config.required_tools:
+                flags.append('--require-tool')
+            if config.result_dirs:
+                flags.append('--result-dir')
+            if (help_result.get('exit_code') != 0 or help_result.get('timed_out') or help_result.get('output_truncated')
+                    or any(not re.search(r'(?<![\w-])' + re.escape(flag) + r'(?![\w-])', options) for flag in flags)):
+                raise DevError('RCH_INCOMPATIBLE', 'The configured RCH client does not support the required shared workspace flags. No test started.', 409)
         # Do not assume RCH_STATE_HOME is in the capability catalog. Verify the
         # documented lease-directory override by listing one harmless terminal
         # marker in an isolated temporary state home. `jobs` without an action
@@ -193,6 +223,19 @@ async def probe_rch(agent, identifier, executable, root, project):
         raise DevError('RCH_INCOMPATIBLE', 'Installed RCH failed strict-remote or isolated durable-state compatibility checks; no test command started', 409) from exc
 
 
+async def client_readiness(agent):
+    """Advertise client compatibility only. No project, worker or test is selected."""
+    try:
+        executable = local_rch(agent)
+        async with asyncio.timeout(8):
+            await probe_rch(agent, uuid.uuid4().hex, executable, agent.state_dir, None)
+    except DevError as exc:
+        return {'RCH_LOCAL_DISABLED': 'disabled', 'RCH_MISSING': 'missing'}.get(exc.code, 'incompatible')
+    except OSError:
+        return 'incompatible'
+    return 'ready'
+
+
 async def execute(agent, identifier, project, args):
     plan = project.get('_execution_plan')
     if not isinstance(plan, dict) or plan.get('hook_protocol') != 1 or not project.get('_route_context'):
@@ -216,18 +259,23 @@ async def execute(agent, identifier, project, args):
         return {**result, 'route': project['_route_context'], 'provider': 'device'}
     if plan.get('provider') != 'rch' or args['action'] != 'test' or not args['argv']:
         raise DevError('ROUTE_PLAN_INVALID', 'Invalid RCH execution plan', 403)
-    cwd = agent.engine.path(root, relative_source(args['cwd']))
-    executable = local_rch(agent)
-    await probe_rch(agent, identifier, executable, root, project)
-    if identifier in agent.cancelled or agent.journal.is_cancelled(identifier) or agent.stop_event.is_set():
-        raise DevError('CANCELLED', 'Test cancelled before RCH launch', 409)
     if args['env']:
         raise DevError('RCH_ENV_DENIED', 'RCH tests use the execution device environment; client environment overrides are not accepted', 403)
+    cwd = agent.engine.path(root, relative_source(args['cwd']))
+    workspace = agent.config.get('rch', {}).get('workspace', 'default')
+    if workspace == 'shared':
+        source_boundary(project)
+        if not cwd.is_dir() or not cwd.resolve().is_relative_to(root.resolve()):
+            raise DevError('RCH_SOURCE_UNSHARED', 'Shared RCH requires an existing working directory inside the mapped project', 409)
+    executable = local_rch(agent)
+    await probe_rch(agent, identifier, executable, cwd, project)
+    if identifier in agent.cancelled or agent.journal.is_cancelled(identifier) or agent.stop_event.is_set():
+        raise DevError('CANCELLED', 'Test cancelled before RCH launch', 409)
     from shared.execution_policy import enforce_argv
     enforce_argv(agent.config, project, args['argv'], cwd, {**os.environ, **agent.config['shell']['env']})
     directory = state_directory(agent, identifier)
     reference(agent, directory, project, args['argv'])
-    command, mandatory_env = plan_rch(executable, plan['rch'], args['argv'], directory)
+    command, mandatory_env = plan_rch(executable, plan['rch'], args['argv'], directory, workspace)
     environment = {**agent.config['shell']['env'], **mandatory_env}
     finished = asyncio.Event()
     async def track():
@@ -256,8 +304,19 @@ async def execute(agent, identifier, project, args):
         lease = await asyncio.to_thread(read_lease, directory)
         known = public_lease(lease)
         # Killing an SSH client/wrapper is not evidence that remote work stopped.
-        uncertain = not known['terminal_acknowledged'] or (result.get('exit_code') == 0 and not (known.get('identity') or {}).get('remote_build_id'))
+        build = known.get('identity', {}).get('remote_build_id')
+        uncertain = not known['terminal_acknowledged'] or not build
+        outcome = 'uncertain' if uncertain else 'passed' if result.get('exit_code') == 0 else 'failed'
+        # RCH checks the actual cwd and worker mapping before creating its
+        # lease. Keep the hold if a wrapper failed without a durable receipt.
+        if not build and result.get('exit_code'):
+            detail = result.get('output', '').lower()
+            if workspace == 'shared' and 'shared workspace mapping' in detail:
+                outcome = 'source_unshared'
+            elif 'no eligible worker' in detail or 'no worker' in detail or 'worker unavailable' in detail:
+                outcome = 'worker_unavailable'
         return {**result, 'route': project['_route_context'], 'provider': 'rch', 'rch': known,
+            'rch_workspace': workspace, 'rch_outcome': outcome,
             'remote_execution_uncertain': uncertain, 'local_fallback': False,
             'original_operation_id': identifier, 'cwd': str(cwd),
             'next_action': 'Use process(operation=rch_job) with the original operation ID' if uncertain else None}

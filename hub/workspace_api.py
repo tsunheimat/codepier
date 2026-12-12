@@ -62,6 +62,15 @@ class ExecutionSave(Change):
     settings: SpaceExecutionSettings
 
 
+class ExecutionPreview(WorkspaceModel):
+    settings: SpaceExecutionSettings
+    expected_version: int = Field(ge=0)
+
+
+class VerifyTest(WorkspaceModel):
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
 class ReleaseHold(WorkspaceModel):
     confirmed_remote_stopped: Literal[True]
     expected_state: Literal['needs_review']
@@ -277,14 +286,50 @@ def make_workspace_router(auth, runtime):
     @router.get('/api/spaces/{space_id}/execution')
     @router.get('/api/projects/{project_id}/execution')
     @database_endpoint(store)
-    def execution(request: Request):
+    def execution(request: Request, details: bool=False):
         principal=iam.require_space_capability(store,auth.panel(request),'resources')
         project_id=request.path_params.get('project_id')
         if project_id:
             iam.project_in_space(store,principal,project_id)
         table,column,identifier=('project_execution_settings','project_id',project_id) if project_id else ('space_execution_settings','space_id',principal.space_id)
         row=store.one('SELECT * FROM '+table+' WHERE '+column+'=?',(identifier,))
-        return {'settings':json.loads(row['settings']) if row else SpaceExecutionSettings().model_dump(),'version':row['version'] if row else 0}
+        result = {'settings':json.loads(row['settings']) if row else SpaceExecutionSettings().model_dump(),'version':row['version'] if row else 0}
+        if details:
+            result['routes'] = runtime.routing.test_routes(principal, project_id, SpaceExecutionSettings.model_validate(result['settings']))
+        return result
+
+    @router.post('/api/spaces/{space_id}/execution/preview')
+    @router.post('/api/projects/{project_id}/execution/preview')
+    @database_endpoint(store)
+    def preview_execution(request: Request, body: ExecutionPreview):
+        principal = iam.require_space_capability(store, auth.panel(request, True), 'resources')
+        project_id = request.path_params.get('project_id')
+        if project_id:
+            iam.project_in_space(store, principal, project_id)
+            row = store.one('SELECT version FROM project_execution_settings WHERE project_id=?', (project_id,))
+        else:
+            row = store.one('SELECT version FROM space_execution_settings WHERE space_id=?', (principal.space_id,))
+        checked_version(row, body.expected_version)
+        return {'routes': runtime.routing.test_routes(principal, project_id, body.settings)}
+
+    @router.post('/api/projects/{project_id}/execution/verify')
+    async def verify_execution(project_id: str, request: Request, body: VerifyTest):
+        from shared.core_contracts import Exec
+        args = Exec(project=project_id, action='test', argv=['hostname'], timeout_seconds=30,
+                    yield_seconds=0, idempotency_key=body.idempotency_key).model_dump()
+        def select():
+            principal = iam.require_space_capability(store, auth.panel(request, True), 'resources')
+            require_access(store, principal, 'execute', project_id=project_id)
+            project = iam.project_in_space(store, principal, project_id)
+            selected = runtime.routing.select(project, 'exec', args, principal)
+            if selected['_execution_plan']['provider'] != 'rch':
+                raise DevError('RCH_REQUIRED', 'Save a mandatory RCH test route before verification', 409)
+            if not runtime.online(selected['device_id']):
+                raise DevError('DEVICE_OFFLINE', 'Verification requires the selected Runner online', 409)
+            return principal, selected
+        principal, selected = await store.run(select)
+        # Normal admission compares this pinned plan again before enqueueing.
+        return await runtime.dispatch('exec', args, selected, principal)
 
     @router.put('/api/spaces/{space_id}/execution')
     @router.put('/api/projects/{project_id}/execution')
@@ -303,6 +348,7 @@ def make_workspace_router(auth, runtime):
             table,column,identifier=('project_execution_settings','project_id',project_id) if project_id else ('space_execution_settings','space_id',current.space_id)
             row=store.one('SELECT * FROM '+table+' WHERE '+column+'=?',(identifier,))
             checked_version(row,body.expected_version)
+            runtime.routing.test_routes(current, project_id, body.settings, validate_only=True)
             store.db.execute('INSERT INTO '+table+'('+column+',settings) VALUES(?,?) ON CONFLICT('+column+') DO UPDATE SET settings=excluded.settings,version='+table+'.version+1',
                 (identifier,body.settings.model_dump_json()))
             resources.changed(current,identifier)

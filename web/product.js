@@ -9,7 +9,8 @@ window.CodePierProduct = (() => {
     } else if (tab === 'devices') {
       await loadBasics();
       body = devicesHTML();
-    } else if (['folders', 'storage', 'vps'].includes(tab))
+    } else if (tab === 'execution') body = await CodePierSpaces.executionSpaces();
+    else if (['folders', 'storage', 'vps'].includes(tab))
       body = await CodePierSpaces.inventoryHTML(tab);
     else if (tab === 'mcp') body = await CodePierGateway.inventoryHTML();
     body = body.replace(/<h1(\s[^>]*)?>/g, '<h2$1>').replace(/<\/h1>/g, '</h2>');
