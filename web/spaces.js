@@ -62,7 +62,10 @@ window.CodePierSpaces = (() => {
     if (rules.some((rule) => rule.all_vps)) return 'VPS 策略范围：全部当前及未来';
     const count = new Set(rules.flatMap((rule) => rule.vps || [])).size;
     if (count) return 'VPS 策略范围：' + count + ' 项（连接状态另计）';
-    return 'VPS 策略范围：0 项' + (emptyConsent ? ' · 固定连接未获 VPS 授权。核对成员与 Profile 后，重新授权新连接。' : '');
+    return (
+      'VPS 策略范围：0 项' +
+      (emptyConsent ? ' · 固定连接未获 VPS 授权。核对成员与 Profile 后，重新授权新连接。' : '')
+    );
   }
 
   function viewIntent() {
