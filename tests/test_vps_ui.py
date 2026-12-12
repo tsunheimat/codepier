@@ -79,6 +79,11 @@ def test_workspace_binding_identity_and_project_display_are_explicit(workspace_s
     page = open_workspace(context, server, 'spaces/alice/vps')
     form = page.locator('[data-selection-row="server"]')
     expect(form.locator('[name="resource_id"], [name="runner_device_id"], [name="connection_ref"]')).to_have_count(0)
+    form.locator('[data-selection-alias]').fill('Workspace-only name')
+    search = page.locator('[data-selection-search-input]')
+    search.fill('workspace-only')
+    expect(form).to_be_visible()
+    search.fill('')
     expect(form.locator('[data-selection-projects]')).to_be_hidden()
     form.locator('[data-selection-mode]').select_option('both')
     expect(form.locator('[data-selection-projects]')).to_be_visible()
@@ -88,6 +93,31 @@ def test_workspace_binding_identity_and_project_display_are_explicit(workspace_s
     top = server.mcp('vps')['vps']
     scoped = server.mcp('vps', {'project': 'codepier'})['vps']
     assert top[0]['target'] == scoped[0]['target'] == 'vps:'+'a'*32
+    page.goto(server.url+'/#spaces/alice/projects')
+    page.locator('[data-project-detail="project"]').click()
+    expect(page.locator('.modal-body')).to_contain_text('SSH Alias：'+scoped[0]['host_alias'])
+    assert errors == []
+
+
+def test_profile_rename_preserves_existing_disabled_vps(workspace_server, workspace_browser):
+    server, (context, errors) = workspace_server, workspace_browser
+    profiles = '/api/spaces/alice/profiles'
+    binding = 'a'*32
+    profile = server.must(server.client.post(profiles, json={
+        'label': 'Preserve VPS', 'idempotency_key': uuid.uuid4().hex,
+        'policy': {'vps_rules': [{'vps': [binding]}]}}))
+    resource = next(r for r in server.must(server.client.get('/api/vps'))['vps'] if r['id'] == 'server')
+    server.must(server.client.put('/api/vps/server', json=input_body(
+        name=resource['name'], enabled=False, expected_version=resource['version'])))
+    page = open_workspace(context, server, 'spaces/alice/profiles')
+    page.locator('[data-ws-action="profile"][data-id="'+profile['id']+'"]').click()
+    form = page.locator('#workspace-form')
+    expect(form.locator('[name="selected_vps"][value="'+binding+'"]')).to_be_checked()
+    form.locator('[name="label"]').fill('Preserved')
+    page.get_by_role('button', name='保存', exact=True).click()
+    expect(form).to_have_count(0, timeout=15000)
+    saved = next(r for r in server.must(server.client.get(profiles))['profiles'] if r['id'] == profile['id'])
+    assert saved['policy']['vps_rules'][0]['vps'] == [binding]
     assert errors == []
 
 

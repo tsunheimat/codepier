@@ -60,10 +60,10 @@ window.CodePierWorkspaceSelections = (() => {
           });
         const value = draft.rows.get(id);
         const status = source.status || (source.online ? 'configured' : 'offline');
-        return `<article class="ws-selection-row" data-selection-row="${esc(id)}" data-selection-search="${esc([source.name, source.host_alias, source.runner_name].filter(Boolean).join(' ').toLocaleLowerCase())}">
-        <label class="check ws-selection-choice"><input type="checkbox" data-selection-check ${value.selected ? 'checked' : ''}><strong>${esc(source.name)}</strong></label>
-        ${kind === 'vps' && entry.binding?.can_execute ? `<button type="button" class="btn small" data-ws-action="vps-command" data-id="${esc(entry.binding.id)}">运行命令</button>` : ''}
-        <div class="ws-selection-origin"><span>${esc(statusLabels[status] || status)}</span>${kind === 'vps' ? `<small>SSH Alias：${esc(source.host_alias)} · Runner：${esc(source.runner_name)}</small>` : ''}${source.source_error ? `<small role="status">${esc(source.source_error)} · 请在 Devices 处理</small>` : ''}</div>
+        return `<article class="ws-selection-row" data-selection-row="${esc(id)}" data-selection-search="${esc([source.name, source.host_alias, source.runner_name, value.name].filter(Boolean).join(' ').toLocaleLowerCase())}">
+        <div class="ws-selection-heading"><label class="check ws-selection-choice"><input type="checkbox" data-selection-check ${value.selected ? 'checked' : ''}><strong>${esc(source.name)}</strong></label>
+        ${kind === 'vps' && entry.binding?.can_execute ? `<button type="button" class="btn small" data-ws-action="vps-command" data-id="${esc(entry.binding.id)}">运行命令</button>` : ''}</div>
+        <div class="ws-selection-origin"><span>${esc(statusLabels[status] || status)}</span>${kind === 'vps' ? `<small>SSH Alias：${esc(source.host_alias)} · Runner：${esc(source.runner_name)}</small>` : ''}${entry.selected && entry.binding?.execution_blocker ? `<small>面板执行受限 · ${esc(entry.binding.execution_blocker)}</small>` : ''}${source.source_error ? `<small role="status">${esc(source.source_error)} · 请在 Devices 处理</small>` : ''}</div>
         <label class="field">工作空间别名<input data-selection-alias aria-label="${esc(source.name)}：工作空间别名" value="${esc(value.name || source.name)}" maxlength="${kind === 'vps' ? 253 : 100}" required></label>
         ${
           kind === 'vps'
@@ -87,9 +87,9 @@ window.CodePierWorkspaceSelections = (() => {
     // Never silently save a disappeared parent as a different resource.
     draft.currentIds = currentIds;
     draft.unavailable = data.unavailable || [];
-    return `<div data-workspace-selection="${kind}"><p class="form-note">从上层资源列表勾选，直接修改每行别名${kind === 'vps' ? '及显示位置' : ''}，一次保存。${kind === 'vps' ? 'SSH 配置、发现与验证只在 Devices 管理；这里不发起扫描。分配 VPS 后，获准使用该 VPS 的 Profile / 成员即有 Shell 权限。' : '设备分配不改变 Folder / Storage Pool 的执行设备与本机权限。'}</p>
+    return `<div data-workspace-selection="${kind}"><p class="form-note">从上层资源列表勾选，直接修改每行别名${kind === 'vps' ? '及显示位置' : ''}，一次保存。${kind === 'vps' ? 'SSH 配置、发现与验证只在 Devices 管理；这里不发起扫描。这里显示 Runner 状态。MCP 还需成员、Profile 和连接授权；仅 Project 类别需要通过可见的 Project 查找。' : '设备分配不改变 Folder / Storage Pool 的执行设备与本机权限。'}</p>
       ${draft.unavailable.length ? `<p class="form-note" role="status">${draft.unavailable.map((v) => esc(v.name)).join('、')}：上层资源已不可访问，保存选择会解除这些分配，不会重建 SSH 目标。</p>` : ''}
-      <label class="field">筛选资源<input type="search" data-selection-search-input value="${esc(draft.query)}" placeholder="名称 / SSH Alias / Runner"></label>
+      <label class="field">筛选资源<input type="search" data-selection-search-input value="${esc(draft.query)}" placeholder="名称 / 工作空间别名 / SSH Alias / Runner"></label>
       <div class="actions"><button type="button" class="btn small" data-selection-all>勾选筛选结果</button><button type="button" class="btn small" data-selection-none>取消全部</button><button type="button" class="btn small" data-selection-reload>重新读取资源列表</button><span data-selection-count></span></div>
       <fieldset data-selection-fields ${draft.saving || draft.uncertain ? 'disabled' : ''}>${rows || '<p class="form-note">没有可选的上层资源。请先在 Devices 的 Runner 设置授权 SSH Alias；VPS 会自动建立，无需重复登记。</p>'}</fieldset>
       <button type="button" class="btn primary" data-selection-save ${!draft.dirty || draft.saving || draft.uncertain ? 'disabled' : ''}>保存选择</button><p data-selection-status role="status">${draft.uncertain ? '保存结果不确定。请重新读取列表核对，不自动重送。' : draft.dirty ? '有未保存的修改' : '没有未保存的修改'}</p></div>`;
@@ -109,7 +109,9 @@ window.CodePierWorkspaceSelections = (() => {
       const query = state.query.toLocaleLowerCase();
       root.querySelectorAll('[data-selection-row]').forEach((row) => {
         const value = state.rows.get(row.dataset.selectionRow);
-        row.hidden = !row.dataset.selectionSearch.includes(query);
+        row.hidden =
+          !row.dataset.selectionSearch.includes(query) &&
+          !value.name.toLocaleLowerCase().includes(query);
         row.querySelectorAll('input:not([data-selection-check]),select').forEach((n) => {
           n.disabled = !value.selected;
         });

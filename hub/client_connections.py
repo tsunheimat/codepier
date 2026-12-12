@@ -11,7 +11,7 @@ from pydantic import Field
 
 from hub import iam
 from hub.db_worker import database_endpoint
-from hub.permissions import connection_policy, project_scopes
+from hub.permissions import connection_policy, principal_grant, principal_policy, project_scopes, vps_actions
 from shared.workspace_contracts import WorkspaceModel
 from shared.util import DevError
 
@@ -27,6 +27,42 @@ class ConnectionCreate(WorkspaceModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
 
 
+def fixed_without_vps(grant):
+    # Only inspect this caller's consent ceiling. Never enumerate excluded resources.
+    return bool(grant and grant['consent_mode'] == 'fixed'
+                and not json.loads(grant['resource_policy']).get('vps_rules'))
+
+
+def vps_discovery(store, principal, projects, top):
+    """Explain display groups without exposing any ungranted host or project."""
+    policy = principal_policy(store, principal)
+    visible = {entry['id']: entry['name'] for entry in projects}
+    grouped, listed, categories = set(), set(), set()
+    for row in store.all("""SELECT v.id, vp.project_id FROM space_vps v
+            LEFT JOIN vps_projects vp ON vp.space_id=v.space_id AND vp.vps_id=v.id
+            WHERE v.space_id=? AND v.enabled=1 AND v.display_mode='project_only'""",
+            (principal.space_id,)):
+        if 'read' not in vps_actions(policy, row['id']):
+            continue
+        grouped.add(row['id'])
+        if row['project_id'] in visible:
+            listed.add(row['id'])
+            categories.add(visible[row['project_id']])
+    if grouped - listed:
+        hint = 'Some granted VPS have no readable Project category. Review display mode or Project access.'
+    elif listed:
+        hint = 'Use vps(project=...) for these Project-only categories. Use the returned target for SSH.'
+    elif not top['total'] and fixed_without_vps(principal_grant(store, principal)):
+        hint = 'Fixed Connection consent includes no VPS. Review workspace, member and Profile, then authorize a new Connection.'
+    elif not top['total']:
+        hint = 'No visible VPS. Check workspace assignment, member and Profile VPS rules, then Connection consent.'
+    else:
+        hint = 'Use vps() for top-level targets. Check can_execute and online separately.'
+    return {'top_level_total': top['total'], 'next_offset': top['next_offset'],
+            'project_only_total': len(listed), 'unlisted_total': len(grouped - listed),
+            'projects': sorted(categories), 'hint': hint}
+
+
 def effective_access(runtime, principal):
     projects = []
     for row in runtime.list_projects(principal):
@@ -39,14 +75,15 @@ def effective_access(runtime, principal):
         projects.append({'id': row['id'], 'name': row['alias'], 'actions': sorted(configured),
                          'policy_actions': sorted(actions), 'online': row['online'],
                          'local_authorization_required': True})
-    vps = runtime.vps.list({'project': '', 'limit': 200, 'offset': 0}, principal)['vps']
+    top = runtime.vps.list({'project': '', 'limit': 200, 'offset': 0}, principal)
     from hub.gateway.policy import visible_tools
     mcp = {}
     if runtime.gateway and runtime.gateway.enabled:
         for binding, tool in visible_tools(runtime.store, principal):
             item = mcp.setdefault(binding['id'], {'id': binding['id'], 'name': binding['alias'], 'tools': []})
             item['tools'].append(tool['name'])
-    return {'projects': projects, 'vps': vps, 'mcp': list(mcp.values())}
+    return {'projects': projects, 'vps': top['vps'], 'mcp': list(mcp.values()),
+            'vps_discovery': vps_discovery(runtime.store, principal, projects, top)}
 
 
 def public_connection(runtime, row):
@@ -66,6 +103,7 @@ def public_connection(runtime, row):
     return {'id': row['id'], 'name': row['label'], 'client_id': row['client_id'],
             'profile': profile, 'status': status, 'expires': expires, 'created': row['created'],
             'consent_mode': row['consent_mode'], 'follows_profile_changes': row['consent_mode'] == 'live',
+            'fixed_without_vps': status == 'active' and fixed_without_vps(row),
             'permissions': policy, 'unavailable_reason': reason}
 
 

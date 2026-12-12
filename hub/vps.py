@@ -71,18 +71,24 @@ class VPSService:
             require_vps_consent(self.store,principal,row)
         return principal
 
-    def can_execute(self,row,principal):
+    def execution_blocker(self,row,principal):
         try:
             self.require(row['id'],principal,'execute')
-            return True
-        except DevError:
-            return False
+        except DevError as exc:
+            return exc.code
+        return None
+
+    def can_execute(self,row,principal):
+        return self.execution_blocker(row,principal) is None
 
     def public(self,row,principal,*,management=False):
         result={k:row[k] for k in ('id','name','host_alias','description','display_mode','version')}
         result['metadata']=json.loads(row['metadata'])
+        blocker=self.execution_blocker(row,principal)
+        if blocker:
+            result['execution_blocker']=blocker
         result.update(target='vps:'+row['id'],enabled=bool(row['enabled'] and row['resource_enabled']),
-                      shell_access=bool(self.actions(row['id'],principal)),can_execute=self.can_execute(row,principal),
+                      shell_access=bool(self.actions(row['id'],principal)),can_execute=blocker is None,
                       online=self.runtime.online(row['runner_device_id']))
         projects=[]
         for project in self.store.all('SELECT p.id,p.alias FROM vps_projects vp JOIN projects p ON p.id=vp.project_id WHERE vp.vps_id=? AND vp.space_id=? ORDER BY p.alias_key',

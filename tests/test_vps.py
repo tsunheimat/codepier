@@ -17,6 +17,7 @@ import pytest
 from pydantic import ValidationError
 from starlette.requests import Request
 
+from hub.client_connections import effective_access
 from hub.runtime import Runtime
 from hub.vps import VPSBindingSave, VPSMetadataInput
 from shared.util import DevError
@@ -174,10 +175,30 @@ def test_unassigned_profile_cannot_execute_or_discover_vps(web):
     principal = token_principal(app, connection)
     result = app.state.runtime.vps.list({}, principal)
     assert result['vps']==[]
+    discovery = effective_access(app.state.runtime, principal)['vps_discovery']
+    assert discovery['unlisted_total'] == discovery['project_only_total'] == 0
+    assert 'Fixed Connection' in discovery['hint']
     for identifier in (binding['id'], other['id']):
         with pytest.raises(DevError) as failure:
             app.state.runtime.vps.execution_project({'target': 'vps:'+identifier}, principal)
         assert failure.value.code == 'VPS_NOT_FOUND'
+
+
+@pytest.mark.parametrize('selected', [True, False])
+def test_unreadable_vps_category_never_discloses_hidden_projects(web, selected):
+    client, app = web
+    resource = choose_resource(client, **input_body())
+    binding = must(client.post('/api/spaces/alice/vps', json=binding_body(
+        resource['id'], display_mode='project_only', projects=['project'])))
+    _, connection = issue(client, binding, selected=selected)
+    principal = token_principal(app, connection)
+    access = effective_access(app.state.runtime, principal)
+    assert access['vps'] == []
+    summary = access['vps_discovery']
+    assert summary['projects'] == []
+    assert summary['unlisted_total'] == int(selected)
+    assert binding['id'] not in json.dumps(summary)
+    assert 'codepier' not in json.dumps(summary).lower()
 
 
 def test_whole_vps_execution_needs_no_project_or_source_mapping(inventory):
@@ -200,6 +221,10 @@ def test_discovery_modes_use_the_same_binding_without_project_execution_permissi
     assert bool(top) == (mode in {'top_level', 'both'})
     assert bool(project) == (mode in {'project_only', 'both'})
     assert {r['id'] for r in top+project} == {binding['id']}
+    discovery = effective_access(runtime, owner)['vps_discovery']
+    assert discovery['top_level_total'] == len(top)
+    assert discovery['project_only_total'] == int(mode == 'project_only')
+    assert discovery['projects'] == (['codepier'] if mode == 'project_only' else [])
     assert runtime.vps.execution_project({'target': 'vps:'+binding['id']}, owner)['id'] is None
 
 
@@ -315,6 +340,9 @@ def test_display_metadata_does_not_change_consent_but_connection_changes_do(web,
         name='New binding label', display_mode='both', projects=['project'], expected_version=binding['version'])))
     assert runtime.vps.execution_project(target, principal)['_vps_context'] == original['_vps_context']
     runtime.store.execute("UPDATE vps_connections SET connection_ref='another-approved-target',target_version=target_version+1 WHERE id=?",(resource['id'],))
+    listed = runtime.vps.list({}, principal)['vps'][0]
+    assert listed['can_execute'] == live
+    assert listed.get('execution_blocker') == (None if live else 'CONNECTION_TARGET_CHANGED')
     if live:
         assert runtime.vps.execution_project(target, principal)['_vps_context']['connection_ref'] == 'another-approved-target'
     else:

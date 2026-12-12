@@ -115,6 +115,19 @@
 [data-workspace-selection] [hidden] {
   display: none !important;
 }
+.ws-selection-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ws-selection-heading .check,
+.ws-selection-heading strong {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .ws-selection-origin {
   display: flex;
   flex-direction: column;

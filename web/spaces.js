@@ -57,6 +57,14 @@ window.CodePierSpaces = (() => {
     space.management?.includes(capability) || space.management?.includes('workspace');
   const newKey = () => 'workspace-' + uid();
 
+  function vpsScope(policy, emptyConsent = false) {
+    const rules = policy?.vps_rules || [];
+    if (rules.some((rule) => rule.all_vps)) return 'VPS 策略范围：全部当前及未来';
+    const count = new Set(rules.flatMap((rule) => rule.vps || [])).size;
+    if (count) return 'VPS 策略范围：' + count + ' 项（连接状态另计）';
+    return 'VPS 策略范围：0 项' + (emptyConsent ? ' · 固定连接未获 VPS 授权。核对成员与 Profile 后，重新授权新连接。' : '');
+  }
+
   function viewIntent() {
     const login = S.session,
       page = location.hash,
@@ -253,7 +261,7 @@ window.CodePierSpaces = (() => {
           .map((x) =>
             row(
               x.name,
-              `${esc(x.host_alias)} · ${esc({ top_level: '顶层 VPS', project_only: '仅 Project 类别', both: '顶层与 Project 类别' }[x.display_mode])}<br>${x.projects.map((p) => esc(p.alias)).join(' · ')}${x.runner_name ? '<br>Runner：' + esc(x.runner_name) + ' / ' + esc(x.host_alias) : ''}`,
+              `${esc(x.host_alias)} · ${esc(x.status)}${x.execution_blocker ? ' · ' + esc(x.execution_blocker) : ''} · ${esc({ top_level: '顶层 VPS', project_only: '仅 Project 类别', both: '顶层与 Project 类别' }[x.display_mode])}<br>${x.projects.map((p) => esc(p.alias)).join(' · ')}${x.runner_name ? '<br>Runner：' + esc(x.runner_name) + ' / ' + esc(x.host_alias) : ''}`,
               (editable ? button('remove-vps', '移除', x.id) : '') +
                 (x.can_execute ? button('vps-command', '运行命令', x.id) : ''),
             ),
@@ -264,7 +272,7 @@ window.CodePierSpaces = (() => {
           .map((x) =>
             row(
               x.label,
-              `${x.enabled ? '启用' : '停用'} · v${x.version}<details><summary>资源与操作权限</summary>${pretty(x.policy)}</details>`,
+              `${x.enabled ? '启用' : '停用'} · v${x.version} · ${vpsScope(x.policy)}<details><summary>资源与操作权限</summary>${pretty(x.policy)}</details>`,
               editable ? button('profile', '编辑权限', x.id) : '',
             ),
           )
@@ -274,7 +282,7 @@ window.CodePierSpaces = (() => {
           .map((x) =>
             row(
               x.name,
-              `${esc(x.profile?.label || '')} · ${esc(x.status)} · ${x.consent_mode === 'live' ? '明确同意跟随 Profile' : '固定同意范围'} · 到期 ${esc(timeText(x.expires))}<details><summary>有效权限 / 连接身份</summary><code>${esc(x.id)}</code>${pretty(x.permissions)}</details>${x.unavailable_reason ? '<p>' + esc(x.unavailable_reason) + '</p>' : ''}`,
+              `${esc(x.profile?.label || '')} · ${esc(x.status)} · ${x.consent_mode === 'live' ? '明确同意跟随 Profile' : '固定同意范围'} · 到期 ${esc(timeText(x.expires))}${x.status === 'active' ? '<br>' + vpsScope(x.permissions, x.fixed_without_vps) : ''}<details><summary>有效权限 / 连接身份</summary><code>${esc(x.id)}</code>${pretty(x.permissions)}</details>${x.unavailable_reason ? '<p>' + esc(x.unavailable_reason) + '</p>' : ''}`,
               x.status !== 'revoked'
                 ? button('plugin-consent', '外部插件动作同意', x.id) +
                     button('revoke', '撤销', x.id)
@@ -742,7 +750,7 @@ window.CodePierSpaces = (() => {
             .map((v) =>
               row(
                 v.name,
-                esc(v.host),
+                `SSH Alias：${esc(v.host_alias)} · ${esc(v.status)}${v.execution_blocker ? ' · ' + esc(v.execution_blocker) : ''}`,
                 v.can_execute ? button('project-vps-command', '运行命令', v.id) : '',
               ),
             )
@@ -1236,6 +1244,7 @@ window.CodePierSpaces = (() => {
       `<fieldset class="ws-options"><legend>${esc(title)}</legend>${actions.map((a) => `<label class="check"><input type="checkbox" data-policy-kind="${kind}" data-resource="${esc(id)}" value="${a}" ${selected.has(a) ? 'checked' : ''}>${a}</label>`).join('')}${kind !== 'vps' ? `<button type="button" class="btn small" data-policy-rwe aria-label="${esc(title)}：选择 read + write + execute">read + write + execute</button>` : ''}</fieldset>`;
     const render = (value) => {
       const all = (value.project_rules || []).find((r) => r.all_projects);
+      const selectedVPS = new Set((value.vps_rules || []).flatMap((r) => r.vps || []));
       visual.innerHTML =
         '<h3>Project 权限</h3>' +
         check('all_projects', '全部当前及未来 Projects（仅此工作空间）', !!all) +
@@ -1279,10 +1288,10 @@ window.CodePierSpaces = (() => {
         '<p class="form-note">选择 VPS 即允许使用其完整 SSH Shell，不再区分 read / execute。全部选择明确包含之后加入此工作空间的 VPS；成员权限仍是上限。固定连接保留明确选择的全部/未来 VPS 范围。</p>' +
         '<div data-policy-selected-vps>' +
         vps.vps
-          .filter((p) => p.enabled)
+          .filter((p) => p.enabled || selectedVPS.has(p.id))
           .map(
             (p) =>
-              `<label class="check"><input type="checkbox" name="selected_vps" value="${esc(p.id)}" ${(value.vps_rules || []).some((r) => (r.vps || []).includes(p.id)) ? 'checked' : ''}>${esc(p.name)} · Shell</label>`,
+              `<label class="check"><input type="checkbox" name="selected_vps" value="${esc(p.id)}" ${selectedVPS.has(p.id) ? 'checked' : ''}>${esc(p.name)} · Shell${p.enabled ? '' : '（已停用，保留原选择；取消勾选可移除）'}</label>`,
           )
           .join('') +
         '</div>';
