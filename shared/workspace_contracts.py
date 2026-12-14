@@ -213,6 +213,8 @@ class SourceInput(WorkspaceModel):
     name: str = Field(min_length=1, max_length=100)
     source_kind: Literal['folder', 'storage']
     folder_resource_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,100}$')
+    device_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,100}$')
+    device_path: str | None = Field(default=None, min_length=1, max_length=4096)
     pool_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,100}$')
     mapping_ids: list[str] = Field(default_factory=list, max_length=500)
     subpath: str = Field(default='.', min_length=1, max_length=4096)
@@ -231,11 +233,18 @@ class SourceInput(WorkspaceModel):
     def source(self):
         identifiers(self.mapping_ids)
         if self.source_kind == 'folder':
-            if not self.folder_resource_id or self.pool_id is not None or self.mapping_ids:
+            direct = self.device_id is not None or self.device_path is not None
+            if direct:
+                if self.folder_resource_id is not None or not self.device_id or not self.device_path:
+                    raise ValueError('A direct Folder source requires device_id and device_path without folder_resource_id')
+                self.device_path = str(absolute_path(self.device_path))
+            elif not self.folder_resource_id:
+                raise ValueError('A Folder source binds exactly one inventory Folder or direct device_id + device_path')
+            if self.pool_id is not None or self.mapping_ids:
                 raise ValueError('A Folder source binds exactly one inventory Folder')
             if self.files.mode != 'inherit' or self.shell.mode == 'custom':
                 raise ValueError('A Folder uses only its own device')
-        elif not self.pool_id or self.folder_resource_id is not None:
+        elif not self.pool_id or self.folder_resource_id is not None or self.device_id is not None or self.device_path is not None:
             raise ValueError('A Storage source binds exactly one inventory Pool')
         if self.allow_tasks and self.mode != 'write':
             raise ValueError('Commands require an explicitly writable source')
@@ -249,11 +258,17 @@ class ProjectInput(WorkspaceModel):
     description: str = Field(default='', max_length=2000)
     source_id: str = Field(pattern=r'^[A-Za-z0-9_-]{1,100}$')
     subpath: str = Field(default='.', min_length=1, max_length=4096)
+    vps_ids: list[str] | None = Field(default=None, max_length=500)
 
     @field_validator('subpath')
     @classmethod
     def bounded_subpath(cls, value):
         return relative_path(value)
+
+    @field_validator('vps_ids')
+    @classmethod
+    def distinct_vps(cls, value):
+        return identifiers(value) if value is not None else None
 
 
 class VPSBindingInput(WorkspaceModel):

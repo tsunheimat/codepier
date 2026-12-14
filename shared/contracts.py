@@ -415,7 +415,7 @@ OUTPUT_SCHEMAS.update({name: _object({**_RECEIPT, "session_id": _NULLABLE_STR,
     for name in COMPUTER_TOOLS})
 
 OUTPUT_SCHEMAS.update({
-    'open_workspace': _object({**_RECEIPT, 'context_id': _STR, 'context_unchanged': _BOOL, 'workspace': {'type': 'object'}, 'context': {'type': ['object', 'null']}, 'baseline_ref': _STR, 'truncated': _BOOL}, ('operation_id', 'context_id', 'context_unchanged', 'workspace')),
+    'open_workspace': _object({**_RECEIPT, 'context_id': _STR, 'context_unchanged': _BOOL, 'workspace': {'type': 'object'}, 'context': {'type': ['object', 'null']}, 'baseline_ref': _STR, 'truncated': _BOOL, 'project_vps': {'type': 'array', 'items': {'type': 'object', 'additionalProperties': True}}}, ('operation_id', 'context_id', 'context_unchanged', 'workspace')),
     'show_changes': _object({**_RECEIPT, 'review_ref': _STR, 'immutable': _BOOL, 'summary': {'type': 'object'}, 'coverage': {'type': 'object'}, 'files': {'type': 'array'}, 'diff': _STR, 'next_offset': _NULLABLE_INT}, ('operation_id', 'review_ref', 'summary', 'coverage')),
     'apply_patch': _object({**_RECEIPT, 'success': _BOOL, 'outcome': _STR, 'atomic': _BOOL, 'files': {'type': 'array'}, 'rollback_errors': {'type': 'array'}, 'error': {'type': 'object'}}, ('operation_id', 'success', 'outcome', 'files')),
 })

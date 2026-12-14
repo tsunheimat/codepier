@@ -109,6 +109,7 @@ class Runtime:
         self.operation_output = OperationOutput(store)
         self._output_window = output_window
         self.builtin_agent = None
+        self.gateway = None
         self._loop = None
         try:
             self._loop = asyncio.get_running_loop()
@@ -288,6 +289,45 @@ class Runtime:
             'version':project.get('version',1),
             **({'source_error':project['source_error']} if project.get('source_error') else {})}
 
+    def project_linked_vps(self, project_id: str, principal: Principal) -> list[dict]:
+        try:
+            rows = self.vps.list({'project': project_id}, principal)['vps']
+        except DevError:
+            return []
+        return [
+            {
+                'id': v['id'],
+                'name': v['name'],
+                'host_alias': v['host_alias'],
+                'target': v['target'],
+                'online': v['online'],
+                'can_execute': v['can_execute'],
+                'status': v['status'],
+                **({'execution_blocker': v['execution_blocker']} if v.get('execution_blocker') else {}),
+            }
+            for v in rows
+        ]
+
+    def project_panel_fields(self, row: dict, hydrated: dict, principal: Principal) -> dict:
+        vps_ids = [
+            r['vps_id']
+            for r in self.store.all(
+                '''SELECT vp.vps_id FROM vps_projects vp
+                   JOIN space_vps v ON v.id=vp.vps_id AND v.space_id=vp.space_id
+                   WHERE vp.space_id=? AND vp.project_id=? AND v.enabled=1
+                   ORDER BY v.name_key,v.id''',
+                (principal.space_id, row['id']),
+            )
+        ]
+        return {
+            'source_id': row['source_id'],
+            'subpath': row['subpath'],
+            'device_id': hydrated.get('device_id', ''),
+            'device_name': hydrated.get('device_name', ''),
+            'vps_ids': vps_ids,
+            'linked_vps': self.project_linked_vps(row['id'], principal),
+        }
+
     @iam.read_decision
     def list_projects(self,principal:Principal):
         principal=refresh_principal(self.store,principal)
@@ -301,9 +341,10 @@ class Runtime:
         for row in self.store.all('SELECT * FROM projects WHERE space_id=? ORDER BY alias_key,id',(principal.space_id,)):
             if 'read' not in project_scopes(self.store,principal,row['id']):
                 continue
-            projected=self.project_public(self.routing.hydrate(row,principal))
+            hydrated=self.routing.hydrate(row,principal)
+            projected=self.project_public(hydrated)
             if not principal.grant_id:
-                projected.update(source_id=row['source_id'],subpath=row['subpath'])
+                projected.update(self.project_panel_fields(row,hydrated,principal))
             result.append(projected)
         return result
 
@@ -396,6 +437,12 @@ class Runtime:
                 if (row["tool"] in COMPUTER_TOOLS or row["tool"] in {"browser_open", "browser_snapshot", "browser_action", "browser_close"}):
                     scrub_expired(result["result"])
             data = (result["result"] or {}).get("data")
+            if isinstance(data, dict) and row.get("tool") == "open_workspace" and row.get("project_id"):
+                scoped = principal if principal.space_id else replace(principal, space_id=row["space_id"])
+                linked = self.project_linked_vps(row["project_id"], scoped)
+                data["project_vps"] = linked
+                if isinstance(data.get("context"), dict) and isinstance(data["context"].get("execution"), dict):
+                    data["context"]["execution"]["project_vps"] = linked
             if isinstance(data, dict) and "output" in data:
                 original = data["output"]
                 if not include_output:
@@ -888,12 +935,19 @@ class Runtime:
     def authorized_result(self, identifier, result, principal):
         """A stored result is not authority to disclose it after a policy change."""
         try:
-            self.operation_row(identifier, principal, status_only=True)
+            op = self.operation_row(identifier, principal, status_only=True)
         except DevError as exc:
             # Keep the original receipt so a lost permission is not mistaken for
             # a failed execution and replayed with a fresh idempotency key.
             raise DevError(exc.code, exc.message, exc.status, operation_id=identifier) from exc
-        return self.unwrap(identifier, result)
+        unwrapped = self.unwrap(identifier, result)
+        if op.get("tool") == "open_workspace" and op.get("project_id") and isinstance(unwrapped, dict):
+            scoped = principal if principal.space_id else replace(principal, space_id=op["space_id"])
+            linked = self.project_linked_vps(op["project_id"], scoped)
+            unwrapped["project_vps"] = linked
+            if isinstance(unwrapped.get("context"), dict) and isinstance(unwrapped["context"].get("execution"), dict):
+                unwrapped["context"]["execution"]["project_vps"] = linked
+        return unwrapped
 
     def expire_waiter(self, id, future):
         if self.futures.get(id) is future:

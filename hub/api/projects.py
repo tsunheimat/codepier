@@ -1,6 +1,7 @@
 """Projects have exactly one workspace-provided folder, with no device/root fallback."""
 from __future__ import annotations
 
+from dataclasses import replace
 import sqlite3
 
 from fastapi import APIRouter, Request, Query
@@ -30,7 +31,11 @@ def make_projects_router(context: HubContext):
     def project(project_id: str,request: Request):
         principal=auth.panel(request)
         row=runtime.project(project_id,principal)
-        return runtime.project_public(row)
+        projected=runtime.project_public(row)
+        if not principal.grant_id:
+            scoped=principal if principal.space_id else iam.live_principal(store,replace(principal,space_id=row['space_id']))
+            projected.update(runtime.project_panel_fields(row,row,scoped))
+        return projected
 
     async def create_for_connection(arguments,principal):
         body=ProjectSave.model_validate(arguments)

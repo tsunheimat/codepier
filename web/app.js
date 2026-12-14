@@ -8,7 +8,6 @@ const icon = CP.ui.icon;
 const nav = [
   ['native', 'terminal', 'CLI 会话', '11'],
   ['overview', 'dashboard', '控制总览', '01'],
-  ['devices', 'device', '设备节点', '02'],
   ['resources', 'folder', '资源', '03'],
   ['spaces', 'folder', '工作空间', '07'],
   ['workbench', 'code', '远程工作台', '04'],
@@ -155,7 +154,6 @@ function clearResourceSnapshots() {
     projectToolsRoute: null,
     artifactRoute: null,
     resourceTab: null,
-    accessTab: null,
     identityTab: null,
     delivery: null,
     vps: [],
@@ -587,11 +585,9 @@ function navigationTabs(page) {
     return [
       ['projects', 'Projects · 项目'],
       ['devices', 'Devices / Agents · 执行节点'],
-      ['execution', 'Execution · 执行'],
-      ['folders', 'Folder · 设备目录'],
       ['storage', 'Storage Pool · 共享存储'],
-      ['mcp', 'MCP Services · 服务'],
       ['vps', 'VPS · SSH 连接'],
+      ['mcp', 'MCP Services · 服务'],
     ];
   if (page === 'identity')
     return [
@@ -876,7 +872,7 @@ function connectEvents() {
             (S.auditMode === 'sessions' ? CodePierAuditSessions : CodePierCallLog).refresh(true),
         )
         .catch(() => {});
-    else if (['overview', 'devices', 'resources', 'access', 'audit'].includes(S.page))
+    else if (['overview', 'resources', 'audit'].includes(S.page))
       refreshPanel();
     else loadBasics().catch(() => {});
   };
@@ -958,11 +954,7 @@ function connectEvents() {
     const dependencies = {
       spaces: ['vps', 'device', 'project', 'iam'],
       resources: ['vps', 'device', 'project', 'iam'],
-      access: ['iam', 'vps', 'project', 'device'],
       overview: ['operation', 'device', 'project'],
-      devices: ['device', 'project'],
-      projects: ['device', 'project'],
-      vps: ['vps', 'project', 'device'],
     };
     if (dependencies[S.page]?.includes(m.type)) {
       const page = S.page;
@@ -1060,6 +1052,10 @@ function canonicalPage(page) {
     };
     return 'integrations';
   }
+  if (page === 'devices') {
+    S.resourceTab = 'devices';
+    return 'resources';
+  }
   if (page === 'identity') S.identityTab = 'account';
   const [area, tab] = page.split('/');
   const allowed = {
@@ -1067,7 +1063,7 @@ function canonicalPage(page) {
     identity: ['account', 'users', 'sso'],
   };
   if (tab && allowed[area]?.includes(tab)) {
-    S[area === 'resources' ? 'resourceTab' : area === 'access' ? 'accessTab' : 'identityTab'] = tab;
+    S[area === 'resources' ? 'resourceTab' : 'identityTab'] = tab;
     return area;
   }
   return page;
@@ -1161,22 +1157,12 @@ async function renderPage(showLoading = true) {
       S.projects = S.overview.projects;
       S.devices = S.overview.devices;
       html = overviewHTML();
-    } else if (page === 'devices') {
-      await loadBasics();
-      html = devicesHTML();
-    } else if (page === 'projects') {
-      await loadBasics();
-      html = projectsHTML();
-    } else if (page === 'vps') {
-      html = await vpsHTML(seq);
     } else if (page === 'workbench') {
       await loadBasics();
       if (!S.work.project && S.projects.length) S.work.project = S.projects[0].id;
       html = workbenchHTML();
     } else if (page === 'audit') {
       html = await auditHTML(seq);
-    } else if (page === 'mcp-gateway') {
-      html = await CodePierGateway.html();
     } else if (page === 'integrations') {
       await loadBasics();
       html = CodePierIntegrations.html();
@@ -1193,17 +1179,15 @@ async function renderPage(showLoading = true) {
     if (!showLoading) await uiWaitForPagePointer();
     if (seq !== S.renderSeq || !S.session) return;
     const presentation = showLoading ? null : uiCapturePage();
-    if (page === 'vps' && !showLoading) vpsReplacePage(html);
-    else if (
+    if (
       !showLoading &&
-      ['overview', 'devices', 'projects', 'resources', 'audit'].includes(page) &&
+      ['overview', 'resources', 'audit'].includes(page) &&
       !(page === 'audit' && S.auditMode === 'operations' && window.CodePierCallLog)
     )
       CP.dom.replacePage($('#page'), html);
     else $('#page').innerHTML = html;
     uiPageReady(showLoading, presentation);
     if (page === 'identity') CodePierIdentity.bind();
-    if (page === 'mcp-gateway') CodePierGateway.bind();
     if (page === 'resources') CodePierProduct.bind();
     if (page === 'spaces') CodePierSpaces.bind();
     if (page === 'workbench') bindWorkbench();
@@ -1264,7 +1248,7 @@ function overviewHTML() {
     `<div class="overview-grid workspace-overview editorial-board">
       <section class="panel codepier-focus-card overview-summary" aria-label="工作区概览"><div class="overview-summary-heading"><h2>工作区概览</h2><span class="editorial-label">CodePier</span></div><div class="stats workspace-stats" aria-label="工作区统计">${stats.map(([label, value, suffix, ico, foot, tone]) => `<article class="stat workspace-stat ${tone}"><div class="stat-top"><span>${label}</span>${icon(ico)}</div><div class="stat-value">${esc(value)}<small>${esc(suffix)}</small></div><div class="stat-foot">${esc(foot)}</div></article>`).join('')}</div></section>
       <section class="panel workspace-operations"><div class="panel-head"><h2>最近操作</h2><button class="btn ghost small" data-nav="audit">查看全部 ${icon('arrow')}</button></div>${operationsTable(o.recent_operations.slice(0, 6))}</section>
-      <section class="panel overview-projects workspace-recent-projects"><div class="panel-head"><h2>项目入口</h2><button class="icon-btn" data-nav="projects" aria-label="查看全部项目">${icon('arrow')}</button></div>${
+      <section class="panel overview-projects workspace-recent-projects"><div class="panel-head"><h2>项目入口</h2><button class="icon-btn" data-nav="resources/projects" aria-label="查看全部项目">${icon('arrow')}</button></div>${
         o.projects.length
           ? o.projects
               .slice(0, 4)
@@ -1642,7 +1626,8 @@ function resetWork(project, workspace_id = '') {
 }
 function workbenchHTML() {
   const w = S.work,
-    p = S.projects.find((p) => p.id === w.project);
+    p = S.projects.find((p) => p.id === w.project),
+    isRef = !!(p && p.mode === 'read' && !p.allow_tasks);
   const more = `<button class="btn ghost" data-devtools="worktrees">${icon('folder')}隔离工作目录</button><button class="btn ghost" data-resource-detail="${esc(S.work.project)}" data-resource-type="project" data-resource-workspace="${esc(S.work.workspace_id || '')}">项目详情与文件产物</button><button class="btn ghost" data-insight="symbols">${icon('code')}代码结构</button><button class="btn ghost" data-action="checkpoint">${icon('history')}建立源码检查点</button>`;
   return (
     heading(
@@ -1651,13 +1636,13 @@ function workbenchHTML() {
       '',
       `<button class="btn ghost" data-devtools="validation">${icon('check')}测试验收</button><button class="btn ghost" data-insight="search">${icon('search')}项目检索</button><button class="btn ghost" data-local-skills>${icon('file')}本地技能</button>${uiMenu('工具', more)}`,
     ) +
-    `<div class="work-controls"><select id="work-project" aria-label="选择项目"><option value="">选择项目</option>${S.projects.map((p) => `<option value="${esc(p.id)}" ${p.id === w.project ? 'selected' : ''}>${esc(p.alias)} · ${p.online ? '在线' : '离线'}</option>`).join('')}</select>${p ? onlineBadge(p.online) : ''}${w.workspace_id ? `<span class="badge neutral" title="${esc(w.workspace_id)}">隔离目录 ${esc(w.workspace_id.slice(0, 8))}</span><button class="btn ghost small" data-devtools="worktrees">管理工作目录</button>` : ''}<span class="muted tiny">${esc(p?.device_name || '')} ${p ? `/ ${p.mode === 'write' ? '可编辑' : '只读'}` : ''}</span><div class="actions">${S.work.project && !S.work.workspace_id && typeof chatProjectButtons === 'function' ? chatProjectButtons(S.work.project) : ''}<button class="btn ghost small" data-action="git-status">${icon('git')}Git 状态</button><button class="btn ghost small" data-action="git-diff">差异</button><button class="btn ghost small" data-action="history">${icon('history')}备份</button></div></div>
+    `<div class="work-controls"><select id="work-project" aria-label="选择项目"><option value="">选择项目</option>${S.projects.map((p) => `<option value="${esc(p.id)}" ${p.id === w.project ? 'selected' : ''}>${esc(p.alias)} · ${p.mode === 'read' && !p.allow_tasks ? '唯读资料' : p.online ? '在线' : '离线'}</option>`).join('')}</select>${p ? onlineBadge(p.online) : ''}${isRef ? '<span class="badge neutral">唯读资料库</span>' : ''}${w.workspace_id ? `<span class="badge neutral" title="${esc(w.workspace_id)}">隔离目录 ${esc(w.workspace_id.slice(0, 8))}</span><button class="btn ghost small" data-devtools="worktrees">管理工作目录</button>` : ''}<span class="muted tiny">${esc(p?.device_name || '')} ${p ? `/ ${p.mode === 'write' ? '可编辑' : '只读'}` : ''}</span><div class="actions">${S.work.project && !S.work.workspace_id && !isRef && typeof chatProjectButtons === 'function' ? chatProjectButtons(S.work.project) : ''}${!isRef ? `<button class="btn ghost small" data-action="git-status">${icon('git')}Git 状态</button><button class="btn ghost small" data-action="git-diff">差异</button>` : ''}<button class="btn ghost small" data-action="history">${icon('history')}备份</button></div></div>
     <div class="tabs mobile-work-tabs" role="group" aria-label="工作区视图"><button data-ui-pane="files">${icon('folder')} 文件</button><button data-ui-pane="editor">${icon('code')} 编辑器</button></div>
-    <section class="panel workspace" data-pane="${w.pane === 'editor' ? 'editor' : 'files'}"><aside class="explorer"><div class="explorer-top"><span>文件目录</span><div><button class="icon-btn" data-action="new-file" aria-label="新建文件">${icon('plus')}</button><button class="icon-btn" data-action="tree-refresh" aria-label="刷新目录">${icon('refresh')}</button></div></div><form id="search-form" class="explorer-tools"><input name="query" placeholder="搜索文件内容" aria-label="搜索项目"><button class="icon-btn" aria-label="执行搜索">${icon('search')}</button></form><div id="file-tree" class="file-tree">${treeHTML()}</div></aside><div class="editor-wrap" id="editor-wrap">${editorHTML()}</div></section>
-    <div class="taskbar"><select id="task-select" aria-label="选择本机任务"><option value="">选择本机任务</option></select><button class="btn ghost" data-action="load-tasks">刷新任务</button><button class="btn primary" data-action="run-task">${icon('play')}运行</button><button class="btn ghost" data-action="cancel-task">${icon('stop')}停止</button></div><section class="terminal"><div class="terminal-head"><span>${icon('terminal')}运行输出</span><span id="task-status">${w.operation ? '操作 ' + esc(w.operation.slice(0, 12)) : '等待任务'}</span></div><pre id="task-output">${esc(w.console || '运行任务后，输出将显示在这里。')}</pre></section>` +
+    <section class="panel workspace" data-pane="${w.pane === 'editor' ? 'editor' : 'files'}"><aside class="explorer"><div class="explorer-top"><span>文件目录</span><div>${!isRef ? `<button class="icon-btn" data-action="new-file" aria-label="新建文件">${icon('plus')}</button>` : ''}<button class="icon-btn" data-action="tree-refresh" aria-label="刷新目录">${icon('refresh')}</button></div></div><form id="search-form" class="explorer-tools"><input name="query" placeholder="搜索文件内容" aria-label="搜索项目"><button class="icon-btn" aria-label="执行搜索">${icon('search')}</button></form><div id="file-tree" class="file-tree">${treeHTML()}</div></aside><div class="editor-wrap" id="editor-wrap">${editorHTML()}</div></section>
+    <div class="taskbar" ${isRef ? 'hidden' : ''}><select id="task-select" aria-label="选择命名测试或任务"><option value="">选择命名测试 / 任务</option></select><button class="btn ghost" data-action="load-tasks">刷新列表</button><button class="btn ghost" data-action="workbench-test-config" ${!p || isRef ? 'hidden' : ''}>测试路由 / 定义</button><button class="btn primary" data-action="run-task">${icon('play')}运行</button><button class="btn ghost" data-action="cancel-task">${icon('stop')}停止</button></div><section class="terminal" ${isRef ? 'hidden' : ''}><div class="terminal-head"><span>${icon('terminal')}运行输出</span><span id="task-status">${w.operation ? '操作 ' + esc(w.operation.slice(0, 12)) : '等待任务'}</span></div><pre id="task-output">${esc(w.console || '运行命名测试或任务后，输出将显示在这里。')}</pre></section>` +
     uiHelp(
       '编辑与执行说明',
-      '文件保存前需确认差异并通过 SHA 检查，原内容自动备份。编辑器支持完整读取的 UTF-8 文本（上限 1 MiB）；分段读取的文件只读。此处运行本机具名任务；完整 Shell 通过已授权的 MCP <code>shell_exec</code> 调用。',
+      '文件保存前需确认差异并通过 SHA 检查，原内容自动备份。下方可直接运行工作空间 / 项目配置的命名测试（自动套用 RCH 或默认 Runner 路由）或本机任务。',
     )
   );
 }
@@ -1724,6 +1709,9 @@ function bindWorkbench() {
     if (q) await searchFiles(q);
   };
   if (S.work.project && !S.work.tree.length) loadTree().catch((e) => toast(e.message, true));
+  const selectedProject = S.projects.find((p) => p.id === S.work.project);
+  if (selectedProject && !(selectedProject.mode === 'read' && !selectedProject.allow_tasks))
+    loadTasks(true).catch(() => {});
   if (S.work.operation) pollTask().catch(() => {});
 }
 async function loadTree(more = false) {
@@ -2161,21 +2149,34 @@ async function gitView(which) {
     true,
   );
 }
-async function loadTasks() {
+async function loadTasks(silent = false) {
   const project = S.work.project;
-  const r = await settled(tool('tasks_list', workTarget(project)));
+  if (!project) {
+    if (!silent) toast('请先选择项目', true);
+    return;
+  }
+  const [testsOut, legacyOut] = await Promise.allSettled([
+    tool('project_tests_list', { project }),
+    settled(tool('tasks_list', workTarget(project))),
+  ]);
   if (project !== S.work.project || !$('#task-select')) return;
-  const tasks = r.tasks || [];
+  const namedTests = testsOut.status === 'fulfilled' ? testsOut.value.tests || [] : [];
+  const provider = testsOut.status === 'fulfilled' ? testsOut.value.provider || 'device' : 'device';
+  const legacyTasks = legacyOut.status === 'fulfilled' ? legacyOut.value.tasks || [] : [];
+  const items = [
+    ...namedTests.map(
+      (t) =>
+        `<option value="test:${esc(t.name)}">[测试 · ${provider === 'rch' ? 'RCH' : 'Runner'}] ${esc(t.name)} · ${esc((t.argv || []).join(' '))}${t.description ? ' — ' + esc(t.description) : ''}</option>`,
+    ),
+    ...legacyTasks.map(
+      (t) =>
+        `<option value="task:${esc(t.name)}">[本机任务] ${esc(t.name)}${t.executable_available === false ? ' · 本机命令未找到' : ''}${t.description ? ' · ' + esc(t.description) : ''}</option>`,
+    ),
+  ];
   $('#task-select').innerHTML =
-    '<option value="">选择本机授权任务</option>' +
-    tasks
-      .map(
-        (t) =>
-          `<option value="${esc(t.name)}">${esc(t.name)}${t.executable_available === false ? ' · 本机命令未找到' : ''}${t.description ? ' · ' + esc(t.description) : ''}</option>`,
-      )
-      .join('');
-  if (!tasks.length)
-    toast('没有可运行任务。请在本机配置 tasks，并同时开启本机目录和项目的任务权限。');
+    '<option value="">选择命名测试 / 任务</option>' + items.join('');
+  if (!items.length && !silent)
+    toast('尚未配置命名测试。可点击「测试路由 / 定义」添加项目或工作空间测试命令。');
 }
 function trackTask(id) {
   S.work.operation = id;
@@ -2193,9 +2194,11 @@ async function runTask() {
     restoreTaskSubmission();
     let submission = S.taskSubmission;
     if (!submission) {
-      const name = $('#task-select')?.value,
+      const selected = $('#task-select')?.value || '',
         project = S.work.project;
-      if (!name || !project) throw new Error('请先刷新并选择本机任务');
+      if (!selected || !project) throw new Error('请先选择命名测试或本机任务');
+      const isNamedTest = selected.startsWith('test:');
+      const name = selected.replace(/^(?:test|task):/, '');
       if (S.work.operation) {
         try {
           const old = await api('/api/operations/' + S.work.operation);
@@ -2206,14 +2209,23 @@ async function runTask() {
           trackTask(null);
         }
       }
-      if (!confirm(`运行本机任务 ${name}？这会执行本机预先定义的程序。`)) return;
-      submission = { ...workTarget(project), task: name, idempotency_key: uid() };
+      if (!confirm(`运行${isNamedTest ? '命名测试' : '本机任务'} ${name}？`)) return;
+      submission = {
+        ...workTarget(project),
+        task: name,
+        kind: isNamedTest ? 'test' : 'task',
+        idempotency_key: uid(),
+      };
       S.taskSubmission = submission;
       // Keep the original key even when every reply is lost, including a reload.
       sessionValue('codepier-task-submission', JSON.stringify(submission));
     } else toast('正在核实上次提交的任务 ' + submission.task + '，沿用原操作幂等键。');
     try {
-      const r = await tool('tasks_run', submission);
+      const { kind = 'task', ...payload } = submission;
+      const r =
+        kind === 'test'
+          ? await tool('exec', { ...payload, action: 'test', yield_seconds: 0 })
+          : await tool('tasks_run', payload);
       if (S.taskSubmission !== submission) return;
       trackTask(r.operation_id);
       clearTaskSubmission(submission);
@@ -2590,6 +2602,11 @@ panelActions.register(['load-tasks'], async (b, e) => {
   await loadTasks();
   return;
 });
+panelActions.register(['workbench-test-config'], async (b, e) => {
+  if (!S.work.project) throw new Error('请先选择项目');
+  await CodePierSpaces.openProjectExecution(S.work.project);
+  return;
+});
 panelActions.register(['run-task'], async (b, e) => {
   await runTask();
   return;
@@ -2690,7 +2707,7 @@ window.addEventListener('beforeunload', (e) => {
 });
 window.addEventListener('hashchange', () => {
   const previousContext = productHash(S.page);
-  const before = JSON.stringify([S.resourceTab, S.accessTab, S.identityTab]);
+  const before = JSON.stringify([S.resourceTab, S.identityTab]);
   const page = canonicalPage(location.hash.slice(1));
   if (nav.some((n) => n[0] === page) && location.hash.slice(1) !== productHash(page))
     history.replaceState(null, '', location.pathname + location.search + '#' + productHash(page));
@@ -2699,7 +2716,7 @@ window.addEventListener('hashchange', () => {
       page !== S.page ||
       (['integrations', 'artifacts', 'audit', 'spaces'].includes(page) &&
         location.hash.slice(1) !== previousContext) ||
-      before !== JSON.stringify([S.resourceTab, S.accessTab, S.identityTab])) &&
+      before !== JSON.stringify([S.resourceTab, S.identityTab])) &&
     nav.some((n) => n[0] === page)
   )
     navigate(location.hash.slice(1));

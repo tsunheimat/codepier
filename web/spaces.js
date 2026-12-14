@@ -42,7 +42,7 @@ window.CodePierSpaces = (() => {
     return { id: parts[0] === 'spaces' ? parts[1] || '' : '', tab: parts[2] || 'projects' };
   };
   let snapshot = null;
-  const tabs = [
+  const allTabs = [
     ['projects', 'Projects'],
     ['sources', 'Folder / Storage Pool'],
     ['devices', 'Devices'],
@@ -53,10 +53,58 @@ window.CodePierSpaces = (() => {
     ['members', '成员与权限'],
     ['mcp', 'MCP Services'],
   ];
-  const titles = Object.fromEntries(tabs);
+  const titles = Object.fromEntries(allTabs);
   const manage = (space, capability) =>
     space.management?.includes(capability) || space.management?.includes('workspace');
   const newKey = () => 'workspace-' + uid();
+  const isReferenceProject = (p) => !!(p && p.mode === 'read' && !p.allow_tasks);
+
+  function policySummaryHTML(policy = {}, { projects = [], vps = [], showManage = false } = {}) {
+    if (!policy || typeof policy !== 'object') return '';
+    const projectMap = new Map(
+      [...(S.projects || []), ...projects].filter(Boolean).map((p) => [p.id, p.alias || p.id]),
+    );
+    const vpsMap = new Map((vps || []).filter(Boolean).map((v) => [v.id, v.name || v.host_alias || v.id]));
+    const pills = [];
+    if (showManage && Array.isArray(policy.manage) && policy.manage.length)
+      pills.push(`<span class="ws-pill focal">管理：${esc(policy.manage.join(' · '))}</span>`);
+    for (const rule of policy.project_rules || []) {
+      const acts = (rule.actions || []).join(' + ');
+      if (rule.all_projects) {
+        const excluded = (rule.excluded_projects || [])
+          .map((id) => projectMap.get(id) || id.slice(0, 8))
+          .join('、');
+        pills.push(
+          `<span class="ws-pill focal">全部 Projects · ${esc(acts)}${excluded ? '（排除 ' + esc(excluded) + '）' : ''}</span>`,
+        );
+      } else {
+        for (const id of rule.projects || [])
+          pills.push(
+            `<span class="ws-pill">${esc(projectMap.get(id) || id.slice(0, 8))} · ${esc(acts)}</span>`,
+          );
+      }
+    }
+    if (!(policy.project_rules || []).length)
+      pills.push('<span class="ws-pill muted">无 Project 权限</span>');
+    for (const rule of policy.vps_rules || []) {
+      if (rule.all_vps)
+        pills.push('<span class="ws-pill focal vps">全部当前及未来 VPS · SSH Shell</span>');
+      else
+        for (const id of rule.vps || [])
+          pills.push(
+            `<span class="ws-pill vps">VPS · ${esc(vpsMap.get(id) || id.slice(0, 8))} · SSH Shell</span>`,
+          );
+    }
+    if ((policy.source_rules || []).length)
+      pills.push(`<span class="ws-pill">来源委派 ×${policy.source_rules.length}</span>`);
+    if ((policy.connector_rules || []).length)
+      pills.push(`<span class="ws-pill">外部 MCP ×${policy.connector_rules.length}</span>`);
+    if ((policy.plugin_rules || []).length)
+      pills.push(`<span class="ws-pill">外部插件 ×${policy.plugin_rules.length}</span>`);
+    if ((policy.device_rules || []).length)
+      pills.push(`<span class="ws-pill">设备读取 ×${policy.device_rules.length}</span>`);
+    return `<div class="ws-pill-list">${pills.join('')}</div><details class="ws-raw-details"><summary>查看原始策略 JSON</summary>${pretty(policy)}</details>`;
+  }
 
   function vpsScope(policy, emptyConsent = false) {
     const rules = policy?.vps_rules || [];
@@ -166,33 +214,46 @@ window.CodePierSpaces = (() => {
 
   function projectCollection(projects, { editable = false, workspaceLabels = false } = {}) {
     if (!projects.length)
-      return empty('进入工作空间，先导入 Folder 或 Storage Pool 再建立 Project。');
+      return empty('进入工作空间，先配置工作区目录（Source）再建立 Project。');
+    const hasRef = projects.some(isReferenceProject),
+      hasDev = projects.some((p) => !isReferenceProject(p));
     const cards = projects
       .map((p) => {
+        const isRef = isReferenceProject(p);
+        const linkedVps = p.linked_vps || [];
         const search = [
           p.alias,
           p.description,
           p.root,
           p.device_name,
+          isRef ? '唯读资料库 reference' : '',
+          ...linkedVps.map((v) => v.name + ' ' + v.host_alias),
           workspaceLabels ? p.workspace?.label : '',
         ]
           .filter(Boolean)
           .join(' ')
           .toLocaleLowerCase();
-        return `<article class="panel workspace-project-row" data-cp-key="project:${esc(p.id)}" data-project-row data-project-search="${esc(search)}">
-        <header class="workspace-project-head"><span class="project-index" aria-hidden="true">${icon('folder')}</span><div><span class="project-cover-label">PROJECT</span><h3>${esc(p.alias)}</h3>${p.description ? `<p>${esc(p.description)}</p>` : ''}</div>${onlineBadge(p.online)}</header>
+        const vpsBadges = linkedVps.length
+          ? `<div class="ws-pill-list">${linkedVps.map((v) => `<span class="ws-pill vps">专属 VPS · ${esc(v.name)} (${esc(v.host_alias)})</span>`).join('')}</div>`
+          : '';
+        return `<article class="panel workspace-project-row ${isRef ? 'is-reference' : ''}" data-cp-key="project:${esc(p.id)}" data-project-row data-project-kind="${isRef ? 'reference' : 'dev'}" data-project-search="${esc(search)}">
+        <header class="workspace-project-head"><span class="project-index" aria-hidden="true">${icon('folder')}</span><div><span class="project-cover-label">${isRef ? 'REFERENCE · 唯读资料库' : 'PROJECT'}</span><h3>${esc(p.alias)}</h3>${p.description ? `<p>${esc(p.description)}</p>` : ''}${vpsBadges}</div>${onlineBadge(p.online)}</header>
         <div class="workspace-project-path"><span>工作空间目录</span><code title="${esc(p.root || '')}">${esc(p.root || '来源不可用')}</code></div>
-        <dl class="workspace-project-facts"><div><dt>来源设备</dt><dd>${esc(p.device_name || '未解析')}</dd></div><div><dt>文件权限</dt><dd>${p.mode === 'write' ? '可编辑' : '只读'}</dd></div><div><dt>工作空间</dt><dd>${workspaceLabels ? esc(p.workspace?.label || '') : '当前页面的工作空间'}</dd></div></dl>
-        <footer class="workspace-project-actions"><div class="actions"><button class="btn" data-project-detail="${esc(p.id)}">项目详情</button><button class="btn primary" data-action="open-project" data-id="${esc(p.id)}">工作台 ${icon('arrow')}</button></div>${editable ? button('project', '目录 / 设置', p.id, `aria-label="编辑 ${esc(p.alias)} 的工作空间目录"`) : ''}</footer>
+        <dl class="workspace-project-facts"><div><dt>来源设备</dt><dd>${esc(p.device_name || '未解析')}</dd></div><div><dt>访问模式</dt><dd>${isRef ? '唯读检索（禁命令）' : p.mode === 'write' ? (p.allow_tasks ? '可编辑 · 可执行' : '可编辑 · 禁命令') : '只读'}</dd></div><div><dt>工作空间</dt><dd>${workspaceLabels ? esc(p.workspace?.label || '') : '当前页面的工作空间'}</dd></div></dl>
+        <footer class="workspace-project-actions"><div class="actions"><button class="btn" data-project-detail="${esc(p.id)}">项目详情</button><button class="btn primary" data-action="open-project" data-id="${esc(p.id)}">工作台 ${icon('arrow')}</button></div><div class="actions">${editable && !isRef ? button('project-exec', '执行 / 测试', p.id, `aria-label="配置 ${esc(p.alias)} 的执行与测试路由"`) : ''}${editable ? button('project', '目录 / 设置', p.id, `aria-label="编辑 ${esc(p.alias)} 的工作空间目录"`) : ''}</div></footer>
       </article>`;
       })
       .join('');
+    const kindFilters =
+      hasRef && hasDev
+        ? `<div class="ws-kind-filters" role="group" aria-label="项目类型筛选"><button type="button" class="btn small primary" data-project-kind-filter="all" aria-pressed="true">全部</button><button type="button" class="btn small ghost" data-project-kind-filter="dev" aria-pressed="false">开发项目</button><button type="button" class="btn small ghost" data-project-kind-filter="reference" aria-pressed="false">唯读资料库</button></div>`
+        : '';
     return (
-      `<div class="project-search workspace-project-search"><label for="project-query">${icon('search')}<input id="project-query" type="search" aria-label="筛选项目" placeholder="搜索项目、设备或路径"></label><small id="project-count" role="status"></small></div>
+      `<div class="project-search workspace-project-search"><label for="project-query">${icon('search')}<input id="project-query" type="search" aria-label="筛选项目" placeholder="搜索项目、设备、VPS 或路径"></label>${kindFilters}<small id="project-count" role="status"></small></div>
       <section class="workspace-project-collection">${cards}<div class="empty panel" id="project-no-match" hidden><p>没有匹配的项目</p><button type="button" class="btn ghost small" data-ui="clear-project-query">清除筛选</button></div></section>` +
       uiHelp(
-        '工作空间目录与权限',
-        'Project 引用工作空间中的一个文件来源及其根目录或子目录。可选执行设备来自该来源的映射；权限由成员和 Profile 决定，默认设备不可用时不会自动换机。',
+        '工作空间目录与唯读资料库',
+        'Project 代表 MCP Agent 工作的目录（cwd）与权限单元。设为「只读 + 禁命令」的目录会自动标记为唯读资料库供检索；亦可绑定项目专属 VPS。',
       )
     );
   }
@@ -338,6 +399,7 @@ window.CodePierSpaces = (() => {
     const d = modal(
       '测试路由 · ' + (id ? saved.routes[0].alias : space.label),
       `<form id="workspace-form" class="test-editor">
+      ${id ? `<div class="ws-exec-switch"><span class="ws-pill focal">测试路由与命名测试 (RCH)</span><button type="button" class="btn ghost small" data-switch-project-shell>切换到：Shell 执行设备</button></div>` : ''}
       <p class="form-note">${id ? '项目规则不能移除工作空间要求。同名测试会覆盖继承的定义。' : '适用于此工作空间的所有当前及未来项目。'} 保存不会启动测试。</p>
       ${
         inherited
@@ -433,9 +495,15 @@ window.CodePierSpaces = (() => {
       invalidate();
     };
     f.onsubmit = (event) => event.preventDefault();
+    const switchShell = $('[data-switch-project-shell]', d);
+    if (switchShell)
+      switchShell.onclick = async () => {
+        if (!panelDialogs.requestClose(d)) return;
+        await shellEditor(space.id, id);
+      };
     f.onclick = (event) => {
       const b = event.target.closest('button');
-      if (!b) return;
+      if (!b || b.hasAttribute('data-switch-project-shell')) return;
       const group = b.closest('[data-test-index]');
       if (group) group.dataset.changed = 'true';
       if (b.hasAttribute('data-add-test')) addTest();
@@ -567,13 +635,16 @@ window.CodePierSpaces = (() => {
       return `<div id="workspace-page">${heading('工作空间', 'WORKSPACES', '把资源放进工作空间，配置映射、成员和连接权限。', button('new-space', '新建工作空间'))}${panel('工作空间', out.spaces.map((x) => row(x.label, '资源和 MCP 连接独立绑定到这个工作空间。', `<a class="btn primary" href="#spaces/${enc(x.id)}">打开</a>`)).join('') || empty('先建立一个工作空间。'))}</div>`;
     }
     const space = await api(root(address.id));
-    const allowedTabs = tabs.filter(
+    const allowedTabs = allTabs.filter(
       ([id]) =>
         !['members', 'sources', 'devices', 'execution', 'mcp'].includes(id) ||
         manage(space, id === 'members' ? 'members' : 'resources'),
     );
     if (!allowedTabs.some(([id]) => id === address.tab))
       throw new Error('这个工作空间没有提供该管理页面。');
+    const visibleTabs = allowedTabs.filter(
+      ([id]) => id !== 'devices' || address.tab === 'devices',
+    );
     let data, content;
     if (address.tab === 'execution') {
       data = await api(root(space.id) + '/execution?details=true');
@@ -582,7 +653,18 @@ window.CodePierSpaces = (() => {
       content =
         (await CodePierGateway.html(space.id)) + (await CodePierExternalPlugins.html(space.id));
     } else {
-      data = await api(root(space.id) + '/' + address.tab);
+      const needPolicyNames = ['profiles', 'connections', 'members'].includes(address.tab);
+      const [tabData, policyProjects, policyVps] = await Promise.all([
+        api(root(space.id) + '/' + address.tab),
+        needPolicyNames
+          ? api(root(space.id) + '/projects').catch(() => ({ projects: [] }))
+          : Promise.resolve({ projects: [] }),
+        needPolicyNames
+          ? api(root(space.id) + '/vps').catch(() => ({ vps: [] }))
+          : Promise.resolve({ vps: [] }),
+      ]);
+      data = tabData;
+      const policyCtx = { projects: policyProjects.projects || [], vps: policyVps.vps || [] };
       const rows = data[address.tab] || [];
       const editable = manage(
         space,
@@ -603,10 +685,10 @@ window.CodePierSpaces = (() => {
           .map((x) =>
             row(
               x.name,
-              `${x.enabled ? '已启用' : '已停用'} · ${esc(x.source_kind)} · ${esc(x.device_path || x.subpath)} · ${x.mode === 'write' ? '可写' : '只读'} · ${x.allow_tasks ? '允许命令' : '不允许命令'}<br>${(x.views || []).map((v) => `${esc(v.device_name)} → <code>${esc(v.root)}</code>`).join('<br>')}<br>文件设备：${esc(x.files_device_id || '不可用')} · Shell 默认：${esc(x.default_device_id || '不可用')}（${esc(x.shell_origin || '')}）${x.unavailable ? '<br>' + esc(x.unavailable.message) : ''}`,
+              `${x.enabled ? '已启用' : '已停用'} · ${x.source_kind === 'storage' ? 'Storage Pool' : '单机目录'} · <code>${esc(x.device_path || x.subpath)}</code> · ${x.mode === 'write' ? '可写' : '只读'} · ${x.allow_tasks ? '允许命令' : '禁命令'}<br>${(x.views || []).map((v) => `${esc(v.device_name)} → <code>${esc(v.root)}</code>`).join('<br>')}${x.source_kind === 'storage' ? `<br>文件默认：${esc(x.files_device_id || '不可用')} · Shell 默认：${esc(x.default_device_id || '不可用')}（${esc(x.shell_origin || '')}）` : ''}${x.unavailable ? '<br>' + esc(x.unavailable.message) : ''}`,
               button('source', '编辑', x.id) +
                 (editable && x.enabled ? button('deactivate-source', '停用', x.id) : '') +
-                button('browse', '浏览', x.id) +
+                button('browse', '浏览 / 建项目', x.id) +
                 button('remove-source', '移除', x.id),
             ),
           )
@@ -626,7 +708,7 @@ window.CodePierSpaces = (() => {
           .map((x) =>
             row(
               x.name,
-              `${esc(x.host_alias)} · ${esc(x.status)}${x.execution_blocker ? ' · ' + esc(x.execution_blocker) : ''} · ${esc({ top_level: '顶层 VPS', project_only: '仅 Project 类别', both: '顶层与 Project 类别' }[x.display_mode])}<br>${x.projects.map((p) => esc(p.alias)).join(' · ')}${x.runner_name ? '<br>Runner：' + esc(x.runner_name) + ' / ' + esc(x.host_alias) : ''}`,
+              `${esc(x.host_alias)} · ${esc(x.status)}${x.execution_blocker ? ' · ' + esc(x.execution_blocker) : ''} · ${esc({ top_level: '顶层 VPS', project_only: '仅 Project 类别', both: '顶层与关联 Project' }[x.display_mode])}${x.projects.length ? '<br>关联项目：' + x.projects.map((p) => esc(p.alias)).join(' · ') : ''}${x.runner_name ? '<br>Runner：' + esc(x.runner_name) + ' / ' + esc(x.host_alias) : ''}`,
               (editable ? button('remove-vps', '移除', x.id) : '') +
                 (x.can_execute ? button('vps-command', '运行命令', x.id) : ''),
             ),
@@ -637,7 +719,7 @@ window.CodePierSpaces = (() => {
           .map((x) =>
             row(
               x.label,
-              `${x.enabled ? '启用' : '停用'} · v${x.version} · ${vpsScope(x.policy)}<details><summary>资源与操作权限</summary>${pretty(x.policy)}</details>`,
+              `${x.enabled ? '启用' : '停用'} · v${x.version} · ${vpsScope(x.policy)}${policySummaryHTML(x.policy, policyCtx)}`,
               editable ? button('profile', '编辑权限', x.id) : '',
             ),
           )
@@ -647,7 +729,7 @@ window.CodePierSpaces = (() => {
           .map((x) =>
             row(
               x.name,
-              `${esc(x.profile?.label || '')} · ${esc(x.status)} · ${x.consent_mode === 'live' ? '明确同意跟随 Profile' : '固定同意范围'} · 到期 ${esc(timeText(x.expires))}${x.status === 'active' ? '<br>' + vpsScope(x.permissions, x.fixed_without_vps) : ''}<details><summary>有效权限 / 连接身份</summary><code>${esc(x.id)}</code>${pretty(x.permissions)}</details>${x.unavailable_reason ? '<p>' + esc(x.unavailable_reason) + '</p>' : ''}`,
+              `${esc(x.profile?.label || '')} · ${esc(x.status)} · ${x.consent_mode === 'live' ? '明确同意跟随 Profile' : '固定同意范围'} · 到期 ${esc(timeText(x.expires))}${x.status === 'active' ? '<br>' + vpsScope(x.permissions, x.fixed_without_vps) : ''}<br><small>连接 ID：<code>${esc(x.id)}</code></small>${policySummaryHTML(x.permissions, policyCtx)}${x.unavailable_reason ? '<p>' + esc(x.unavailable_reason) + '</p>' : ''}`,
               x.status !== 'revoked'
                 ? button('plugin-consent', '外部插件动作同意', x.id) +
                     button('revoke', '撤销', x.id)
@@ -660,7 +742,7 @@ window.CodePierSpaces = (() => {
           .map((x) =>
             row(
               x.display_name || x.username,
-              `${esc(x.source)} · ${x.active && !x.blocked ? '有效' : '暂停'}<details><summary>直接成员权限</summary>${pretty(x.policy)}</details>`,
+              `${esc(x.source)} · ${x.active && !x.blocked ? '有效' : '暂停'}${policySummaryHTML(x.policy, { ...policyCtx, showManage: true })}`,
               (x.source === 'manual' ? button('member', '编辑直接权限', x.user_id) : '') +
                 button(
                   'suspend-member',
@@ -680,7 +762,7 @@ window.CodePierSpaces = (() => {
               .map((invite) =>
                 row(
                   invite.used_by ? '已使用的邀请' : '待接受的邀请',
-                  `到期 ${esc(timeText(invite.expires))}<details><summary>邀请授予的直接权限</summary>${pretty(invite.policy)}</details>`,
+                  `到期 ${esc(timeText(invite.expires))}${policySummaryHTML(invite.policy, { ...policyCtx, showManage: true })}`,
                   invite.used_by
                     ? ''
                     : button(
@@ -717,38 +799,24 @@ window.CodePierSpaces = (() => {
         content =
           panel(
             'MCP 连接设置',
-            select(
-              'mcp_auth_mode',
-              '连接方式',
-              [
-                ['oauth', 'OAuth（Gemini / ChatGPT）'],
-                ['token', '访问令牌（PAT）'],
-              ],
-              'oauth',
-              'id="workspace-mcp-mode"',
+            field(
+              'mcp_endpoint',
+              'MCP Server URL',
+              settings.mcp_url,
+              'id="workspace-mcp-url" readonly spellcheck="false"',
             ) +
-              field(
-                'mcp_endpoint',
-                'MCP Server URL',
-                settings.mcp_url,
-                'id="workspace-mcp-url" readonly spellcheck="false"',
-              ) +
               '<div class="actions">' +
               button('copy-mcp-url', '复制 MCP 地址') +
-              '</div>' +
-              '<div id="workspace-mcp-oauth-setup"><p class="form-note">在客户端添加此地址并选择 OAuth / 动态客户端注册（DCR）。登录后选择工作空间和 Profile。</p>' +
-              '<p class="form-note">Gemini Apps：在「已连接的应用」添加自定义应用，粘贴公开 HTTPS 地址。Hub 默认支持 Google 生成的回调地址。Gemini CLI 可使用 <code>/mcp auth</code>。</p></div>' +
-              '<div id="workspace-mcp-token-setup" hidden><p class="form-note">创建令牌后，将它作为客户端的 Bearer 凭据。</p>' +
               button('new-connections', '创建访问令牌') +
               '</div>' +
-              '<p class="form-note">不要添加 authorization=role、space 或 profile 参数。更换 Hub 数据库后，请新建客户端连接，不要仅重连旧 OAuth 注册。</p>',
+              '<p class="form-note">支持客户端 OAuth（Gemini / ChatGPT / CLI 登录时选择此工作空间与 Profile），或直接创建绑定指定 Profile 的单次显示 Bearer 访问令牌（PAT）。</p>',
           ) + content;
       }
     }
     if (login !== S.session || page !== location.hash || renderSeq !== S.renderSeq) return '';
     snapshot = { space, address, data };
     const pending = new URLSearchParams(location.search).get('authorize');
-    return `<div id="workspace-page">${heading(space.label, 'WORKSPACE', '资源先进入工作空间；Project 只使用文件来源已提供的设备。', `<a class="btn" href="#spaces">全部工作空间</a>${manage(space, 'workspace') ? button('settings', '工作空间设置') : ''}`)}<nav class="product-tabs" aria-label="工作空间设置">${allowedTabs.map(([id, label]) => `<a class="btn ${address.tab === id ? 'primary' : 'ghost'}" href="#spaces/${enc(space.id)}/${id}" ${address.tab === id ? 'aria-current="page"' : ''}>${esc(label)}</a>`).join('')}</nav>${pending && address.tab === 'profiles' ? notice(`建立 Profile 后仍需返回确认授权。${button('return-consent', '返回 MCP 授权', pending)}`) : ''}${content}</div>`;
+    return `<div id="workspace-page">${heading(space.label, 'WORKSPACE', '以工作区目录承载多 Repo 与资料库，通过 Profile 精确控制连接与专属 VPS。', `<a class="btn" href="#spaces">全部工作空间</a>${manage(space, 'workspace') ? button('settings', '工作空间设置') : ''}`)}<nav class="product-tabs" aria-label="工作空间设置">${visibleTabs.map(([id, label]) => `<a class="btn ${address.tab === id ? 'primary' : 'ghost'}" href="#spaces/${enc(space.id)}/${id}" ${address.tab === id ? 'aria-current="page"' : ''}>${esc(label)}</a>`).join('')}</nav>${pending && address.tab === 'profiles' ? notice(`建立 Profile 后仍需返回确认授权。${button('return-consent', '返回 MCP 授权', pending)}`) : ''}${content}</div>`;
   }
 
   async function chooseSpace(title, proceed) {
@@ -801,19 +869,25 @@ window.CodePierSpaces = (() => {
 
   async function sourceEditor(space, old = null) {
     const current = viewIntent();
-    const [folders, pools] = await Promise.all([api('/api/folders'), api('/api/storage-pools')]);
+    const [folders, pools, devicesOut] = await Promise.all([
+      api('/api/folders'),
+      api('/api/storage-pools'),
+      api('/api/devices').catch(() => ({ devices: [] })),
+    ]);
     if (!current()) return;
+    const activeDevices = (devicesOut.devices || []).filter((x) => x.enabled);
+    const enabledFolders = (folders.folders || []).filter((x) => x.enabled);
     let mapRows = [],
       load = 0;
     const d = form(
-      old ? '编辑文件来源' : '导入 Folder / Storage Pool',
-      field('name', '名称', old?.name, 'required maxlength="100"') +
+      old ? '编辑工作区文件来源' : '添加工作区目录 / Storage Pool',
+      field('name', '名称', old?.name, 'required maxlength="100" placeholder="例如 platform-workspace 或 reference-vault"') +
         select(
           'source_kind',
           '来源类型',
           [
-            ['folder', 'Folder · 单设备目录'],
-            ['storage', 'Storage Pool · 共享存储'],
+            ['folder', '单机目录 · Runner 本机工作区目录'],
+            ['storage', 'Storage Pool · 多机共享存储'],
           ],
           old?.source_kind || 'folder',
           old ? 'disabled' : '',
@@ -821,11 +895,34 @@ window.CodePierSpaces = (() => {
         '<div data-folder-resource>' +
         select(
           'folder_resource_id',
-          'Folder 资源',
-          [['', '请选择'], ...options(folders.folders.filter((x) => x.enabled))],
-          old?.folder_resource_id,
+          '单机目录绑定方式',
+          [
+            ...(!old ? [['', '直接指定已授权 Runner 设备路径（推荐 · 免预建 Folder）']] : []),
+            ...enabledFolders.map((x) => [
+              x.id,
+              `已有 Folder：${x.name}${x.device_path ? ' (' + x.device_path + ')' : ''}`,
+            ]),
+          ],
+          old?.folder_resource_id || '',
           old ? 'disabled' : '',
         ) +
+        (!old
+          ? '<div data-direct-folder>' +
+            select(
+              'device_id',
+              'Runner 设备',
+              [['', '请选择设备'], ...options(activeDevices)],
+              activeDevices[0]?.id || '',
+            ) +
+            '<div data-device-roots class="ws-root-chips"></div>' +
+            field(
+              'device_path',
+              '设备上的工作区绝对路径',
+              '',
+              'maxlength="4096" placeholder="例如 /mnt/work/my-workspace"',
+            ) +
+            '</div>'
+          : '') +
         '</div>' +
         '<div data-pool-resource>' +
         select(
@@ -841,19 +938,17 @@ window.CodePierSpaces = (() => {
           'mode',
           '文件访问',
           [
-            ['read', '只读'],
-            ['write', '可写'],
+            ['read', '只读（适合唯读参考资料库）'],
+            ['write', '可写（适合代码开发工作区）'],
           ],
           old?.mode || 'read',
         ) +
         check('allow_tasks', '允许命令执行', !!old?.allow_tasks) +
-        check('enabled', '启用', old ? !!old.enabled : true) +
-        notice(
-          'Folder 与 Storage Pool 都可直接作为 Project 来源。映射设备无需另外加入工作空间；导入不会授予独立设备访问权，也不会挂载或同步文件。',
-        ),
+        check('enabled', '启用', old ? !!old.enabled : true),
       (f, key) => {
         const v = f.elements,
-          pool = v.source_kind.value === 'storage';
+          pool = v.source_kind.value === 'storage',
+          direct = !pool && !old && !v.folder_resource_id.value;
         if (pool && !values(f, 'mapping_ids').length) throw new Error('至少选择一个来源映射。');
         const files =
           pool && v.files_mode.value === 'custom'
@@ -867,16 +962,19 @@ window.CodePierSpaces = (() => {
                 allowed_device_ids: values(f, 'allowed_device_ids'),
               }
             : { mode: pool ? v.shell_mode.value : 'inherit' };
+        const resourceTarget = pool
+          ? { pool_id: v.pool_id.value, mapping_ids: values(f, 'mapping_ids') }
+          : direct
+            ? { device_id: v.device_id.value, device_path: v.device_path.value }
+            : { folder_resource_id: old ? old.folder_resource_id : v.folder_resource_id.value };
         return save(
           root(space.id) + '/sources' + (old ? '/' + enc(old.id) : ''),
           change(
             old,
             {
               name: v.name.value,
-              source_kind: v.source_kind.value,
-              ...(pool
-                ? { pool_id: v.pool_id.value, mapping_ids: values(f, 'mapping_ids') }
-                : { folder_resource_id: v.folder_resource_id.value }),
+              source_kind: old ? old.source_kind : v.source_kind.value,
+              ...resourceTarget,
               subpath: v.subpath.value,
               mode: v.mode.value,
               allow_tasks: v.allow_tasks.checked,
@@ -892,6 +990,30 @@ window.CodePierSpaces = (() => {
     );
     const f = $('form', d),
       v = f.elements;
+    const renderDeviceRoots = () => {
+      const host = $('[data-device-roots]', d);
+      if (!host || !v.device_id) return;
+      const dev = activeDevices.find((x) => x.id === v.device_id.value);
+      const roots = Array.isArray(dev?.info?.roots) ? dev.info.roots : [];
+      const pathsList = roots
+        .map((r) => (typeof r === 'string' ? r : r?.path))
+        .filter(Boolean);
+      host.innerHTML = pathsList.length
+        ? '<small class="muted">点选已授权目录：</small>' +
+          pathsList
+            .map(
+              (p) =>
+                `<button type="button" class="btn ghost small" data-pick-root="${esc(p)}"><code>${esc(p)}</code></button>`,
+            )
+            .join('')
+        : '<small class="muted">请填写该 Runner 本机已授权目录下的绝对路径。</small>';
+      $$('[data-pick-root]', host).forEach((btn) => {
+        btn.onclick = () => {
+          v.device_path.value = btn.dataset.pickRoot;
+          v.device_path.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+      });
+    };
     const updateDefaults = () => {
       const pool = pools.pools.find((x) => x.id === v.pool_id.value);
       const selected = mapRows.filter((x) => values(f, 'mapping_ids').includes(x.id));
@@ -1002,10 +1124,20 @@ window.CodePierSpaces = (() => {
     };
     const updateKind = () => {
       const pool = v.source_kind.value === 'storage';
+      const direct = !pool && !old && !v.folder_resource_id.value;
       $('[data-folder-resource]', d).hidden = pool;
       $('[data-pool-resource]', d).hidden = !pool;
-      v.folder_resource_id.required = !pool;
+      v.folder_resource_id.required = !pool && !!old;
       v.folder_resource_id.disabled = pool || !!old;
+      const directBox = $('[data-direct-folder]', d);
+      if (directBox) {
+        directBox.hidden = !direct;
+        v.device_id.required = direct;
+        v.device_id.disabled = !direct;
+        v.device_path.required = direct;
+        v.device_path.disabled = !direct;
+        if (direct) renderDeviceRoots();
+      }
       v.pool_id.required = pool;
       $$('input, select', $('[data-pool-resource]', d)).forEach((n) => {
         n.disabled = !pool || (n.name === 'pool_id' && !!old);
@@ -1018,6 +1150,8 @@ window.CodePierSpaces = (() => {
       if (pool && v.pool_id.value) updateDefaults();
     };
     v.source_kind.onchange = updateKind;
+    v.folder_resource_id.onchange = updateKind;
+    if (v.device_id) v.device_id.onchange = renderDeviceRoots;
     v.mode.onchange = updateKind;
     v.allow_tasks.onchange = () => {
       if (v.source_kind.value === 'storage') updateDefaults();
@@ -1028,20 +1162,70 @@ window.CodePierSpaces = (() => {
     return d;
   }
   async function browse(space, folder, path = '.') {
+    const current = viewIntent();
     const data = await settled(
       api(
         root(space.id) + '/sources/' + enc(folder.id) + '/browse?' + new URLSearchParams({ path }),
       ),
     );
-    modal(
-      '文件来源 · ' + folder.name,
-      pretty(data) + notice('Project 可绑定根目录 “.” 或其中一个相对子目录。'),
+    if (!current()) return;
+    const entries = data.entries || [];
+    const dirs = entries.filter((e) => e.type === 'directory');
+    const files = entries.filter((e) => e.type !== 'directory');
+    const parentPath =
+      path === '.' || !path.includes('/') ? '.' : path.slice(0, path.lastIndexOf('/')) || '.';
+    const d = modal(
+      '浏览工作区目录 · ' + folder.name,
+      `<div class="ws-dir-browser">
+        <div class="ws-dir-toolbar">
+          <span>当前相对路径：<code>${esc(path)}</code></span>
+          ${path !== '.' ? `<button type="button" class="btn ghost small" data-dir-nav="${esc(parentPath)}">返回上级 (${esc(parentPath)})</button>` : ''}
+          <button type="button" class="btn primary small" data-dir-create="${esc(path)}">以此路径建立 Project</button>
+        </div>
+        <div class="ws-dir-list">
+          ${
+            dirs
+              .map((entry) => {
+                const rel = entry.path || (path === '.' ? entry.name : path + '/' + entry.name);
+                return `<div class="ws-dir-row"><div><strong>📁 ${esc(entry.name)}</strong> <small class="muted"><code>${esc(rel)}</code></small></div><div class="actions"><button type="button" class="btn ghost small" data-dir-nav="${esc(rel)}">进入子目录</button><button type="button" class="btn small" data-dir-create="${esc(rel)}">设为 Project</button></div></div>`;
+              })
+              .join('') || '<p class="form-note">当前目录下没有子文件夹。</p>'
+          }
+          ${files
+            .slice(0, 30)
+            .map((entry) => `<div class="ws-dir-row"><span class="muted">📄 ${esc(entry.name)}</span></div>`)
+            .join('')}
+        </div>
+      </div>`,
+      '<button class="btn ghost" data-action="close-modal">关闭</button>',
+      true,
     );
+    $$('[data-dir-nav]', d).forEach((btn) => {
+      btn.onclick = () =>
+        busy(btn, async () => {
+          const target = btn.dataset.dirNav;
+          await closeModal(d);
+          await browse(space, folder, target);
+        });
+    });
+    $$('[data-dir-create]', d).forEach((btn) => {
+      btn.onclick = async () => {
+        const chosenPath = btn.dataset.dirCreate;
+        const suggestedAlias =
+          chosenPath === '.' ? folder.name : chosenPath.split('/').filter(Boolean).at(-1) || '';
+        await closeModal(d);
+        await projectEditor(null, space.id, {
+          source_id: folder.id,
+          subpath: chosenPath,
+          alias: suggestedAlias.replace(/[^A-Za-z0-9_.-]/g, '-'),
+        });
+      };
+    });
   }
-  async function projectEditor(id = null, spaceId = '') {
+  async function projectEditor(id = null, spaceId = '', prefill = null) {
     const current = viewIntent();
     if (!id && !spaceId)
-      return chooseSpace('Project 所属工作空间', (chosen) => projectEditor(null, chosen));
+      return chooseSpace('Project 所属工作空间', (chosen) => projectEditor(null, chosen, prefill));
     let old = null;
     if (id) {
       await loadBasics();
@@ -1051,26 +1235,45 @@ window.CodePierSpaces = (() => {
       spaceId = old.workspace?.id;
     }
     if (!spaceId) throw new Error('无法定位 Project 的工作空间；请从工作空间打开该项目。');
-    const folders = (await api(root(spaceId) + '/sources')).sources.filter((x) => x.enabled);
+    const [sourcesOut, vpsOut] = await Promise.all([
+      api(root(spaceId) + '/sources'),
+      api(root(spaceId) + '/vps').catch(() => ({ vps: [] })),
+    ]);
+    const folders = (sourcesOut.sources || []).filter((x) => x.enabled);
+    const spaceVps = (vpsOut.vps || []).filter((v) => v.enabled || (old?.vps_ids || []).includes(v.id));
     if (!current()) return;
     if (!folders.length)
-      throw new Error('先在这个工作空间导入 Folder 或 Storage Pool，再建立 Project。');
+      throw new Error('先在这个工作空间添加目录或 Storage Pool，再建立 Project。');
+    const selectedVps = old?.vps_ids || [];
     form(
       old ? '编辑 Project' : '新建 Project',
-      field('alias', '项目名称', old?.alias, 'required maxlength="100"') +
-        field('description', '说明', old?.description, 'maxlength="2000"') +
-        select('source_id', '工作空间文件来源', options(folders), old?.source_id, 'required') +
+      field('alias', '项目名称（MCP cwd 标识）', old?.alias ?? prefill?.alias ?? '', 'required maxlength="100"') +
+        field('description', '说明（可选，唯读资料库可注明检索用途）', old?.description ?? '', 'maxlength="2000"') +
+        select(
+          'source_id',
+          '工作空间文件来源',
+          options(folders),
+          old?.source_id ?? prefill?.source_id ?? folders[0]?.id,
+          'required',
+        ) +
         field(
           'subpath',
           '根目录或相对子目录',
-          old?.subpath || '.',
+          old?.subpath ?? prefill?.subpath ?? '.',
           'required maxlength="4096" aria-describedby="project-subpath-help"',
         ) +
-        '<p class="form-note" id="project-subpath-help">使用工作空间文件来源的相对子目录；“.” 使用来源根目录，不能越出范围。</p>' +
+        '<div class="actions"><button type="button" class="btn ghost small" data-pick-subpath>浏览并点选子目录</button></div>' +
+        '<div data-subpath-browser></div>' +
+        '<p class="form-note" id="project-subpath-help">使用工作区来源下的相对子目录（例如某个子 repo 文件夹）；“.” 绑定整个来源根目录。</p>' +
         '<div data-folder-preview class="form-note"></div>' +
-        notice(
-          '每个 Project 只引用一个 Folder 或 Storage Pool 来源。使用 “.” 绑定根目录；不能越出来源范围。',
-        ),
+        (spaceVps.length
+          ? multi(
+              'project_vps_ids',
+              '关联项目专属 VPS（可选 · Agent 打开此 Project 时自动获知关联 VPS）',
+              spaceVps.map((v) => [v.id, `${v.name}（SSH Alias: ${v.host_alias}）`]),
+              selectedVps,
+            )
+          : ''),
       (f, key) =>
         save(
           old ? '/api/projects/' + enc(id) : root(spaceId) + '/projects',
@@ -1081,6 +1284,7 @@ window.CodePierSpaces = (() => {
               description: f.elements.description.value,
               source_id: f.elements.source_id.value,
               subpath: f.elements.subpath.value,
+              ...(spaceVps.length ? { vps_ids: values(f, 'project_vps_ids') } : {}),
             },
             key,
           ),
@@ -1089,14 +1293,87 @@ window.CodePierSpaces = (() => {
       (f, d) => {
         const preview = () => {
           const x = folders.find((x) => x.id === f.elements.source_id.value);
-          $('[data-folder-preview]', d).innerHTML = (x?.views || [])
-            .map((v) => `${esc(v.device_name)} → <code>${esc(v.logical_root || v.root)}</code>`)
-            .join('<br>');
+          const accessHint = x
+            ? ` · ${x.mode === 'read' && !x.allow_tasks ? '唯读资料库来源' : x.mode === 'write' ? '可写来源' : '只读来源'}`
+            : '';
+          $('[data-folder-preview]', d).innerHTML =
+            (x?.views || [])
+              .map((v) => `${esc(v.device_name)} → <code>${esc(v.logical_root || v.root)}</code>`)
+              .join('<br>') + esc(accessHint);
         };
-        f.elements.source_id.onchange = preview;
+        const loadSubdirs = async (browsePath = '.') => {
+          const sourceId = f.elements.source_id.value;
+          const box = $('[data-subpath-browser]', d);
+          if (!sourceId || !box) return;
+          box.innerHTML = '<p class="form-note">正在读取目录…</p>';
+          try {
+            const out = await settled(
+              api(
+                root(spaceId) +
+                  '/sources/' +
+                  enc(sourceId) +
+                  '/browse?' +
+                  new URLSearchParams({ path: browsePath }),
+              ),
+            );
+            if (!d.isConnected) return;
+            const dirs = (out.entries || []).filter((e) => e.type === 'directory');
+            const parent =
+              browsePath === '.' || !browsePath.includes('/')
+                ? '.'
+                : browsePath.slice(0, browsePath.lastIndexOf('/')) || '.';
+            box.innerHTML =
+              `<div class="ws-root-chips"><button type="button" class="btn ghost small" data-choose-sub=".">使用根目录 "."</button>${browsePath !== '.' ? `<button type="button" class="btn ghost small" data-browse-into="${esc(parent)}">⬅ 上级 (${esc(parent)})</button><button type="button" class="btn small primary" data-choose-sub="${esc(browsePath)}">选用当前 "${esc(browsePath)}"</button>` : ''}` +
+              dirs
+                .map((dir) => {
+                  const rel =
+                    dir.path || (browsePath === '.' ? dir.name : browsePath + '/' + dir.name);
+                  return `<button type="button" class="btn ghost small" data-choose-sub="${esc(rel)}" data-browse-dir="${esc(rel)}">📁 ${esc(rel)}</button>`;
+                })
+                .join('') +
+              (!dirs.length ? '<small class="muted">无更多子目录</small>' : '') +
+              '</div>';
+            $$('[data-choose-sub]', box).forEach((btn) => {
+              btn.onclick = () => {
+                const rel = btn.dataset.chooseSub;
+                f.elements.subpath.value = rel;
+                if (!f.elements.alias.value.trim() && rel !== '.')
+                  f.elements.alias.value = rel
+                    .split('/')
+                    .filter(Boolean)
+                    .at(-1)
+                    .replace(/[^A-Za-z0-9_.-]/g, '-');
+                if (btn.dataset.browseDir) void loadSubdirs(btn.dataset.browseDir);
+              };
+            });
+            $$('[data-browse-into]', box).forEach((btn) => {
+              btn.onclick = () => void loadSubdirs(btn.dataset.browseInto);
+            });
+          } catch (err) {
+            if (d.isConnected) box.innerHTML = `<p class="form-note">${esc(err.message)}</p>`;
+          }
+        };
+        $('[data-pick-subpath]', d).onclick = () =>
+          void loadSubdirs(f.elements.subpath.value.trim() || '.');
+        f.elements.source_id.onchange = () => {
+          $('[data-subpath-browser]', d).replaceChildren();
+          preview();
+        };
         preview();
       },
     );
+  }
+  async function openProjectExecution(projectId, spaceId = '') {
+    const current = viewIntent();
+    await loadBasics();
+    if (!current()) return;
+    const old = S.projects.find((x) => x.id === projectId);
+    if (!old) throw new Error('Project 不存在或不可访问。');
+    const resolvedSpaceId = spaceId || old.workspace?.id || route().id;
+    if (!resolvedSpaceId) throw new Error('无法定位 Project 所属工作空间。');
+    const space = await api(root(resolvedSpaceId));
+    if (!current()) return;
+    return executionEditor(space, projectId);
   }
   async function projectDetail(id) {
     const current = viewIntent();
@@ -1104,13 +1381,14 @@ window.CodePierSpaces = (() => {
     if (!current()) return;
     const old = S.projects.find((x) => x.id === id);
     if (!old) throw new Error('Project 不可访问。');
+    const isRef = isReferenceProject(old);
     const result = await api('/api/projects/' + enc(id) + '/vps');
     if (!current()) return;
     const d = modal(
       'Project · ' + old.alias,
-      `<p>${esc(old.description)}</p><dl class="kv"><dt>工作目录</dt><dd><code>${esc(old.root)}</code></dd><dt>工作空间</dt><dd>${esc(old.workspace?.label || '')}</dd></dl>` +
+      `<p>${esc(old.description)}</p><dl class="kv"><dt>工作目录</dt><dd><code>${esc(old.root)}</code></dd><dt>类型</dt><dd>${isRef ? '唯读资料库（仅检索与读取）' : '开发项目'}</dd><dt>工作空间</dt><dd>${esc(old.workspace?.label || '')}</dd></dl>` +
         panel(
-          'VPS',
+          '关联专属 VPS',
           result.vps
             .map((v) =>
               row(
@@ -1119,9 +1397,9 @@ window.CodePierSpaces = (() => {
                 v.can_execute ? button('project-vps-command', '运行命令', v.id) : '',
               ),
             )
-            .join('') || empty('没有在这个 Project 类别显示的 VPS。'),
+            .join('') || empty('尚未关联专属 VPS（可在「目录 / VPS 设置」勾选绑定）。'),
         ),
-      `<button class="btn" data-ws-project-folder>文件来源</button><button class="btn" data-ws-project-shell>Shell</button><button class="btn" data-ws-project-artifacts>产物 / 下载</button><button class="btn primary" data-ws-project-tools>开发工具</button>`,
+      `<button class="btn" data-ws-project-folder>目录 / VPS 设置</button><button class="btn" data-ws-project-shell>Shell</button>${!isRef ? '<button class="btn" data-ws-project-execution>测试路由 · RCH</button>' : ''}<button class="btn" data-ws-project-artifacts>产物 / 下载</button><button class="btn primary" data-ws-project-tools>开发工具</button>`,
       true,
     );
     $('[data-ws-project-folder]', d).onclick = async () => {
@@ -1132,6 +1410,11 @@ window.CodePierSpaces = (() => {
       await closeModal(d);
       await shellEditor(old.workspace?.id, id);
     };
+    if ($('[data-ws-project-execution]', d))
+      $('[data-ws-project-execution]', d).onclick = async () => {
+        await closeModal(d);
+        await openProjectExecution(id, old.workspace?.id);
+      };
     $('[data-ws-project-artifacts]', d).onclick = async () => {
       await closeModal(d);
       await navigate('project/' + enc(id) + '/artifacts');
@@ -1158,16 +1441,19 @@ window.CodePierSpaces = (() => {
     const old = state.settings;
     form(
       'Project Shell',
-      select(
-        'mode',
-        '执行设置',
-        [
-          ['inherit', '继承文件来源'],
-          ['custom', '自定义'],
-          ['disabled', '停用'],
-        ],
-        old.mode,
-      ) +
+      (projectId
+        ? `<div class="ws-exec-switch"><span class="ws-pill focal">Shell 执行设备</span><button type="button" class="btn ghost small" data-switch-project-tests>切换到：测试路由与命名测试 (RCH)</button></div>`
+        : '') +
+        select(
+          'mode',
+          '执行设置',
+          [
+            ['inherit', '继承文件来源'],
+            ['custom', '自定义'],
+            ['disabled', '停用'],
+          ],
+          old.mode,
+        ) +
         '<div data-custom-shell>' +
         select(
           'default_device_id',
@@ -1216,6 +1502,12 @@ window.CodePierSpaces = (() => {
           f.elements.default_device_id.required = on;
         };
         f.elements.mode.onchange = update;
+        const switchTests = $('[data-switch-project-tests]', d);
+        if (switchTests)
+          switchTests.onclick = async () => {
+            if (!panelDialogs.requestClose(d)) return;
+            await openProjectExecution(projectId, spaceId);
+          };
         update();
       },
     );
@@ -1605,15 +1897,23 @@ window.CodePierSpaces = (() => {
           )
           .flatMap((r) => r.actions),
       );
-    const actionGroup = (kind, id, title, actions, selected) =>
-      `<fieldset class="ws-options"><legend>${esc(title)}</legend>${actions.map((a) => `<label class="check"><input type="checkbox" data-policy-kind="${kind}" data-resource="${esc(id)}" value="${a}" ${selected.has(a) ? 'checked' : ''}>${a}</label>`).join('')}${kind !== 'vps' ? `<button type="button" class="btn small" data-policy-rwe aria-label="${esc(title)}：选择 read + write + execute">read + write + execute</button>` : ''}</fieldset>`;
+    const vpsByProject = new Map();
+    for (const v of vps.vps || []) {
+      if (!v.enabled) continue;
+      for (const proj of v.projects || []) {
+        if (!vpsByProject.has(proj.id)) vpsByProject.set(proj.id, []);
+        vpsByProject.get(proj.id).push(v);
+      }
+    }
+    const actionGroup = (kind, id, title, actions, selected, extraHtml = '') =>
+      `<fieldset class="ws-options"><legend>${esc(title)}</legend>${actions.map((a) => `<label class="check"><input type="checkbox" data-policy-kind="${kind}" data-resource="${esc(id)}" value="${a}" ${selected.has(a) ? 'checked' : ''}>${a}</label>`).join('')}${kind !== 'vps' ? `<button type="button" class="btn small" data-policy-rwe aria-label="${esc(title)}：选择 read + write + execute">read + write + execute</button>` : ''}${extraHtml}</fieldset>`;
     const render = (value) => {
       const all = (value.project_rules || []).find((r) => r.all_projects);
       const selectedVPS = new Set((value.vps_rules || []).flatMap((r) => r.vps || []));
       visual.innerHTML =
         '<h3>Project 权限</h3>' +
         check('all_projects', '全部当前及未来 Projects（仅此工作空间）', !!all) +
-        '<p class="form-note">权限始终与当前成员权限取交集，不授予管理权或其他资源权限。未来项目需在 MCP 授权时明确选择「跟随 Profile 变化」；固定连接不会自动扩大。</p>' +
+        '<p class="form-note">与成员权限取交集。未来项目仅在连接选择「跟随 Profile 变化」时生效。</p>' +
         (!manage(space, 'workspace')
           ? '<p class="form-note">全部/未来项目规则仅工作空间管理员可配置。</p>'
           : '') +
@@ -1634,15 +1934,21 @@ window.CodePierSpaces = (() => {
         '</div><div data-policy-selected-projects>' +
         '<button type="button" class="btn small" data-policy-rwe-listed>所有已列项目：read + write + execute</button>' +
         (projects.projects
-          .map((p) =>
-            actionGroup(
+          .map((p) => {
+            const linked = vpsByProject.get(p.id) || [];
+            const isRef = isReferenceProject(p);
+            const linkedHint = linked.length
+              ? `<div class="ws-linked-vps-hint"><span>关联专属 VPS：${linked.map((v) => esc(v.name)).join('、')}</span><button type="button" class="btn ghost small" data-select-linked-vps="${esc(p.id)}">一并勾选关联 VPS Shell</button></div>`
+              : '';
+            return actionGroup(
               'projects',
               p.id,
-              p.alias,
+              p.alias + (isRef ? '（唯读资料库）' : ''),
               ['read', 'write', 'execute', 'computer'],
               actionsFor(value.project_rules, p.id, 'projects'),
-            ),
-          )
+              linkedHint,
+            );
+          })
           .join('') || '<p class="form-note">尚无 Project；管理员仍可配置全部/未来项目规则。</p>') +
         '</div><h3>VPS Shell 权限</h3>' +
         check(
@@ -1650,25 +1956,48 @@ window.CodePierSpaces = (() => {
           '全部当前及未来 VPS（仅此工作空间）',
           (value.vps_rules || []).some((r) => r.all_vps),
         ) +
-        '<p class="form-note">选择 VPS 即允许使用其完整 SSH Shell，不再区分 read / execute。全部选择明确包含之后加入此工作空间的 VPS；成员权限仍是上限。固定连接保留明确选择的全部/未来 VPS 范围。</p>' +
+        '<p class="form-note">勾选即授予该 VPS 的 SSH Shell；固定连接亦保留明确选择的全部/未来 VPS 范围。</p>' +
         '<div data-policy-selected-vps>' +
         vps.vps
           .filter((p) => p.enabled || selectedVPS.has(p.id))
           .map(
             (p) =>
-              `<label class="check"><input type="checkbox" name="selected_vps" value="${esc(p.id)}" ${selectedVPS.has(p.id) ? 'checked' : ''}>${esc(p.name)} · Shell${p.enabled ? '' : '（已停用，保留原选择；取消勾选可移除）'}</label>`,
+              `<label class="check"><input type="checkbox" name="selected_vps" value="${esc(p.id)}" ${selectedVPS.has(p.id) ? 'checked' : ''}>${esc(p.name)} · Shell${p.projects?.length ? `（关联：${esc(p.projects.map((x) => x.alias).join('、'))}）` : ''}${p.enabled ? '' : '（已停用，保留原选择；取消勾选可移除）'}</label>`,
           )
           .join('') +
         '</div>';
+      const findVpsBox = (vpsId) =>
+        [...$$('input[name="selected_vps"]', f)].find((n) => n.value === vpsId);
+      const syncLinkedVpsButtons = () => {
+        $$('[data-select-linked-vps]', f).forEach((btn) => {
+          const linked = vpsByProject.get(btn.dataset.selectLinkedVps) || [];
+          const allChecked =
+            f.elements.all_vps.checked ||
+            linked.every((v) => findVpsBox(v.id)?.checked);
+          btn.disabled = allChecked;
+          btn.textContent = allChecked ? '已包含关联 VPS Shell' : '一并勾选关联 VPS Shell';
+        });
+      };
       const updateScope = () => {
         $('[data-policy-all-projects]', f).hidden = !f.elements.all_projects.checked;
         $('[data-policy-selected-projects]', f).hidden = f.elements.all_projects.checked;
         $('[data-policy-selected-vps]', f).hidden = f.elements.all_vps.checked;
+        syncLinkedVpsButtons();
       };
       f.elements.all_projects.disabled = !manage(space, 'workspace');
       f.elements.all_projects.onchange = updateScope;
       f.elements.all_vps.disabled = !manage(space, 'workspace');
       f.elements.all_vps.onchange = updateScope;
+      $$('input[name="selected_vps"]', f).forEach((n) => (n.onchange = syncLinkedVpsButtons));
+      $$('[data-select-linked-vps]', f).forEach((btn) => {
+        btn.onclick = () => {
+          for (const v of vpsByProject.get(btn.dataset.selectLinkedVps) || []) {
+            const box = findVpsBox(v.id);
+            if (box) box.checked = true;
+          }
+          syncLinkedVpsButtons();
+        };
+      });
       updateScope();
       $$('[data-policy-kind]', f).forEach((n) => {
         n.onchange = () => {
@@ -1871,8 +2200,13 @@ window.CodePierSpaces = (() => {
 
   async function newConnection(spaceId = '') {
     if (!spaceId) return chooseSpace('建立 MCP 连接：选择工作空间', newConnection);
-    const out = await api(root(spaceId) + '/profiles');
+    const [out, projectsOut, vpsOut] = await Promise.all([
+      api(root(spaceId) + '/profiles'),
+      api(root(spaceId) + '/projects').catch(() => ({ projects: [] })),
+      api(root(spaceId) + '/vps').catch(() => ({ vps: [] })),
+    ]);
     const profiles = out.profiles.filter((x) => x.enabled);
+    const policyCtx = { projects: projectsOut.projects || [], vps: vpsOut.vps || [] };
     const d = form(
       '建立 MCP 连接',
       field('name', '连接名称', '', 'required maxlength="80"') +
@@ -1916,9 +2250,10 @@ window.CodePierSpaces = (() => {
       },
       (f, d) => {
         f.elements.profile_id.onchange = () => {
-          $('[data-profile-summary]', d).innerHTML = pretty(
-            profiles.find((x) => x.id === f.elements.profile_id.value)?.policy || {},
-          );
+          const chosen = profiles.find((x) => x.id === f.elements.profile_id.value);
+          $('[data-profile-summary]', d).innerHTML = chosen
+            ? policySummaryHTML(chosen.policy || {}, policyCtx)
+            : '';
         };
         $('[data-create-profile]', d).onclick = () => closeModal(d);
       },
@@ -1945,6 +2280,7 @@ window.CodePierSpaces = (() => {
     let version = request.selection_version,
       selected = '',
       profiles = [],
+      consentCtx = { projects: [], vps: [] },
       choiceSerial = 0,
       consentLocked = false;
     const d = modal(
@@ -1991,7 +2327,7 @@ window.CodePierSpaces = (() => {
     const updatePolicy = () => {
       const p = profiles.find((x) => x.id === choice.value);
       $('[data-consent-policy]', d).innerHTML = p
-        ? `<h3>${esc(p.label)} · v${p.version}</h3>${pretty(p.policy)}`
+        ? `<h3>${esc(p.label)} · v${p.version}</h3>${policySummaryHTML(p.policy, consentCtx)}`
         : '';
       allow.disabled = consentLocked || !p;
     };
@@ -2009,14 +2345,19 @@ window.CodePierSpaces = (() => {
       spaces.disabled = true;
       status.textContent = '正在加载所选工作空间的 Profiles…';
       try {
-        const out = await post('/api/oauth/requests/' + enc(id) + '/select-space', {
-          space_id: target,
-          selection_version: version,
-        });
+        const [out, projectsOut, vpsOut] = await Promise.all([
+          post('/api/oauth/requests/' + enc(id) + '/select-space', {
+            space_id: target,
+            selection_version: version,
+          }),
+          api(root(target) + '/projects').catch(() => ({ projects: [] })),
+          api(root(target) + '/vps').catch(() => ({ vps: [] })),
+        ]);
         if (!d.isConnected || serial !== choiceSerial) return;
         version = out.selection_version;
         selected = out.selected_space_id;
         profiles = out.profiles;
+        consentCtx = { projects: projectsOut.projects || [], vps: vpsOut.vps || [] };
         choice.innerHTML =
           '<option value="">请选择 Profile</option>' +
           profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');
@@ -2225,15 +2566,6 @@ window.CodePierSpaces = (() => {
     if (!captured) return;
     if (captured.data?.selection)
       CodePierWorkspaceSelections.bind(captured.space, captured.address.tab);
-    const mode = $('#workspace-mcp-mode');
-    if (mode) {
-      const oauth = $('#workspace-mcp-oauth-setup'),
-        token = $('#workspace-mcp-token-setup');
-      mode.onchange = () => {
-        oauth.hidden = mode.value !== 'oauth';
-        token.hidden = mode.value !== 'token';
-      };
-    }
     const space = captured.space,
       rows = captured.data?.[captured.address?.tab] || [];
     const find = (id) =>
@@ -2269,6 +2601,8 @@ window.CodePierSpaces = (() => {
                 return projectEditor(null, space.id);
               case 'project':
                 return projectEditor(id);
+              case 'project-exec':
+                return openProjectExecution(id, space?.id);
               case 'new-profiles':
                 return profileEditor(space);
               case 'profile':
@@ -2356,6 +2690,7 @@ window.CodePierSpaces = (() => {
     newSpace,
     projectEditor,
     projectDetail,
+    openProjectExecution,
     projectCollection,
     executionSpaces,
     newConnection,

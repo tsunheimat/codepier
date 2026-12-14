@@ -187,11 +187,26 @@ class WorkspaceResources:
             return {'before':old,'device':{k:device[k] for k in ('id','owner_user_id','enabled','info')},'views':[self._validation_view(fields.device_id,fields.device_path,fields.mode,fields.allow_tasks)]}
         if kind=='source':
             iam.require_space_capability(self.store,principal,'resources')
-            fields=SourceInput.model_validate({k:payload[k] for k in SourceInput.model_fields})
+            fields=SourceInput.model_validate({k:payload[k] for k in SourceInput.model_fields if k in payload})
             old=self.store.one('SELECT * FROM space_sources WHERE id=? AND space_id=?',(identifier,principal.space_id)) if identifier else None
             if identifier and not old:
                 raise DevError('SOURCE_NOT_FOUND','Workspace source not found',404)
             checked_version(old,payload['expected_version'])
+            if fields.source_kind=='folder' and fields.folder_resource_id is None:
+                if old:
+                    existing_folder=self.store.one('SELECT * FROM folders WHERE id=?',(old['folder_resource_id'],)) if old.get('folder_resource_id') else None
+                    if (old['source_kind']!='folder' or not existing_folder
+                            or existing_folder['device_id']!=fields.device_id
+                            or existing_folder['device_path']!=fields.device_path):
+                        raise DevError('SOURCE_IDENTITY_IMMUTABLE','Create another source to change its inventory resource',409)
+                device=owned_resource(self.store,replace(principal,space_id=None),'devices',fields.device_id)
+                inventory_device(self.store,device['id'])
+                if fields.allow_tasks and fields.shell.mode!='disabled' and json.loads(device['info']).get('shell_enabled') is False:
+                    raise DevError('DEFAULT_DEVICE_UNAVAILABLE','Choose a shell default within this source',409)
+                views=[self._validation_view(device['id'],fields.device_path,fields.mode,fields.allow_tasks)]
+                if fields.subpath!='.':
+                    views.append(self._validation_view(device['id'],fields.device_path,fields.mode,fields.allow_tasks,subpath=fields.subpath))
+                return {'before':old,'direct_folder':{'device_id':device['id'],'device_path':fields.device_path},'mappings':[],'views':views}
             if old and any(old[k]!=getattr(fields,k) for k in ('source_kind','folder_resource_id','pool_id')):
                 raise DevError('SOURCE_IDENTITY_IMMUTABLE','Create another source to change its inventory resource',409)
             table,resource_id=('folders',fields.folder_resource_id) if fields.source_kind=='folder' else ('storage_pools',fields.pool_id)
@@ -216,13 +231,17 @@ class WorkspaceResources:
                 raise DevError('DEFAULT_DEVICE_UNAVAILABLE','Choose a shell default within this source',409)
             return {'before':old,'resource':resolved['resource'],'mappings':mappings,'views':views}
         if kind=='project':
-            fields=ProjectInput.model_validate({k:payload[k] for k in ProjectInput.model_fields})
+            fields=ProjectInput.model_validate({k:payload[k] for k in ProjectInput.model_fields if k in payload})
             if principal.grant_id:
-                if identifier:
-                    raise DevError('PROJECT_CONFIGURATION_DENIED','MCP cannot reconfigure an existing project',403)
+                if identifier or fields.vps_ids is not None:
+                    raise DevError('PROJECT_CONFIGURATION_DENIED','MCP cannot reconfigure an existing project or assign workspace VPS bindings',403)
                 require_access(self.store,principal,'projects.create',source_id=fields.source_id)
             else:
                 iam.require_space_capability(self.store,principal,'resources')
+            if fields.vps_ids is not None:
+                for vid in fields.vps_ids:
+                    if not self.store.one('SELECT id FROM space_vps WHERE id=? AND space_id=?',(vid,principal.space_id)):
+                        raise DevError('VPS_NOT_FOUND','Workspace VPS binding not found',404)
             old=self.store.one('SELECT * FROM projects WHERE id=? AND space_id=?',(identifier,principal.space_id)) if identifier else None
             if identifier and not old:
                 raise DevError('PROJECT_NOT_FOUND','Project not found',404)
@@ -241,7 +260,7 @@ class WorkspaceResources:
             if not views:
                 raise DevError('SOURCE_UNAVAILABLE','This workspace source has no enabled views',409)
             source['allowed_device_ids']=sorted(source['allowed_device_ids'])
-            return {'before':old,'source':source,'views':views}
+            return {'before':old,'source':source,'views':views,**({'vps_ids':list(fields.vps_ids)} if fields.vps_ids is not None else {})}
         raise DevError('INVALID_VALIDATION','Unsupported workspace validation intent')
 
     def _authorize_save_replay(self, kind, principal, payload, receipt, pool_id):
@@ -421,9 +440,20 @@ class WorkspaceResources:
                 self.validate_affected(folder_resource_id=selected)
             return self.store.one('SELECT * FROM folders WHERE id=?',(selected,))
         if kind=='source':
-            fields=SourceInput.model_validate({k:payload[k] for k in SourceInput.model_fields})
+            fields=SourceInput.model_validate({k:payload[k] for k in SourceInput.model_fields if k in payload})
             selected=identifier or 'src_'+uuid.uuid4().hex
             name,_=label_key(fields.name)
+            folder_id=fields.folder_resource_id
+            if fields.source_kind=='folder' and not folder_id:
+                if identifier:
+                    existing_source=self.store.one('SELECT folder_resource_id FROM space_sources WHERE id=? AND space_id=?',(identifier,principal.space_id))
+                    folder_id=existing_source['folder_resource_id']
+                    self.store.db.execute('UPDATE folders SET mode=?,allow_tasks=?,validated_at=?,updated=?,version=version+1 WHERE id=?',
+                        (fields.mode,int(fields.allow_tasks),now,now,folder_id))
+                else:
+                    folder_id='fld_'+uuid.uuid4().hex
+                    self.store.db.execute('''INSERT INTO folders(name,device_path,mode,allow_tasks,enabled,validated_at,updated,id,device_id,owner_user_id,created)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(name,fields.device_path,fields.mode,int(fields.allow_tasks),1,now,now,folder_id,fields.device_id,principal.user_id,now))
             values=(name,fields.subpath,fields.mode,int(fields.allow_tasks),fields.files.model_dump_json(),
                     fields.shell.model_dump_json(),int(fields.enabled),now)
             try:
@@ -432,7 +462,7 @@ class WorkspaceResources:
                     self.store.db.execute('DELETE FROM space_source_mappings WHERE source_id=?',(selected,))
                 else:
                     self.store.db.execute('''INSERT INTO space_sources(name,subpath,mode,allow_tasks,files,shell,enabled,validated_at,id,space_id,source_kind,folder_resource_id,pool_id)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',(*values,selected,principal.space_id,fields.source_kind,fields.folder_resource_id,fields.pool_id))
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',(*values,selected,principal.space_id,fields.source_kind,folder_id,fields.pool_id))
                 if fields.source_kind=='storage':
                     mappings=self.store.all('SELECT * FROM storage_mappings WHERE pool_id=? AND enabled=1 ORDER BY id',(fields.pool_id,))
                     for mapping in mappings:
@@ -444,7 +474,7 @@ class WorkspaceResources:
             if fields.enabled:
                 self.validate_affected(principal.space_id,source_id=selected)
             return self.source_public(self.store.one('SELECT * FROM space_sources WHERE id=?',(selected,)))
-        fields=ProjectInput.model_validate({k:payload[k] for k in ProjectInput.model_fields})
+        fields=ProjectInput.model_validate({k:payload[k] for k in ProjectInput.model_fields if k in payload})
         selected=identifier or uuid.uuid4().hex
         alias,key=label_key(fields.alias)
         try:
@@ -456,11 +486,36 @@ class WorkspaceResources:
                     (selected,principal.space_id,alias,key,fields.source_id,fields.subpath,fields.description,principal.user_id,now))
         except sqlite3.IntegrityError as exc:
             raise DevError('PROJECT_CONFLICT','The alias exists or the source is not provided by this workspace',409) from exc
+        if fields.vps_ids is not None:
+            desired=set(fields.vps_ids)
+            current_vps={r['vps_id'] for r in self.store.all('SELECT vps_id FROM vps_projects WHERE space_id=? AND project_id=?',(principal.space_id,selected))}
+            for vid in desired - current_vps:
+                vrow=self.store.one('SELECT id,display_mode FROM space_vps WHERE id=? AND space_id=?',(vid,principal.space_id))
+                if not vrow:
+                    raise DevError('VPS_NOT_FOUND','Workspace VPS binding not found',404)
+                self.store.db.execute('INSERT INTO vps_projects(space_id,vps_id,project_id,binding_id) VALUES(?,?,?,?)',
+                    (principal.space_id,vid,selected,uuid.uuid4().hex))
+                if vrow['display_mode']=='top_level':
+                    self.store.db.execute("UPDATE space_vps SET display_mode='both',version=version+1 WHERE id=? AND space_id=?",(vid,principal.space_id))
+            for vid in current_vps - desired:
+                self.store.db.execute('DELETE FROM vps_projects WHERE space_id=? AND vps_id=? AND project_id=?',(principal.space_id,vid,selected))
+                rem=self.store.one('SELECT count(*) AS n FROM vps_projects WHERE space_id=? AND vps_id=?',(principal.space_id,vid))['n']
+                if rem==0:
+                    self.store.db.execute("UPDATE space_vps SET display_mode='top_level',version=version+1 WHERE id=? AND space_id=? AND display_mode IN ('both','project_only')",
+                        (vid,principal.space_id))
         self.validate_affected(principal.space_id,source_id=fields.source_id)
-        return self.store.one('SELECT * FROM projects WHERE id=?',(selected,))
+        project_row=self.store.one('SELECT * FROM projects WHERE id=?',(selected,))
+        if fields.vps_ids is not None:
+            linked=[r['vps_id'] for r in self.store.all('SELECT vps_id FROM vps_projects WHERE space_id=? AND project_id=? ORDER BY vps_id',(principal.space_id,selected))]
+            return {**project_row,'vps_ids':linked}
+        return project_row
 
     def source_public(self, row):
         result=public_source(row)
+        if row['source_kind']=='folder' and row.get('folder_resource_id'):
+            folder=self.store.one('SELECT device_id,device_path FROM folders WHERE id=?',(row['folder_resource_id'],))
+            if folder:
+                result.update(device_id=folder['device_id'],device_path=folder['device_path'])
         result['mappings']=self.store.all('''SELECT m.*,d.name AS device_name FROM space_source_mappings sm
             JOIN storage_mappings m ON m.id=sm.mapping_id JOIN devices d ON d.id=m.device_id
             WHERE sm.source_id=? ORDER BY d.name,m.id''',(row['id'],))

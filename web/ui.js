@@ -199,12 +199,22 @@ function uiFilterProjects() {
   const input = $('#project-query');
   if (!input) return;
   const query = input.value.trim().toLocaleLowerCase();
+  const kindFilter = S.uiProjectKind || 'all';
   S.uiProjectQuery = input.value;
   let count = 0;
   const rows = $$('[data-project-row]');
   rows.forEach((row) => {
-    row.hidden = !row.dataset.projectSearch.includes(query);
+    const matchesText = row.dataset.projectSearch.includes(query);
+    const matchesKind =
+      kindFilter === 'all' || (row.dataset.projectKind || 'dev') === kindFilter;
+    row.hidden = !(matchesText && matchesKind);
     if (!row.hidden) count++;
+  });
+  $$('[data-project-kind-filter]').forEach((btn) => {
+    const active = btn.dataset.projectKindFilter === kindFilter;
+    btn.classList.toggle('primary', active);
+    btn.classList.toggle('ghost', !active);
+    btn.setAttribute('aria-pressed', String(active));
   });
   const status = $('#project-count');
   if (status) status.textContent = `${count} / ${rows.length} 个项目`;
@@ -301,10 +311,19 @@ function uiPageReady(animate = false, presentation = null) {
   const projectInput = $('#project-query');
   if (projectInput) {
     // The search is a page draft, not a global active-workspace selector.
-    if (S.uiProjectQueryScope !== location.hash) S.uiProjectQuery = '';
+    if (S.uiProjectQueryScope !== location.hash) {
+      S.uiProjectQuery = '';
+      S.uiProjectKind = 'all';
+    }
     S.uiProjectQueryScope = location.hash;
     projectInput.value = S.uiProjectQuery || '';
     projectInput.oninput = uiFilterProjects;
+    $$('[data-project-kind-filter]', page).forEach((btn) => {
+      btn.onclick = () => {
+        S.uiProjectKind = btn.dataset.projectKindFilter || 'all';
+        uiFilterProjects();
+      };
+    });
     uiFilterProjects();
   }
   const tools = $('#tool-query');
@@ -348,7 +367,7 @@ async function uiCommand() {
     active = -1;
   const entries = () => [
     ...nav
-      .filter(([id]) => CodePierIdentity.canNavigate(id))
+      .filter(([id]) => !['integrations', 'artifacts'].includes(id) && CodePierIdentity.canNavigate(id))
       .map(([id, ico, label]) => ({ id, ico, label, kind: 'page', hint: '页面' })),
     ...projects.map((p) => ({
       id: p.id,
@@ -462,6 +481,7 @@ document.addEventListener('click', (e) => {
     if (button.dataset.ui === 'close-menu') uiSetMenu(false);
     if (button.dataset.ui === 'clear-project-query') {
       const input = $('#project-query');
+      S.uiProjectKind = 'all';
       if (input) {
         input.value = '';
         uiFilterProjects();

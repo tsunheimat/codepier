@@ -191,8 +191,9 @@ def test_workspace_navigation_executes_real_page_scripts(workspace_server, works
     server = workspace_server
     context, errors = workspace_browser
     page = open_workspace(context, server, 'spaces/alice')
+    expect(page.locator('.product-tabs a[href="#spaces/alice/devices"]')).to_have_count(0)
     for tab, heading in [
-        ('sources', 'Folder / Storage Pool'), ('devices', 'Devices'),
+        ('sources', 'Folder / Storage Pool'), ('execution', 'Test routing · 测试路由'),
         ('vps', 'VPS'), ('profiles', 'Profiles'),
         ('connections', 'MCP Connections'), ('members', '成员与权限'),
         ('projects', 'Projects'),
@@ -200,6 +201,8 @@ def test_workspace_navigation_executes_real_page_scripts(workspace_server, works
         page.locator(f'.product-tabs a[href="#spaces/alice/{tab}"]').click()
         expect(page).to_have_url(re.compile('#spaces/alice/' + tab + '$'))
         expect(page.locator('#workspace-page').get_by_role('heading', name=heading, exact=True)).to_be_visible(timeout=10000)
+    page = open_workspace(context, server, 'spaces/alice/devices')
+    expect(page.locator('#workspace-page').get_by_role('heading', name='Devices', exact=True)).to_be_visible(timeout=10000)
     assert errors == []
 
 
