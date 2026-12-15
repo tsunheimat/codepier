@@ -82,7 +82,8 @@ def delegation_guard(store, principal, policy):
     requested = intersect_policies(store, principal.space_id, policy)
     effective = intersect_policies(store, principal.space_id, own, policy)
     if (not set(policy.manage) <= set(own.manage) or requested.model_dump() != effective.model_dump()
-            or any(r.all_projects for r in policy.project_rules) or any(r.all_vps for r in policy.vps_rules)):
+            or any(r.all_projects for r in policy.project_rules) or any(r.all_vps for r in policy.vps_rules)
+            or any(r.all_connectors for r in policy.connector_rules)):
         raise DevError('DELEGATION_EXCEEDED', 'A member manager cannot delegate beyond their own direct workspace rights', 403)
 
 

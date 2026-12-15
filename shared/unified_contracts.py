@@ -25,7 +25,7 @@ from shared.util import DevError
 UNIFIED_TOOLS = frozenset({"query", "act"})
 MAX_WAIT_SECONDS = 60
 CONTROL_FIELDS = frozenset({"action", "view", "args", "wait"})
-NO_WAIT_ACTIONS = frozenset({"job", "cancel", "help", "whoami", "vps", "sources", "conversations"})
+NO_WAIT_ACTIONS = frozenset({"job", "cancel", "help", "whoami", "vps", "sources", "conversations", "mcp"})
 
 # Actions where `args.action` is a legitimate target-contract field rather than
 # an attempt to override the unified route.
@@ -117,6 +117,9 @@ UNIFIED_ACTIONS: dict[str, dict[str, dict[str, tuple[str, str | None]]]] = {
             "access": ("get_access_context", None),
             "profile": ("get_profile", None),
         },
+        "mcp": {
+            "inspect": ("mcp_discover", None),
+        },
         "help": {
             "help": ("project_query", "help"),
         },
@@ -185,6 +188,9 @@ UNIFIED_ACTIONS: dict[str, dict[str, dict[str, tuple[str, str | None]]]] = {
         },
         "conversations": {
             "associate": ("conversations", "associate"),
+        },
+        "mcp": {
+            "call": ("mcp_call", None),
         },
         "gui": {
             "status": ("browser", "status"),
@@ -585,6 +591,57 @@ def translate(name: str, raw: dict[str, Any]) -> UnifiedPlan:
             help_for=flat,
         )
 
+    if name == "query" and model.action == "mcp":
+        allowed_mcp_q = {"alias", "tool"}
+        extra_mcp_q = set(flat) - allowed_mcp_q
+        if extra_mcp_q or any(not isinstance(v, str) for v in flat.values()):
+            raise DevError(
+                "INVALID_ARGUMENTS",
+                "query(action='mcp') accepts only optional string args.{alias, tool}.",
+                422,
+            )
+        return UnifiedPlan(
+            name,
+            "mcp",
+            chosen_view,
+            "mcp_discover",
+            {k: v for k, v in flat.items() if v != ""},
+            wait=0,
+        )
+
+    if name == "act" and model.action == "mcp":
+        allowed_mcp_a = {"alias", "tool", "arguments", "idempotency_key"}
+        extra_mcp_a = set(flat) - allowed_mcp_a
+        if extra_mcp_a:
+            raise DevError(
+                "INVALID_ARGUMENTS",
+                "act(action='mcp') accepts only args.{alias, tool, arguments} and optional idempotency_key.",
+                422,
+            )
+        alias_val = flat.get("alias")
+        tool_val = flat.get("tool")
+        call_arguments = flat.get("arguments") if flat.get("arguments") is not None else {}
+        if not isinstance(alias_val, str) or not alias_val or not isinstance(tool_val, str) or not tool_val:
+            raise DevError(
+                "INVALID_ARGUMENTS",
+                "act(action='mcp') requires non-empty string args.alias and args.tool.",
+                422,
+            )
+        if not isinstance(call_arguments, dict):
+            raise DevError(
+                "INVALID_ARGUMENTS",
+                "act(action='mcp') requires args.arguments to be a JSON object.",
+                422,
+            )
+        mcp_payload: dict[str, Any] = {
+            "alias": alias_val,
+            "tool": tool_val,
+            "arguments": call_arguments,
+        }
+        if flat.get("idempotency_key"):
+            mcp_payload["idempotency_key"] = flat["idempotency_key"]
+        return UnifiedPlan(name, "mcp", chosen_view, "mcp_call", mcp_payload, wait=0)
+
     target_tool, target_op = action_map[chosen_view]
 
     if "ids" in flat:
@@ -621,7 +678,7 @@ def translate(name: str, raw: dict[str, Any]) -> UnifiedPlan:
     return UnifiedPlan(name, model.action, chosen_view, target_tool, payload, wait=wait)
 
 
-def build_query_description(actions: list[str]) -> str:
+def build_query_description(actions: list[str], *, on_demand_mcp_aliases: list[str] | None = None) -> str:
     parts = [
         "Read authorized workspace/project data and original operation receipts without side effects.",
     ]
@@ -637,11 +694,16 @@ def build_query_description(actions: list[str]) -> str:
         )
     if "vps" in actions:
         parts.append("vps lists saved Runner OpenSSH VPS targets.")
+    if "mcp" in actions:
+        joined = ", ".join(on_demand_mcp_aliases or ["external"])
+        parts.append(
+            f"mcp inspects on-demand external MCP schemas ({joined}) ONLY when explicitly requested by the user (do not call proactively)."
+        )
     parts.append("Call query(action='help', args={tool, action, view, detail}) for parameters and examples.")
     return " ".join(parts)
 
 
-def build_act_description(actions: list[str]) -> str:
+def build_act_description(actions: list[str], *, on_demand_mcp_aliases: list[str] | None = None) -> str:
     parts = [
         "Mutate authorized project files or run operations. Supply a unique idempotency_key per mutation; observe pending/uncertain work via query(action='job', ids=[...]).",
     ]
@@ -659,12 +721,19 @@ def build_act_description(actions: list[str]) -> str:
         )
     if "edit" in actions:
         parts.append("baseline captures pre-edit snapshots; edit applies SHA-checked replacements or writes.")
+    if "mcp" in actions:
+        joined = ", ".join(on_demand_mcp_aliases or ["external"])
+        parts.append(
+            f"mcp invokes an on-demand external MCP tool in ({joined}) via args={{alias, tool, arguments}} ONLY when explicitly requested by the user."
+        )
     return " ".join(parts)
 
 
 def compact_unified_definitions(
     workspace_scope: str,
     visible: dict[str, dict[str, list[str]]] | None = None,
+    *,
+    on_demand_mcp_aliases: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build capability-filtered `query` + `act` tool definitions."""
     schemes = [{"type": "oauth2", "scopes": [workspace_scope]}]
@@ -696,7 +765,7 @@ def compact_unified_definitions(
         definitions.append(
             {
                 "name": "query",
-                "description": build_query_description(query_actions),
+                "description": build_query_description(query_actions, on_demand_mcp_aliases=on_demand_mcp_aliases),
                 "inputSchema": query_schema,
                 "annotations": {
                     "readOnlyHint": True,
@@ -764,7 +833,7 @@ def compact_unified_definitions(
         definitions.append(
             {
                 "name": "act",
-                "description": build_act_description(act_actions),
+                "description": build_act_description(act_actions, on_demand_mcp_aliases=on_demand_mcp_aliases),
                 "inputSchema": act_schema,
                 "annotations": {
                     "readOnlyHint": False,

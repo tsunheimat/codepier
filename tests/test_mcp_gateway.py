@@ -397,3 +397,165 @@ def test_real_tcp_backend_round_trip(gw):
         assert received[-1][1] == 'Bearer UPSTREAM_TOKEN_A'
     finally:
         server.shutdown(); server.server_close(); thread.join(timeout=5)
+
+
+def test_google_stitch_custom_api_key_headers_and_rotation_invalidates_catalog(gw):
+    app, b, backend = gw
+    backend.modern = False
+    c = connector(b, label='Google Stitch', endpoint_url='https://stitch.googleapis.com/mcp')
+    created = must(b['owner'].post('/api/spaces/team/mcp-gateway/accounts', json={
+        'label': 'Stitch API Key',
+        'connector_id': c['id'],
+        'sharing': 'space',
+        'auth_type': 'api_key',
+        'auth_header': 'X-Goog-Api-Key',
+        'token': 'STITCH_SECRET_KEY_1',
+        'extra_headers': {'X-Goog-User-Project': 'stitch-gcp-proj'},
+    }), 201)
+    overview_text = b['owner'].get('/api/spaces/team/mcp-gateway').text
+    assert 'STITCH_SECRET_KEY_1' not in overview_text and 'stitch-gcp-proj' not in overview_text
+    assert created['auth_type'] == 'api_key' and created['auth_header'] == 'X-Goog-Api-Key'
+    assert created['extra_header_names'] == ['X-Goog-User-Project']
+
+    binding = publish(b, created, alias='stitch')
+    conn_row = app.state.store.one('SELECT negotiated_protocol FROM gateway_connectors WHERE id=?', (c['id'],))
+    assert conn_row['negotiated_protocol'] == 'streamable_http'
+    _, _, g = authorize(b, binding)
+    out = result(call(b['alice'], g['token'], 'stitch__echo', {'value': 'ui-screen'}))
+    assert out['structuredContent'] == {'value': 'ui-screen', 'account': ''}
+    last_req = backend.requests[-1][0]
+    assert last_req.headers['x-goog-api-key'] == 'STITCH_SECRET_KEY_1'
+    assert last_req.headers['x-goog-user-project'] == 'stitch-gcp-proj'
+    assert 'authorization' not in last_req.headers
+
+    # Rotating primary token invalidates candidate catalog_hash while preserving extra_headers when omitted.
+    rotated = must(b['owner'].patch('/api/spaces/team/mcp-gateway/accounts/' + created['id'], json={
+        'expected_version': created['version'],
+        'enabled': True,
+        'token': 'STITCH_SECRET_KEY_2',
+    }))
+    assert rotated['catalog_hash'] == '' and rotated['extra_header_names'] == ['X-Goog-User-Project']
+    must(b['owner'].post('/api/spaces/team/mcp-gateway/accounts/' + created['id'] + '/discover'))
+    result(call(b['alice'], g['token'], 'stitch__echo', {'value': 'after-rotate'}))
+    assert backend.requests[-1][0].headers['x-goog-api-key'] == 'STITCH_SECRET_KEY_2'
+    assert backend.requests[-1][0].headers['x-goog-user-project'] == 'stitch-gcp-proj'
+
+
+def test_admin_all_connectors_member_ceiling_and_delegation_guard(gw):
+    app, b, backend = gw
+    c = connector(b); a = account(b, c); binding = publish(b, a)
+    owner_member = next(m for m in must(b['owner'].get('/api/spaces/team/members'))['members']
+                        if m['user_id'] == 'owner' and m['source'] == 'manual')
+    # Workspace admin can opt into all_connectors on member ceiling without enumerating every binding.
+    saved_member = set_member(b['owner'], 'owner', {
+        **owner_member['policy'],
+        'connector_rules': [{'all_connectors': True}],
+    })
+    assert saved_member['policy']['connector_rules'] == [{'all_connectors': True}]
+
+    # Profiles cannot use all_connectors; they must select explicit (binding_id, tools).
+    bad_profile = b['owner'].post('/api/spaces/team/profiles', json={
+        'label': 'Forbidden wildcard profile',
+        'policy': {'connector_rules': [{'all_connectors': True}]},
+        'idempotency_key': 'forbid-all-connectors-profile',
+    })
+    assert bad_profile.status_code == 400
+
+    # Non-workspace-admin delegated member manager cannot grant all_connectors.
+    set_member(b['owner'], 'alice', {'manage': ['members']})
+    denied = b['alice'].put('/api/spaces/team/members/bob', json={
+        'active': True,
+        'policy': {'connector_rules': [{'all_connectors': True}]},
+        'expected_version': 1,
+        'idempotency_key': 'non-admin-all-connectors-denied',
+    })
+    assert denied.status_code == 403
+
+    # Intersection of owner's all_connectors member ceiling with explicit Profile rule grants only echo.
+    profile = make_profile(b['owner'], {'connector_rules': [{'binding_id': binding['id'], 'tools': ['echo']}]}, label='Scoped MCP')
+    conn = make_connection(b['owner'], profile, external=True)
+    assert result(call(b['owner'], conn['token'], 'kiln__echo', {'value': 'ok'}))['structuredContent']['value'] == 'ok'
+    assert error_code(call(b['owner'], conn['token'], 'kiln__run')) == 'UNKNOWN_TOOL'
+
+
+def test_on_demand_loading_in_all_tools_and_compact_profile_modes(gw):
+    app, b, backend = gw
+    c = connector(b); a = account(b, c); binding = publish(b, a, alias='ccs')
+    on_demand_policy = {
+        'project_rules': [{'projects': ['project-team'], 'actions': ['read', 'write', 'execute']}],
+        'connector_rules': [{'binding_id': binding['id'], 'tools': ['echo'], 'loading': 'on_demand'}],
+    }
+    set_member(b['owner'], 'alice', on_demand_policy)
+
+    # 1. All Tools mode (default): hides ccs__* from tools/list, exposes passive mcp_discover + mcp_call.
+    p_all = make_profile(b['owner'], on_demand_policy, label='All tools on-demand MCP')
+    g_all = make_connection(b['alice'], p_all, external=True)
+    all_tools = {t['name']: t for t in result(rpc(b['alice'], g_all['token'], 'tools/list', {}))['tools']}
+    assert 'ccs__echo' not in all_tools and 'ccs__run' not in all_tools
+    assert 'mcp_discover' in all_tools and 'mcp_call' in all_tools
+    assert 'ccs' in all_tools['mcp_discover']['description']
+
+    ns_summary = result(call(b['alice'], g_all['token'], 'mcp_discover', {}))['structuredContent']
+    assert ns_summary == {'namespaces': [{'alias': 'ccs', 'loading': 'on_demand', 'tool_count': 1, 'tools': ['echo']}]}
+    schema_out = result(call(b['alice'], g_all['token'], 'mcp_discover', {'alias': 'ccs'}))['structuredContent']
+    assert [t['name'] for t in schema_out['tools']] == ['echo']
+
+    invoked = result(call(b['alice'], g_all['token'], 'mcp_call', {
+        'alias': 'ccs', 'tool': 'echo', 'arguments': {'value': 'from-on-demand'}, 'idempotency_key': 'on-demand-idem-0001'
+    }))
+    assert invoked['structuredContent']['value'] == 'from-on-demand'
+    call_id = invoked['_meta']['codepier/callId']
+    assert backend.effects == 1
+    # Duplicate idempotency_key returns cached receipt without re-dispatching.
+    replayed = result(call(b['alice'], g_all['token'], 'mcp_call', {
+        'alias': 'ccs', 'tool': 'echo', 'arguments': {'value': 'from-on-demand'}, 'idempotency_key': 'on-demand-idem-0001'
+    }))
+    assert replayed['_meta']['codepier/callId'] == call_id and backend.effects == 1
+    assert result(call(b['alice'], g_all['token'], 'gateway_call_get', {'call_id': call_id}))['structuredContent']['state'] == 'completed'
+    # Direct qualified name also resolves when already known, while unauthorized tool stays blocked.
+    assert result(call(b['alice'], g_all['token'], 'ccs__echo', {'value': 'direct-ok'}))['structuredContent']['value'] == 'direct-ok'
+    assert error_code(call(b['alice'], g_all['token'], 'mcp_call', {'alias': 'ccs', 'tool': 'run'})) == 'GATEWAY_TOOL_NOT_FOUND'
+
+    # 2. Profile-bound Compact (2 Tools) + Short Descriptions over clean /mcp (no query string).
+    p_compact = must(b['owner'].post('/api/spaces/team/profiles', json={
+        'label': 'Compact short on-demand MCP',
+        'builtin_tools': 'compact',
+        'tool_descriptions': 'short',
+        'policy': on_demand_policy,
+        'idempotency_key': 'create-compact-short-on-demand-profile',
+    }))
+    assert p_compact['builtin_tools'] == 'compact' and p_compact['tool_descriptions'] == 'short'
+    overview_bindings = must(b['owner'].get('/api/spaces/team/mcp-gateway'))['bindings']
+    ccs_binding = next(item for item in overview_bindings if item['alias'] == 'ccs')
+    assert any(p['profile_id'] == p_compact['id'] and p['loading'] == 'on_demand' and p['tool_count'] == 1
+               for p in ccs_binding['profiles'])
+
+    g_compact = make_connection(b['alice'], p_compact, external=True)
+    compact_list = result(rpc(b['alice'], g_compact['token'], 'tools/list', {}))['tools']
+    compact_map = {t['name']: t for t in compact_list}
+    assert set(compact_map) == {'query', 'act', 'get_profile', 'gateway_call_get'}
+    assert 'mcp' in compact_map['query']['inputSchema']['properties']['action']['enum']
+    assert 'mcp' in compact_map['act']['inputSchema']['properties']['action']['enum']
+    assert 'description' not in compact_map['query']['inputSchema']['properties']['action']
+
+    help_out = result(call(b['alice'], g_compact['token'], 'query', {
+        'action': 'help', 'args': {'tool': 'query', 'action': 'mcp', 'detail': 'schema'}
+    }))['structuredContent']
+    assert help_out['views']['inspect']['authorizedAliases'] == ['ccs']
+
+    u_discover = result(call(b['alice'], g_compact['token'], 'query', {'action': 'mcp', 'args': {'alias': 'ccs'}}))
+    assert u_discover['structuredContent']['tools'][0]['name'] == 'echo'
+    u_call = result(call(b['alice'], g_compact['token'], 'act', {
+        'action': 'mcp',
+        'args': {'alias': 'ccs', 'tool': 'echo', 'arguments': {'value': 'compact-on-demand'}},
+        'idempotency_key': 'compact-on-demand-0001',
+    }))
+    assert u_call['structuredContent']['value'] == 'compact-on-demand'
+
+    # Retired URL query parameters on /mcp are rejected cleanly.
+    rejected_resp = b['alice'].post(
+        '/mcp?catalog=default',
+        headers={'Authorization': 'Bearer ' + g_compact['token'], 'Accept': 'application/json, text/event-stream'},
+        json={'jsonrpc': '2.0', 'id': 99, 'method': 'tools/list', 'params': {}},
+    )
+    assert rejected_resp.status_code == 400 and rejected_resp.json()['error']['code'] == -32602

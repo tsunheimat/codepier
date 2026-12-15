@@ -349,10 +349,36 @@ def test_track3_unified_catalog_token_savings_and_end_to_end_features(shared_v22
         assert {t["name"] for t in default_tools} == NATIVE_CATALOG
         default_bytes = len(json.dumps(default_tools, separators=(",", ":")).encode("utf-8"))
 
-        # 2. `/mcp?catalog=unified&schemas=lean` exposes [query, act, get_profile] with >78% token savings!
+        # 2. Profile with `builtin_tools='compact'` + `tool_descriptions='short'` on `/mcp` exposes [act, get_profile, query] with >78% token savings!
+        compact_prof = server.must(
+            server.client.post(
+                "/api/spaces/alice/profiles",
+                json={
+                    "label": "Compact Short Profile",
+                    "builtin_tools": "compact",
+                    "tool_descriptions": "short",
+                    "policy": server.profile_policy,
+                    "idempotency_key": uuid.uuid4().hex,
+                },
+            )
+        )
+        compact_conn = server.must(
+            server.client.post(
+                "/api/spaces/alice/connections",
+                json={
+                    "name": "Compact Short Conn",
+                    "profile_id": compact_prof["id"],
+                    "profile_version": compact_prof["version"],
+                    "idempotency_key": uuid.uuid4().hex,
+                },
+            )
+        )
         unified_resp = server.client.post(
-            "/mcp?catalog=unified&schemas=lean",
-            headers=headers,
+            "/mcp",
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Authorization": "Bearer " + compact_conn["token"],
+            },
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         )
         assert unified_resp.status_code == 200

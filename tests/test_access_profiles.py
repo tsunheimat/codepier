@@ -239,3 +239,43 @@ def test_narrowing_computer_permission_blocks_prior_private_media(team, tool):
     update_profile(b['owner'],profile,project_policy('read'))
     with pytest.raises(DevError): app.state.runtime.operation_row(identifier,principal(app,created['token']))
     assert iam.live_principal(app.state.store,principal(app,created['token'])).scopes=={'read'}
+
+
+def test_profile_builtin_tools_and_descriptions_persist_and_reject_url_overrides(team):
+    app,b=team
+    policy=project_policy('read','write','execute')
+    set_member(b['owner'],'alice',policy)
+    profile=must(b['owner'].post('/api/spaces/team/profiles',json={
+        'label':'OAuth Compact Short',
+        'builtin_tools':'compact',
+        'tool_descriptions':'short',
+        'policy':policy,
+        'idempotency_key':uuid.uuid4().hex,
+    }))
+    assert profile['builtin_tools']=='compact' and profile['tool_descriptions']=='short'
+    # Callers omitting builtin_tools/tool_descriptions on PUT preserve existing modes.
+    updated=update_profile(b['owner'],profile,project_policy('read','write'))
+    assert updated['builtin_tools']=='compact' and updated['tool_descriptions']=='short'
+
+    pending=authorize_code(b['alice'],updated)
+    tokens=must(exchange(b['alice'],pending))
+    listed=must(b['alice'].post('/mcp',headers={
+        'Authorization':'Bearer '+tokens['access_token'],
+        'Accept':'application/json, text/event-stream',
+        'MCP-Protocol-Version':'2025-11-25',
+    },json={'jsonrpc':'2.0','id':1,'method':'tools/list','params':{}}))['result']['tools']
+    names={tool['name'] for tool in listed}
+    assert names=={'query','act','get_profile'}
+    query_tool=next(tool for tool in listed if tool['name']=='query')
+    assert 'mcp' not in query_tool['inputSchema']['properties']['action']['enum']
+    assert 'outputSchema' not in query_tool
+
+    # Retired URL query-parameter overrides (?catalog=..., ?schemas=...) are rejected on /mcp.
+    for bad_query in ('catalog=default', 'schemas=full', 'catalog=compact&schemas=short'):
+        rejected=b['alice'].post('/mcp?'+bad_query,headers={
+            'Authorization':'Bearer '+tokens['access_token'],
+            'Accept':'application/json, text/event-stream',
+            'MCP-Protocol-Version':'2025-11-25',
+        },json={'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}})
+        assert rejected.status_code==400 and rejected.json()['error']['code']==-32602
+        assert 'connection' in rejected.text

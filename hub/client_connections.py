@@ -76,19 +76,21 @@ def effective_access(runtime, principal):
                          'policy_actions': sorted(actions), 'online': row['online'],
                          'local_authorization_required': True})
     top = runtime.vps.list({'project': '', 'limit': 200, 'offset': 0}, principal)
-    from hub.gateway.policy import visible_tools
+    from hub.gateway.policy import visible_entries
     mcp = {}
     if runtime.gateway and runtime.gateway.enabled:
-        for binding, tool in visible_tools(runtime.store, principal):
-            item = mcp.setdefault(binding['id'], {'id': binding['id'], 'name': binding['alias'], 'tools': []})
+        for binding, tool, loading in visible_entries(runtime.store, principal):
+            item = mcp.setdefault(binding['id'], {'id': binding['id'], 'name': binding['alias'], 'loading': loading, 'tools': []})
             item['tools'].append(tool['name'])
     return {'projects': projects, 'vps': top['vps'], 'mcp': list(mcp.values()),
             'vps_discovery': vps_discovery(runtime.store, principal, projects, top)}
 
 
 def public_connection(runtime, row):
-    profile = runtime.store.one('SELECT id,label,version,enabled FROM access_profiles WHERE id=? AND space_id=?',
-                                (row['profile_id'], row['space_id']))
+    profile = runtime.store.one(
+        'SELECT id,label,version,enabled,builtin_tools,tool_descriptions FROM access_profiles WHERE id=? AND space_id=?',
+        (row['profile_id'], row['space_id']),
+    )
     expires = row.get('expires')
     status = ('revoked' if row['revoked'] else 'expired' if expires and expires <= time.time()
               else 'pending' if not expires else 'active')

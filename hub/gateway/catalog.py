@@ -18,6 +18,8 @@ MAX_TOOLS = 128
 MAX_SCHEMA_BYTES = 65536
 PAGE_SIZE = 100
 STATUS_TOOL = 'gateway_call_get'
+DISCOVER_TOOL = 'mcp_discover'
+CALL_TOOL = 'mcp_call'
 
 
 def encoded(value):
@@ -101,6 +103,56 @@ def status_definition():
                             'required': ['call_id'], 'additionalProperties': False},
             'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False},
             '_meta': {'securitySchemes': [{'type': 'oauth2', 'scopes': [WORKSPACE_SCOPE]}]}}
+
+
+def discover_definition(aliases: list[str]):
+    schemes = [{'type': 'oauth2', 'scopes': [WORKSPACE_SCOPE]}]
+    joined = ', '.join(aliases)
+    return {
+        'name': DISCOVER_TOOL,
+        'description': (
+            f'Inspect on-demand external MCP namespaces ({joined}). '
+            'Do NOT call proactively during normal repository or coding work; '
+            'invoke ONLY when the user explicitly names one of these MCP integrations or asks to use its external service.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'additionalProperties': False,
+            'properties': {
+                'alias': {'type': 'string', 'maxLength': 20},
+                'tool': {'type': 'string', 'maxLength': 128},
+            },
+        },
+        'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False},
+        'securitySchemes': schemes,
+        '_meta': {'securitySchemes': schemes},
+    }
+
+
+def call_definition(aliases: list[str]):
+    schemes = [{'type': 'oauth2', 'scopes': [WORKSPACE_SCOPE]}]
+    joined = ', '.join(aliases)
+    return {
+        'name': CALL_TOOL,
+        'description': (
+            f'Invoke an authorized tool in an on-demand external MCP namespace ({joined}) '
+            'after inspecting its schema via mcp_discover. Call ONLY when explicitly requested by the user.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'additionalProperties': False,
+            'required': ['alias', 'tool'],
+            'properties': {
+                'alias': {'type': 'string', 'pattern': ALIAS.pattern},
+                'tool': {'type': 'string', 'pattern': TOOL_NAME.pattern},
+                'arguments': {'type': 'object'},
+                'idempotency_key': {'type': 'string', 'minLength': 8, 'maxLength': 128},
+            },
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True},
+        'securitySchemes': schemes,
+        '_meta': {'securitySchemes': schemes},
+    }
 
 
 def validate_arguments(tool, arguments, *, schema_check=True):

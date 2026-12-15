@@ -504,7 +504,12 @@ def test_part3_authorization_separation_readonly_and_vps_isolation(hardened_stac
         prof = server.must(
             server.client.post(
                 "/api/spaces/alice/profiles",
-                json={"label": label, "policy": policy, "idempotency_key": uuid.uuid4().hex},
+                json={
+                    "label": label,
+                    "builtin_tools": "compact",
+                    "policy": policy,
+                    "idempotency_key": uuid.uuid4().hex,
+                },
             )
         )
         return server.must(
@@ -599,10 +604,10 @@ def test_part3_authorization_separation_readonly_and_vps_isolation(hardened_stac
     )
     assert local_test_denied_despite_vps["error"]["code"] == "WORKSPACE_POLICY_DENIED"
 
-    # 3. Permission-filtered unified discovery (`/mcp?catalog=unified` `tools/list` and `query(action='help')`)
+    # 3. Permission-filtered compact discovery (`builtin_tools='compact'` on `/mcp` `tools/list` and `query(action='help')`)
     def list_unified(tok: str) -> dict[str, dict]:
         resp = server.client.post(
-            "/mcp?catalog=unified",
+            "/mcp",
             headers={
                 "Authorization": f"Bearer {tok}",
                 "Accept": "application/json, text/event-stream",
@@ -883,14 +888,39 @@ def test_part3_test_workflow_rch_hooks_no_rerun_and_defaults_and_sessions(harden
         )
         assert sess_close["state"] == "closed"
 
-        # 8. Unified `initialize` instructions vs intact default `/mcp` 18-tool catalog & instructions!
+        # 8. Compact Profile `initialize` instructions vs intact default `/mcp` 18-tool catalog & instructions!
         headers = {
             "Authorization": f"Bearer {server.pat}",
             "Accept": "application/json, text/event-stream",
         }
+        compact_prof = server.must(
+            server.client.post(
+                "/api/spaces/alice/profiles",
+                json={
+                    "label": "Compact Init Profile " + uuid.uuid4().hex[:8],
+                    "builtin_tools": "compact",
+                    "policy": server.profile_policy,
+                    "idempotency_key": uuid.uuid4().hex,
+                },
+            )
+        )
+        compact_conn = server.must(
+            server.client.post(
+                "/api/spaces/alice/connections",
+                json={
+                    "name": "Compact Init Conn",
+                    "profile_id": compact_prof["id"],
+                    "profile_version": compact_prof["version"],
+                    "idempotency_key": uuid.uuid4().hex,
+                },
+            )
+        )
         init_unified = server.client.post(
-            "/mcp?catalog=unified",
-            headers=headers,
+            "/mcp",
+            headers={
+                "Authorization": f"Bearer {compact_conn['token']}",
+                "Accept": "application/json, text/event-stream",
+            },
             json={
                 "jsonrpc": "2.0",
                 "id": 10,
@@ -1214,6 +1244,7 @@ def test_review4_lsp_discovery_matches_execute_permission(hardened_stack):
                 "/api/spaces/alice/profiles",
                 json={
                     "label": label,
+                    "builtin_tools": "compact",
                     "policy": {"project_rules": [{"projects": ["project"], "actions": actions}]},
                     "idempotency_key": uuid.uuid4().hex,
                 },
@@ -1236,7 +1267,7 @@ def test_review4_lsp_discovery_matches_execute_permission(hardened_stack):
 
     def list_unified_act_enum(tok: str) -> set[str]:
         resp = server.client.post(
-            "/mcp?catalog=unified",
+            "/mcp",
             headers={
                 "Authorization": f"Bearer {tok}",
                 "Accept": "application/json, text/event-stream",

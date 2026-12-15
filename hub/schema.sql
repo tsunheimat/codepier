@@ -106,7 +106,9 @@ CREATE TABLE gateway_accounts (
     id TEXT PRIMARY KEY, connector_id TEXT NOT NULL REFERENCES gateway_connectors(id),
     space_id TEXT NOT NULL REFERENCES spaces(id), owner_user_id TEXT NOT NULL REFERENCES users(id),
     label TEXT NOT NULL, sharing TEXT NOT NULL CHECK(sharing IN ('private','space')),
-    secret TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+    secret TEXT NOT NULL, auth_type TEXT NOT NULL DEFAULT 'bearer' CHECK(auth_type IN ('bearer','api_key','basic','none')),
+    auth_header TEXT NOT NULL DEFAULT 'Authorization', extra_header_names TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
     version INTEGER NOT NULL DEFAULT 1, catalog TEXT NOT NULL DEFAULT '[]',
     catalog_hash TEXT NOT NULL DEFAULT '', created REAL NOT NULL
 );
@@ -317,7 +319,10 @@ project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, settings 
 CREATE TABLE access_profiles (
 id TEXT PRIMARY KEY, space_id TEXT NOT NULL REFERENCES spaces(id), label TEXT NOT NULL, label_key TEXT NOT NULL,
  policy TEXT NOT NULL, created_by TEXT NOT NULL REFERENCES users(id),
- enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), version INTEGER NOT NULL DEFAULT 1 CHECK(version>0),
+ enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+ builtin_tools TEXT NOT NULL DEFAULT 'all' CHECK(builtin_tools IN ('all','compact')),
+ tool_descriptions TEXT NOT NULL DEFAULT 'full' CHECK(tool_descriptions IN ('full','short')),
+ version INTEGER NOT NULL DEFAULT 1 CHECK(version>0),
  created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(space_id,label_key), UNIQUE(space_id,id)
 );
 
@@ -375,6 +380,7 @@ CREATE TABLE gateway_connectors (
     id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL REFERENCES users(id),
     label TEXT NOT NULL, endpoint TEXT NOT NULL, protocol TEXT NOT NULL,
     networks TEXT NOT NULL, allow_http INTEGER NOT NULL DEFAULT 0,
+    negotiated_protocol TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1,
     created REAL NOT NULL
 );

@@ -9,7 +9,7 @@ import re
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from shared.util import valid_json_value
 
@@ -119,15 +119,34 @@ class VPSRule(WorkspaceModel):
 
 
 class ConnectorRule(WorkspaceModel):
-    binding_id: str = Field(pattern=r'^gwb_[a-f0-9]{32}$')
-    tools: list[str] = Field(min_length=1, max_length=128)
+    binding_id: str | None = Field(default=None, pattern=r'^gwb_[a-f0-9]{32}$')
+    tools: list[str] = Field(default_factory=list, max_length=128)
+    all_connectors: bool = False
+    loading: Literal['always', 'on_demand'] = 'always'
 
-    @field_validator('tools')
-    @classmethod
-    def exact_tools(cls, value):
-        if len(set(value)) != len(value) or any(not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', name) for name in value):
-            raise ValueError('MCP tool names must be explicit and distinct')
-        return value
+    @model_validator(mode='after')
+    def bounded(self):
+        if self.all_connectors:
+            if self.binding_id is not None or self.tools:
+                raise ValueError('An all_connectors rule cannot combine with binding_id or tools')
+        else:
+            if not self.binding_id or not self.tools:
+                raise ValueError('Select an explicit workspace binding_id and at least one approved tool')
+            if len(set(self.tools)) != len(self.tools) or any(not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', name) for name in self.tools):
+                raise ValueError('MCP tool names must be explicit and distinct')
+        return self
+
+    @model_serializer(mode='wrap')
+    def _compact_dump(self, handler):
+        if self.all_connectors:
+            out: dict[str, object] = {'all_connectors': True}
+            if self.loading == 'on_demand':
+                out['loading'] = 'on_demand'
+            return out
+        out = {'binding_id': self.binding_id, 'tools': self.tools}
+        if self.loading == 'on_demand':
+            out['loading'] = 'on_demand'
+        return out
 
 
 class ShellSettings(WorkspaceModel):

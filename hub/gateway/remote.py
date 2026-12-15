@@ -1,8 +1,8 @@
 """Bounded tools-only MCP client. Never forwards frontend credentials or retries tool calls.
 
-Supports modern 2026-07-28 and legacy Streamable HTTP (JSON or SSE response).
+Supports Stateless HTTP (2026-07-28) and Streamable HTTP (2024-11-05 / 2025-11-25).
 No sampling, roots, elicitation, Apps/resources, resumable SSE or Tasks capability
-is advertised. Legacy sessions are isolated by credential binding AND grant.
+is advertised. Stateful Streamable HTTP sessions are isolated by credential binding AND grant.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from shared.util import DevError, valid_json_value
 MAX_RESPONSE = 2 * 1024 * 1024
 MAX_SESSION_AGE = 900  # Refresh pinned DNS between independent operations, never during one.
 CLIENT_INFO = {'name': 'codepier-mcp-gateway', 'version': '1'}
+UPSTREAM_STREAMABLE_VERSIONS = frozenset(LEGACY | {'2024-11-05'})
 
 
 class BackendError(DevError):
@@ -43,9 +44,12 @@ def decode_json(raw):
 
 
 class Session:
-    def __init__(self, connector, secret, *, resolver=network.resolve, transport=None):
+    def __init__(self, connector, secret, *, resolver=network.resolve, transport=None, auth_headers=None, protocol_hint='', on_protocol=None):
         self.connector, self.secret = connector, secret
         self.resolver, self.transport = resolver, transport
+        self.auth_headers = auth_headers
+        self.protocol_hint = protocol_hint
+        self.on_protocol = on_protocol
         self.client = None
         self.lock = asyncio.Lock()
         self.version = None
@@ -77,9 +81,13 @@ class Session:
         version = version or self.version
         params = dict(params or {})
         headers = {'Accept': 'application/json, text/event-stream', 'Host': self.host}
-        # Only this account's backend token is sent. No cookies, caller metadata,
-        # incoming Authorization, proxy environment or arbitrary headers cross.
-        if self.secret:
+        # Only this account's reviewed backend credentials are sent. No cookies, caller
+        # metadata, incoming Authorization, proxy environment or unapproved headers cross.
+        if self.auth_headers is not None:
+            headers.update(self.auth_headers)
+        elif isinstance(self.secret, dict):
+            headers.update(self.secret)
+        elif self.secret:
             headers['Authorization'] = 'Bearer ' + self.secret
         body = {'jsonrpc': '2.0', 'method': method, 'params': params}
         if not notification:
@@ -173,6 +181,39 @@ class Session:
             raise BackendError('GATEWAY_BACKEND_INCOMPLETE', '后端 SSE 未返回完整结果；未重发操作')
         return decode_json(bytes(raw))
 
+    @staticmethod
+    def _can_fallback(exc: BackendError) -> bool:
+        if exc.rpc_code == -32022 or exc.code in (
+            'GATEWAY_BACKEND_AUTH_REQUIRED', 'GATEWAY_BACKEND_RATE_LIMITED',
+            'GATEWAY_BACKEND_TRANSPORT', 'GATEWAY_BACKEND_UNAVAILABLE', 'GATEWAY_REDIRECT_DENIED'):
+            return False
+        return exc.status in (400, 404, 405) or exc.rpc_code == -32601
+
+    async def _init_stateless_http(self):
+        result = await self.rpc('server/discover', version=MODERN)
+        if MODERN not in result.get('supportedVersions', []) or result.get('resultType', 'complete') != 'complete':
+            raise BackendError('GATEWAY_BACKEND_VERSION', '后端没有声明支持 MCP 2026-07-28 Stateless HTTP 协议')
+        self.version = MODERN
+        self.protocol_hint = 'stateless_http'
+        if self.on_protocol:
+            self.on_protocol('stateless_http')
+
+    async def _init_streamable_http(self):
+        result = await self.rpc('initialize', {'protocolVersion': '2025-11-25',
+                                                'clientInfo': CLIENT_INFO, 'capabilities': {}})
+        version = result.get('protocolVersion')
+        if version not in UPSTREAM_STREAMABLE_VERSIONS:
+            raise BackendError('GATEWAY_BACKEND_VERSION', '后端未协商到支持的协议版本')
+        self.version = version
+        try:
+            await self.rpc('notifications/initialized', notification=True)
+        except BaseException:
+            self.version = self.session_id = None
+            raise
+        self.protocol_hint = 'streamable_http'
+        if self.on_protocol:
+            self.on_protocol('streamable_http')
+
     async def initialize(self):
         # tools/call serialize here under the session lock. Existing queued
         # owners may finish using this object, but cannot reuse its stale pin.
@@ -181,40 +222,46 @@ class Session:
         if self.version:
             return
         protocol = self.connector['protocol']
-        if protocol in ('auto', 'modern'):
+        if protocol == 'stateless_http':
+            await self._init_stateless_http()
+            return
+        if protocol == 'streamable_http':
+            await self._init_streamable_http()
+            return
+        hint = self.protocol_hint or self.connector.get('negotiated_protocol') or ''
+        if hint == 'streamable_http':
             try:
-                result = await self.rpc('server/discover', version=MODERN)
-                if MODERN not in result.get('supportedVersions', []) or result.get('resultType', 'complete') != 'complete':
-                    raise BackendError('GATEWAY_BACKEND_VERSION', '后端没有声明支持已实现的现代协议')
-                self.version = MODERN
+                await self._init_streamable_http()
                 return
             except BackendError as exc:
-                if protocol == 'modern' or exc.rpc_code == -32022 or exc.code in (
-                    'GATEWAY_BACKEND_AUTH_REQUIRED', 'GATEWAY_BACKEND_RATE_LIMITED',
-                    'GATEWAY_BACKEND_TRANSPORT', 'GATEWAY_BACKEND_UNAVAILABLE', 'GATEWAY_REDIRECT_DENIED'):
+                if not self._can_fallback(exc):
                     raise
-                # Probe is read-only. Do not use a failed tools/call to negotiate.
-                if exc.status not in (400, 404, 405) and exc.rpc_code != -32601:
-                    raise
-        result = await self.rpc('initialize', {'protocolVersion': '2025-11-25',
-                                                'clientInfo': CLIENT_INFO, 'capabilities': {}})
-        version = result.get('protocolVersion')
-        if version not in LEGACY:
-            raise BackendError('GATEWAY_BACKEND_VERSION', '后端未协商到支持的协议版本')
-        self.version = version
+            await self._init_stateless_http()
+            return
         try:
-            await self.rpc('notifications/initialized', notification=True)
-        except BaseException:
-            self.version = self.session_id = None
-            raise
+            await self._init_stateless_http()
+            return
+        except BackendError as exc:
+            # Probe is read-only. Do not use a failed tools/call to negotiate.
+            if not self._can_fallback(exc):
+                raise
+        await self._init_streamable_http()
 
     async def tools(self):
         async with self.lock:
             self.used = time.monotonic()
+            reused_session = self.version is not None and self.session_id is not None
             await self.initialize()
             tools, cursor, seen = [], None, set()
-            for _ in range(16):
-                result = await self.rpc('tools/list', {'cursor': cursor} if cursor else {})
+            for page_idx in range(16):
+                try:
+                    result = await self.rpc('tools/list', {'cursor': cursor} if cursor else {})
+                except BackendError as exc:
+                    if not (page_idx == 0 and cursor is None and reused_session and exc.code == 'GATEWAY_BACKEND_SESSION_EXPIRED'):
+                        raise
+                    reused_session = False
+                    await self.initialize()
+                    result = await self.rpc('tools/list', {})
                 if result.get('resultType', 'complete') != 'complete' or not isinstance(result.get('tools'), list):
                     raise BackendError('GATEWAY_BACKEND_PROTOCOL', '后端没有返回完整工具目录')
                 tools.extend(result['tools'])
@@ -247,14 +294,16 @@ class RemotePool:
         self.sessions = {}
         self.lock = asyncio.Lock()
         self.active = {}
+        self.protocol_hints = {}
 
-    async def get(self, key, connector, secret):
+    async def get(self, key, connector, secret, *, auth_headers=None):
         async with self.lock:
             now = time.monotonic()
             for old_key, session in list(self.sessions.items()):
                 if old_key not in self.active and now - session.used > self.idle_seconds:
                     self.sessions.pop(old_key)
                     await session.close()
+            hint_key = (connector.get('id') or connector.get('endpoint', ''), connector.get('version', 1))
             if key not in self.sessions:
                 if len(self.sessions) >= self.limit:
                     idle = [(session.used, old_key) for old_key, session in self.sessions.items() if old_key not in self.active]
@@ -262,7 +311,14 @@ class RemotePool:
                         raise DevError('GATEWAY_BUSY', 'MCP 连接数量达到上限，请稍后重试', 429)
                     _, oldest = min(idle)
                     await self.sessions.pop(oldest).close()
-                self.sessions[key] = Session(connector, secret, resolver=self.resolver, transport=self.transport)
+                hint = self.protocol_hints.get(hint_key) or connector.get('negotiated_protocol') or ''
+                self.sessions[key] = Session(
+                    connector, secret, resolver=self.resolver, transport=self.transport,
+                    auth_headers=auth_headers, protocol_hint=hint,
+                    on_protocol=lambda p, hk=hint_key: self.protocol_hints.__setitem__(hk, p),
+                )
+            elif auth_headers is not None:
+                self.sessions[key].auth_headers = auth_headers
             self.active[key] = self.active.get(key, 0) + 1
             return self.sessions[key]
 

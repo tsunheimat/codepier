@@ -72,8 +72,8 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
         origin=request.headers.get('origin')
         public_base=await runtime.store.run(public_url)
         request_public_url=lambda:public_base
-        if any(key in request.query_params for key in ('authorization','role','space','profile')):
-            return failure(None,-32602,'MCP identity is bound by the connection, not URL selectors',400)
+        if any(key in request.query_params for key in ('authorization','role','space','profile','catalog','schemas')):
+            return failure(None,-32602,'MCP identity and tool settings are bound by the connection Profile, not URL selectors',400)
         auth_scope=WORKSPACE_SCOPE
         mark('authenticate')
         try:principal=await runtime.store.run(auth.bearer, request)
@@ -131,15 +131,12 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
             version=request.headers.get('mcp-protocol-version')
             if version and version not in LEGACY:return failure(identifier,-32600,'Unsupported MCP-Protocol-Version',400)
         mark('protocol_validated',protocol='modern' if modern else 'legacy')
-        profile=request.query_params.get('profile','core')
-        if profile not in {'core','full','coding'}:return failure(identifier,-32602,'Unknown MCP profile; choose core, full or coding',400)
-        catalog=request.query_params.get('catalog','default')
-        if catalog not in {'default','core','unified','compact'}:return failure(identifier,-32602,'Unknown MCP catalog; choose default or unified',400)
-        schemas=request.query_params.get('schemas','full')
-        if schemas not in {'full','lean','none'}:return failure(identifier,-32602,'Unknown MCP schema mode; choose full, lean or none',400)
-        if catalog in {'unified','compact'}:
+        from hub.access_profiles import profile_mcp_modes
+        builtin_tools, tool_descriptions = await runtime.store.run(profile_mcp_modes, runtime.store, principal)
+        if builtin_tools == 'compact':
             from hub.unified_tools import unified_instructions
-            instructions=await runtime.store.run(unified_instructions, runtime.store, principal)
+            gw_on = bool(runtime.gateway and runtime.gateway.enabled)
+            instructions=await runtime.store.run(lambda: unified_instructions(runtime.store, principal, gateway_enabled=gw_on))
         else:
             instructions=CORE_INSTRUCTIONS
         if 'id' not in body:return Response(status_code=202)
@@ -167,14 +164,14 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
                 if method=='tasks/get':result=latest
                 if method=='tasks/cancel':mark('task_cancel_acknowledged',operation_id=task_id)
             elif method=='tools/list':
-                result=await runtime.store.run(lambda: tools.list_tools(principal, params.get('cursor'), catalog=catalog, schemas=schemas))
+                result=await runtime.store.run(lambda: tools.list_tools(principal, params.get('cursor'), builtin_tools=builtin_tools, tool_descriptions=tool_descriptions))
             elif method=='tools/call':
                 name=params.get('name');arguments=params.get('arguments',{})
                 if not isinstance(name,str) or not isinstance(arguments,dict):return failure(identifier,-32602,'Expected tool name and arguments object',400 if modern else 200)
                 trace=None
                 route=None
                 try:
-                    route=await runtime.store.run(lambda: tools.resolve(principal, name, catalog=catalog))
+                    route=await runtime.store.run(lambda: tools.resolve(principal, name, builtin_tools=builtin_tools))
                     mark('route_resolved',tool=name)
                     conversation_id = activity['session_id'] if activity else None
                     if route.backend == 'remote':
@@ -183,18 +180,32 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
                                                           request_key=metadata.get('codepier/idempotencyKey'))
                     elif route.backend == 'unified':
                         from hub.unified_tools import invoke_unified, rewrite_unified_receipt
-                        mark('invoke_started')
-                        value, render_name, render_args = await invoke_unified(runtime, name, arguments, principal)
-                        principal=await runtime.store.run(auth.bearer,request)
-                        if conversation_id:
-                            try:
-                                await runtime.store.run(runtime.conversations.observe, conversation_id, principal, render_args)
-                            except Exception:
-                                runtime.conversations.write_errors += 1
-                        if render_name == 'get_access_context':
-                            value={**value,'gateway':await runtime.store.run(runtime.gateway.context,principal)}
-                        rendered=rewrite_unified_receipt(core_result(render_name,render_args,value))
-                        result=await runtime.store.run(mcp_apps.attach,rendered,render_name,render_args,value,request_public_url)
+                        from shared.unified_contracts import translate as translate_unified
+                        unified_plan = translate_unified(name, arguments)
+                        if unified_plan.tool in {'mcp_discover', 'mcp_call'}:
+                            route = type(route)('remote', unified_plan.tool)
+                            mark('invoke_started')
+                            result = await runtime.gateway.call(
+                                principal,
+                                unified_plan.tool,
+                                unified_plan.args,
+                                lambda: auth.bearer(request),
+                                request_key=metadata.get('codepier/idempotencyKey'),
+                            )
+                            value = {}
+                        else:
+                            mark('invoke_started')
+                            value, render_name, render_args = await invoke_unified(runtime, name, arguments, principal)
+                            principal=await runtime.store.run(auth.bearer,request)
+                            if conversation_id:
+                                try:
+                                    await runtime.store.run(runtime.conversations.observe, conversation_id, principal, render_args)
+                                except Exception:
+                                    runtime.conversations.write_errors += 1
+                            if render_name == 'get_access_context':
+                                value={**value,'gateway':await runtime.store.run(runtime.gateway.context,principal)}
+                            rendered=rewrite_unified_receipt(core_result(render_name,render_args,value))
+                            result=await runtime.store.run(mcp_apps.attach,rendered,render_name,render_args,value,request_public_url)
                     else:
                         if arguments.get('project') and isinstance(arguments['project'],str):
                             project=await runtime.store.run(runtime.project, arguments['project'], principal)

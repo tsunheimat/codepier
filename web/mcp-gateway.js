@@ -15,6 +15,52 @@ window.CodePierGateway = (() => {
   const manageable = (account) =>
     !!account &&
     (account.owner_user_id === state.user_id || (account.sharing === 'space' && state.space_admin));
+  const protocolLabel = (p) =>
+    ({
+      auto: 'Auto-detect',
+      streamable_http: 'Streamable HTTP (2024-11-05 / 2025-11-25)',
+      stateless_http: 'Stateless HTTP (2026-07-28)',
+    })[p] || p;
+  const bindingProfilesHTML = (b) => {
+    const used = b.profiles || [];
+    if (!used.length)
+      return '<div class="gw-pill-row"><span class="gw-pill muted">Not enabled on any Profile</span></div>';
+    return `<div class="gw-pill-row">${used
+      .map((p) => {
+        const mode = p.loading === 'on_demand' ? 'On-Demand' : 'Always Loaded';
+        const cls = p.loading === 'on_demand' ? 'on-demand' : 'always';
+        return `<span class="gw-pill ${cls}">Profile: ${esc(p.label)} · ${mode} (${p.tool_count})</span>`;
+      })
+      .join('')}</div>`;
+  };
+  const authSummary = (a) => {
+    const mode = a.auth_type || 'bearer';
+    const base =
+      mode === 'api_key'
+        ? `API Key (${a.auth_header || 'X-API-Key'})`
+        : { bearer: 'Bearer', basic: 'Basic', none: '无认证' }[mode] || mode;
+    const extra = a.extra_header_names?.length ? ` + ${a.extra_header_names.join(', ')}` : '';
+    return base + extra;
+  };
+  function parseExtraHeaders(raw) {
+    const out = {};
+    for (const line of (raw || '').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const idx = trimmed.indexOf(':');
+      if (idx <= 0) {
+        const err = new Error('额外请求头格式须为 Header: Value');
+        throw Object.assign(err, { status: 400 });
+      }
+      out[trimmed.slice(0, idx).trim()] = trimmed.slice(idx + 1).trim();
+    }
+    return out;
+  }
+  function clearSecrets(rootNode) {
+    $$('input[type="password"], [data-gw-secret]', rootNode).forEach((input) => {
+      input.value = '';
+    });
+  }
   function reset() {
     state = null;
   }
@@ -39,13 +85,13 @@ window.CodePierGateway = (() => {
     return `<div id="gateway-page">${heading(
       'MCP Services',
       'CONNECT / REVIEW / DELEGATE',
-      '独立帐户 · 明确发布 · 当前权限',
-      `${state.instance_admin ? '<button class="btn primary" data-gw="connector">添加 MCP 服务</button>' : ''}<button class="btn" data-gw="account">连接后端帐户</button>`,
+      '独立帐户 · 明确发布 · Profile 开关控制',
+      `${state.instance_admin ? '<button class="btn primary" data-gw="connector">添加 MCP 服务</button>' : ''}<button class="btn" data-gw="account">连接后端帐户</button><a class="btn" href="#spaces/${encodeURIComponent(spaceId)}/profiles">Profiles · MCP Tools</a>`,
     )}
-      ${notice('外部工具保留原始 schema，以“命名空间__工具”发布。发现不会自动发布；共享服务帐户可能访问同一份后端资料，工具权限不是后端资源沙箱。')}
-      ${section('已批准的服务', state.connectors.map((c) => `<div class="grant-row"><div><strong>${esc(c.label)}</strong> · ${c.enabled ? '启用' : '暂停'}<p class="mono gw-wrap">${esc(c.endpoint)}</p><small>${esc(c.protocol)}${c.allow_http ? ' · 显式内网 HTTP' : ' · HTTPS'}</small></div>${state.instance_admin ? `<button class="btn small" data-gw-toggle="connectors" data-id="${esc(c.id)}" data-version="${c.version}" data-enabled="${c.enabled ? '1' : '0'}">${c.enabled ? '暂停' : '恢复'}</button>` : ''}</div>`).join('') || empty('先由实例管理员添加固定 MCP endpoint。'))}
-      ${section('账号与凭据', state.accounts.map((a) => `<div class="grant-row"><div><strong>${esc(a.label)}</strong> · ${a.sharing === 'space' ? '空间共享' : '个人私有'} · ${a.enabled ? '启用' : '暂停'}<p class="mono gw-wrap">${esc(a.id)}</p><small>服务：${esc(state.connectors.find((c) => c.id === a.connector_id)?.label || '未提供')} · ${a.catalog_hash ? '已有发现目录，仍需明确发布' : '尚未发现当前帐户的工具'}</small></div>${manageable(a) ? `<div class="actions"><button class="btn small" data-gw-discover="${esc(a.id)}">发现 / 审核工具</button><button class="btn small" data-gw-account="${esc(a.id)}">更新凭据</button><button class="btn small" data-gw-toggle="accounts" data-id="${esc(a.id)}" data-version="${a.version}" data-enabled="${a.enabled ? '1' : '0'}">${a.enabled ? '暂停' : '恢复'}</button></div>` : ''}</div>`).join('') || empty('凭据加密存放在 Hub，不会回传到页面。'))}
-      ${section('已发布工具', state.bindings.map((b) => `<div class="grant-row"><div><strong>${esc(b.alias)}__…</strong> · ${esc(accountLabel(b.account_id))} · ${b.enabled ? '启用' : '暂停'}<p class="mono gw-wrap">${esc(b.id)}</p><p class="gw-wrap">${b.tools.map(esc).join(' · ')}</p></div><div class="actions"><button class="btn small" data-resource-detail="${esc(b.id)}" data-resource-type="mcp">资源详情</button>${state.space_admin ? `<button class="btn small" data-gw-profile="${esc(b.id)}">配置 Profile 工具权限</button>` : ''}${manageable(state.accounts.find((a) => a.id === b.account_id)) ? `<button class="btn small" data-gw-toggle="bindings" data-id="${esc(b.id)}" data-version="${b.version}" data-enabled="${b.enabled ? '1' : '0'}">${b.enabled ? '暂停' : '恢复'}</button>` : ''}</div></div>`).join('') || empty('在帐户的工具发现窗口选择工具并发布命名空间。'))}
+      ${notice('外部工具保留原始 schema，以“命名空间__工具”发布。可在 Profile 中按服务切换 Always Loaded（直接显示在工具列表）或 On-Demand（按需加载）。')}
+      ${section('已批准的服务', state.connectors.map((c) => `<div class="grant-row"><div><strong>${esc(c.label)}</strong> · ${c.enabled ? '启用' : '暂停'}<p class="mono gw-wrap">${esc(c.endpoint)}</p><small>${esc(protocolLabel(c.protocol))}${c.protocol === 'auto' && c.negotiated_protocol ? ` · Detected: ${esc(protocolLabel(c.negotiated_protocol))}` : ''}${c.allow_http ? ' · 显式内网 HTTP' : ' · HTTPS'}</small></div>${state.instance_admin ? `<button class="btn small" data-gw-toggle="connectors" data-id="${esc(c.id)}" data-version="${c.version}" data-enabled="${c.enabled ? '1' : '0'}">${c.enabled ? '暂停' : '恢复'}</button>` : ''}</div>`).join('') || empty('先由实例管理员添加固定 MCP endpoint。'))}
+      ${section('账号与凭据', state.accounts.map((a) => `<div class="grant-row"><div><strong>${esc(a.label)}</strong> · ${a.sharing === 'space' ? '空间共享' : '个人私有'} · ${a.enabled ? '启用' : '暂停'}<p class="mono gw-wrap">${esc(a.id)}</p><small>服务：${esc(state.connectors.find((c) => c.id === a.connector_id)?.label || '未提供')} · 认证：${esc(authSummary(a))} · ${a.catalog_hash ? '已有发现目录，仍需明确发布' : '尚未发现当前帐户的工具'}</small></div>${manageable(a) ? `<div class="actions"><button class="btn small" data-gw-discover="${esc(a.id)}">发现 / 审核工具</button><button class="btn small" data-gw-account="${esc(a.id)}">更新凭据</button><button class="btn small" data-gw-toggle="accounts" data-id="${esc(a.id)}" data-version="${a.version}" data-enabled="${a.enabled ? '1' : '0'}">${a.enabled ? '暂停' : '恢复'}</button></div>` : ''}</div>`).join('') || empty('凭据加密存放在 Hub，不会回传到页面。'))}
+      ${section('已发布工具', state.bindings.map((b) => `<div class="grant-row"><div><strong>${esc(b.alias)}__…</strong> · ${esc(accountLabel(b.account_id))} · ${b.enabled ? '启用' : '暂停'}<p class="mono gw-wrap">${esc(b.id)}</p><p class="gw-wrap">${b.tools.map(esc).join(' · ')}</p>${bindingProfilesHTML(b)}</div><div class="actions"><button class="btn small" data-resource-detail="${esc(b.id)}" data-resource-type="mcp">资源详情</button>${state.space_admin ? `<button class="btn small primary" data-gw-profile="${esc(b.id)}">Profile Tool Access</button>` : ''}${manageable(state.accounts.find((a) => a.id === b.account_id)) ? `<button class="btn small" data-gw-toggle="bindings" data-id="${esc(b.id)}" data-version="${b.version}" data-enabled="${b.enabled ? '1' : '0'}">${b.enabled ? '暂停' : '恢复'}</button>` : ''}</div></div>`).join('') || empty('在帐户的工具发现窗口选择工具并发布命名空间。'))}
       ${section('我的连接委派', `<p class="form-note">每条工作空间连接都必须明确同意外部 MCP 委派。下列同意只影响该连接；撤销不影响其本地 CodePier 项目权限。</p>${state.grants.map((g) => `<div class="grant-row"><div><strong>${esc(g.label)}</strong><p class="mono gw-wrap">${esc(g.id)}</p><small>${g.consent_version ? '已明确同意外部 MCP 委派' : '尚未同意'}</small></div><button class="btn small" data-gw-consent="${esc(g.id)}">${g.consent_version ? '撤销外部委派' : '查看政策并同意'}</button></div>`).join('') || empty('先在这个工作空间选择 Profile 建立 MCP 连接。')}`)}
       ${section('最近调用', `<p class="form-note">最多显示 50 条私有调用摘要，不包含原始参数、凭据或结果。unknown 不等于未执行，必须核对原回执，不能自动重发。</p>${state.calls.map((c) => `<div class="grant-row"><div><strong>${esc(c.tool)}</strong> · ${esc(c.state)}<p class="mono gw-wrap">${esc(c.id)}</p><small>${esc(timeText(c.created))}${c.error_code ? ' · ' + esc(c.error_code) : ''}</small></div></div>`).join('') || empty('尚无外部 MCP 调用。')}`)}</div>`;
   }
@@ -77,9 +123,7 @@ window.CodePierGateway = (() => {
           await save(node);
           if (session !== S.session || space !== location.hash || !dialog.isConnected) return;
           $('#gw-status', dialog).textContent = '已保存，正在刷新配置…';
-          $$('input[type="password"]', node).forEach((input) => {
-            input.value = '';
-          });
+          clearSecrets(node);
           if (title === '审核工具并发布')
             (S.managementTabs || (S.managementTabs = {}))['mcp-gateway'] = 'tools';
           if (S.page === 'spaces' || (S.page === 'resources' && S.resourceTab === 'mcp'))
@@ -99,9 +143,7 @@ window.CodePierGateway = (() => {
             $('#gw-status', dialog).classList.add('error-text');
           }
         } finally {
-          $$('input[type="password"]', node).forEach((input) => {
-            input.value = '';
-          });
+          clearSecrets(node);
         }
       });
       if (dialog.isConnected && node.dataset.submission === 'uncertain') button.disabled = true;
@@ -118,7 +160,7 @@ window.CodePierGateway = (() => {
   function newConnector() {
     form(
       '批准一个 MCP 服务',
-      `${field('label', '服务名称', 'required maxlength="80"')}${field('endpoint', '固定 MCP endpoint', 'required type="url" placeholder="https://mcp.example/mcp"')}<label class="field">协议<select name="protocol"><option value="auto">自动探测（只用发现请求）</option><option value="modern">2026-07-28</option><option value="legacy">旧版 Streamable HTTP</option></select></label><label class="field">额外批准的内网 CIDR（每行一项）<textarea name="networks" rows="3" placeholder="10.0.100.30/32"></textarea></label><label class="check"><input type="checkbox" name="allow_http">明确允许这些内网地址使用 HTTP</label><p class="form-note">endpoint 不可原地替换；禁止凭据 URL、查询串、重定向和未批准内网。更换服务须建立新连接。</p>`,
+      `${field('label', '服务名称', 'required maxlength="80"')}${field('endpoint', '固定 MCP endpoint', 'required type="url" placeholder="https://mcp.example/mcp"')}<label class="field">Protocol<select name="protocol"><option value="auto">Auto-detect (Recommended)</option><option value="streamable_http">Streamable HTTP (MCP 2024-11-05 / 2025-11-25)</option><option value="stateless_http">Stateless HTTP (MCP 2026-07-28)</option></select></label><label class="field">额外批准的内网 CIDR（每行一项）<textarea name="networks" rows="3" placeholder="10.0.100.30/32"></textarea></label><label class="check"><input type="checkbox" name="allow_http">明确允许这些内网地址使用 HTTP</label><p class="form-note">endpoint 不可原地替换；禁止凭据 URL、查询串、重定向和未批准内网。更换服务须建立新连接。</p>`,
       (node) =>
         post('/connectors', {
           label: node.elements.label.value,
@@ -133,40 +175,83 @@ window.CodePierGateway = (() => {
     );
   }
 
+  function bindAuthFields(dialog) {
+    const f = $('#gw-form', dialog);
+    if (!f?.elements.auth_type || !f.elements.auth_header) return;
+    const sync = () => {
+      const mode = f.elements.auth_type.value;
+      const headerLabel = f.elements.auth_header.closest('label');
+      if (headerLabel) headerLabel.hidden = mode !== 'api_key';
+      f.elements.auth_header.disabled = mode !== 'api_key';
+    };
+    f.elements.auth_type.onchange = sync;
+    sync();
+  }
+
   function newAccount() {
     const available = state.connectors.filter((c) => c.enabled);
     if (!available.length) return toast('需要先添加可用 MCP 服务', true);
-    form(
+    const dialog = form(
       '连接后端帐户',
-      `<label class="field">服务<select name="connector_id">${options(available)}</select></label>${field('label', '帐户名称', 'required maxlength="80"')}${field('token', '后端 Bearer token（无认证服务可留空）', 'type="password" autocomplete="new-password" maxlength="8192"')}${state.space_admin ? '<label class="check"><input type="checkbox" name="shared">明确作为空间共享服务帐户</label>' : ''}<p class="form-note">不是 CodePier 或 ChatGPT token。当前版本支持预先取得的 Bearer 凭据；后端 OAuth 浏览器授权流程尚未实现。</p>`,
-      (node) =>
-        post('/accounts', {
+      `<label class="field">服务<select name="connector_id">${options(available)}</select></label>${field('label', '帐户名称', 'required maxlength="80"')}<label class="field">认证方式<select name="auth_type"><option value="bearer">Bearer Token（标准 Authorization）</option><option value="api_key">自定义 API Key Header（如 Google Stitch X-Goog-Api-Key）</option><option value="basic">HTTP Basic（user:password）</option><option value="none">无主认证（公开服务或仅用附加请求头）</option></select></label>${field('auth_header', 'API Key Header 名称', 'value="X-Goog-Api-Key" maxlength="128" placeholder="X-Goog-Api-Key"')}${field('token', '后端凭据（Bearer / API Key / user:password，无认证留空）', 'type="password" autocomplete="new-password" maxlength="8192"')}<label class="field">附加静态请求头（可选，每行 Header: Value，加密存储）<textarea name="extra_headers" data-gw-secret rows="2" maxlength="8192" placeholder="X-Goog-User-Project: my-project"></textarea></label>${state.space_admin ? '<label class="check"><input type="checkbox" name="shared">明确作为空间共享服务帐户</label>' : ''}<p class="form-note">不是 CodePier 或客户端 token。支持 Bearer、自定义 API Key Header（如 X-Goog-Api-Key）与加密附加请求头；禁止覆盖 Host/Cookie/MCP 协议控制头。</p>`,
+      (node) => {
+        const authType = node.elements.auth_type.value;
+        const tok = node.elements.token.value;
+        const body = {
           connector_id: node.elements.connector_id.value,
           label: node.elements.label.value,
-          token: node.elements.token.value,
+          auth_type: authType,
+          token: authType === 'none' ? '' : tok,
+          extra_headers: parseExtraHeaders(node.elements.extra_headers.value),
           sharing: node.elements.shared?.checked ? 'space' : 'private',
-        }),
+        };
+        if (authType === 'api_key')
+          body.auth_header = node.elements.auth_header.value.trim() || 'X-API-Key';
+        return post('/accounts', body);
+      },
     );
+    bindAuthFields(dialog);
   }
 
   function rotateAccount(id) {
     const account = state.accounts.find((item) => item.id === id);
-    form(
+    const currentType = account?.auth_type || 'bearer';
+    const savedHeader = currentType === 'api_key' ? account?.auth_header : '';
+    const currentHeader = savedHeader || 'X-Goog-Api-Key';
+    const dialog = form(
       '更新后端凭据',
-      `${field('token', '新的后端 Bearer token', 'type="password" autocomplete="new-password" maxlength="8192"')}<label class="check"><input type="checkbox" name="clear_token">明确移除当前凭据，改用无认证连接</label><p class="form-note">更新后暂停目录可用性；重新发现工具确认 schema 后才能使用。</p>`,
+      `<label class="field">认证方式<select name="auth_type"><option value="bearer" ${currentType === 'bearer' ? 'selected' : ''}>Bearer Token（标准 Authorization）</option><option value="api_key" ${currentType === 'api_key' ? 'selected' : ''}>自定义 API Key Header</option><option value="basic" ${currentType === 'basic' ? 'selected' : ''}>HTTP Basic（user:password）</option><option value="none" ${currentType === 'none' ? 'selected' : ''}>无主认证</option></select></label>${field('auth_header', 'API Key Header 名称', `value="${esc(currentHeader)}" maxlength="128"`)}${field('token', '新的后端凭据（不修改主凭据可留空）', 'type="password" autocomplete="new-password" maxlength="8192"')}<label class="check"><input type="checkbox" name="replace_headers">同时更新附加静态请求头（不勾选则保留现有附加请求头）</label><label class="field">附加静态请求头（每行 Header: Value，留空并勾选上方将清空）<textarea name="extra_headers" data-gw-secret rows="2" maxlength="8192" placeholder="X-Goog-User-Project: my-project"></textarea></label><label class="check"><input type="checkbox" name="clear_token">明确移除当前主凭据，改用无认证连接</label><p class="form-note">凭据变更后暂停目录可用性；重新发现工具确认 schema 后才能使用。</p>`,
       (node) => {
-        if (!node.elements.token.value && !node.elements.clear_token.checked)
-          throw Object.assign(new Error('请输入新凭据，或明确勾选移除当前凭据。'), { status: 400 });
+        const clear = node.elements.clear_token.checked;
+        const replaceHeaders = node.elements.replace_headers.checked;
+        const nextType = clear ? 'none' : node.elements.auth_type.value;
+        const rawHeader = node.elements.auth_header.value.trim() || 'X-API-Key';
+        const nextHeader = nextType === 'api_key' ? rawHeader : 'Authorization';
+        const tok = node.elements.token.value;
+        const priorHeader = account?.auth_header || 'Authorization';
+        const headerChanged = nextType === 'api_key' && nextHeader !== priorHeader;
+        const typeChanged = nextType !== currentType || headerChanged;
+        if (!tok && !clear && !replaceHeaders && !typeChanged) {
+          const err = new Error('请输入新凭据、更新请求头，或勾选移除凭据。');
+          throw Object.assign(err, { status: 400 });
+        }
+        const payload = {
+          expected_version: account.version,
+          enabled: !!account.enabled,
+          auth_type: nextType,
+        };
+        if (nextType === 'api_key') payload.auth_header = nextHeader;
+        if (clear || nextType === 'none') payload.token = '';
+        else if (tok) payload.token = tok;
+        if (replaceHeaders)
+          payload.extra_headers = parseExtraHeaders(node.elements.extra_headers.value);
         return api(root + '/accounts/' + encodeURIComponent(id), {
           method: 'PATCH',
-          body: JSON.stringify({
-            expected_version: account.version,
-            enabled: !!account.enabled,
-            token: node.elements.token.value,
-          }),
+          body: JSON.stringify(payload),
         });
       },
     );
+    bindAuthFields(dialog);
   }
 
   async function discover(id) {
@@ -258,14 +343,19 @@ window.CodePierGateway = (() => {
     if (!profiles.length) throw new Error('先在这个工作空间建立 Profile。');
     const key = 'profile-mcp-' + uid();
     const d = form(
-      '配置 Profile 的外部 MCP 权限',
-      `<label class="field">Profile<select name="profile_id">${options(profiles)}</select></label>${binding.tools.map((t) => `<label class="check"><input name="tool" type="checkbox" value="${esc(t)}">${esc(t)}</label>`).join('')}<p>其他资源规则保留；这不代替连接持有者的外部 MCP 明确同意。</p>`,
-      (f) => {
+      'External MCP Tool Access · ' + binding.alias,
+      `<label class="field">Profile<select name="profile_id">${options(profiles)}</select></label><label class="field">Tool Loading Mode<select name="loading"><option value="always">Always Loaded — Show ${esc(binding.alias)}__* in Tool List</option><option value="on_demand">On-Demand — Hide from Tool List, Load Only When Requested</option></select></label><div class="gw-quick-actions"><button type="button" class="btn ghost small" data-gw-tools-all>Select All</button><button type="button" class="btn ghost small" data-gw-tools-none>Clear</button></div>${binding.tools.map((t) => `<label class="check"><input name="tool" type="checkbox" value="${esc(t)}">${esc(t)}</label>`).join('')}${state.space_admin ? '<label class="check"><input name="sync_own_member" type="checkbox" checked>Also allow selected tools in my Member Limit</label>' : ''}<p class="form-note">Uncheck all tools to turn off ${esc(binding.alias)} on this Profile. Connection holders still give explicit delegation consent.</p>`,
+      async (f) => {
         const p = profiles.find((x) => x.id === f.elements.profile_id.value),
-          tools = $$('[name="tool"]:checked', f).map((x) => x.value);
+          tools = $$('[name="tool"]:checked', f).map((x) => x.value),
+          loading = f.elements.loading.value;
         const rules = (p.policy.connector_rules || []).filter((r) => r.binding_id !== id);
-        if (tools.length) rules.push({ binding_id: id, tools });
-        return api(base + '/' + p.id, {
+        if (tools.length) {
+          const nextRule = { binding_id: id, tools };
+          if (loading === 'on_demand') nextRule.loading = 'on_demand';
+          rules.push(nextRule);
+        }
+        const saved = await api(base + '/' + p.id, {
           method: 'PUT',
           body: JSON.stringify({
             label: p.label,
@@ -275,18 +365,51 @@ window.CodePierGateway = (() => {
             idempotency_key: key,
           }),
         });
+        if (state.space_admin && f.elements.sync_own_member?.checked && tools.length) {
+          const membersUrl = '/api/spaces/' + encodeURIComponent(space) + '/members';
+          const membersOut = await api(membersUrl);
+          const own = (membersOut.members || []).find(
+            (m) => m.user_id === state.user_id && m.source === 'manual',
+          );
+          const hasAll = (own?.policy?.connector_rules || []).some((r) => r.all_connectors);
+          if (own && !hasAll) {
+            const prevRules = own.policy?.connector_rules || [];
+            const ownOther = prevRules.filter((r) => r.binding_id !== id);
+            const ownMatching = prevRules.filter((r) => r.binding_id === id);
+            const ownExisting = ownMatching.flatMap((r) => r.tools || []);
+            const mergedTools = [...new Set([...ownExisting, ...tools])];
+            const ownRule = { binding_id: id, tools: mergedTools };
+            if (loading === 'on_demand') ownRule.loading = 'on_demand';
+            const nextPolicy = { ...own.policy, connector_rules: [...ownOther, ownRule] };
+            await api(membersUrl + '/' + encodeURIComponent(state.user_id), {
+              method: 'PUT',
+              body: JSON.stringify({
+                active: !!own.active,
+                policy: nextPolicy,
+                expected_version: own.version,
+                idempotency_key: key + '-member',
+              }),
+            });
+          }
+        }
+        return saved;
       },
     );
     const f = $('#gw-form', d),
       update = () => {
         const p = profiles.find((x) => x.id === f.elements.profile_id.value);
-        const tools = new Set(
-          (p.policy.connector_rules || [])
-            .filter((x) => x.binding_id === id)
-            .flatMap((x) => x.tools),
-        );
+        const matching = (p.policy.connector_rules || []).filter((x) => x.binding_id === id);
+        const tools = new Set(matching.flatMap((x) => x.tools));
+        const isOnDemand = matching.some((x) => x.loading === 'on_demand');
+        f.elements.loading.value = isOnDemand ? 'on_demand' : 'always';
         $$('[name="tool"]', f).forEach((n) => (n.checked = tools.has(n.value)));
       };
+    $('[data-gw-tools-all]', f).onclick = () => {
+      $$('[name="tool"]', f).forEach((n) => (n.checked = true));
+    };
+    $('[data-gw-tools-none]', f).onclick = () => {
+      $$('[name="tool"]', f).forEach((n) => (n.checked = false));
+    };
     f.elements.profile_id.onchange = update;
     update();
   }

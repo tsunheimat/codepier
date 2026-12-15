@@ -33,7 +33,7 @@ def test_connection_identity_and_context_match_advertised_output_schemas(web):
     assert context['isolation']=='connection' and 'space_id' not in context
 
 
-@pytest.mark.parametrize('query',['authorization=role','authorization=fixed','space=alice','role=admin','profile=developer'])
+@pytest.mark.parametrize('query',['authorization=role','authorization=fixed','space=alice','role=admin','profile=developer','catalog=compact','schemas=short'])
 def test_mcp_identity_cannot_be_selected_by_url(web,query):
     client,_=web
     response=client.post('/mcp?'+query,json={})

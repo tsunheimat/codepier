@@ -59,12 +59,30 @@ window.CodePierSpaces = (() => {
   const newKey = () => 'workspace-' + uid();
   const isReferenceProject = (p) => !!(p && p.mode === 'read' && !p.allow_tasks);
 
-  function policySummaryHTML(policy = {}, { projects = [], vps = [], showManage = false } = {}) {
+  function builtinToolsSummaryHTML(profile = {}) {
+    const compact = profile?.builtin_tools === 'compact';
+    const shortDesc = profile?.tool_descriptions === 'short';
+    const modePill = compact
+      ? '<span class="ws-pill focal">Built-in Tools: Compact (2 Tools · query + act)</span>'
+      : '<span class="ws-pill">Built-in Tools: All Tools (18)</span>';
+    const descPill = shortDesc
+      ? '<span class="ws-pill focal">Descriptions: Short</span>'
+      : '<span class="ws-pill">Descriptions: Full</span>';
+    return `<div class="ws-pill-list">${modePill}${descPill}</div>`;
+  }
+
+  function policySummaryHTML(
+    policy = {},
+    { projects = [], vps = [], bindings = [], showManage = false, showEmptyMcp = false } = {},
+  ) {
     if (!policy || typeof policy !== 'object') return '';
     const projectMap = new Map(
       [...(S.projects || []), ...projects].filter(Boolean).map((p) => [p.id, p.alias || p.id]),
     );
-    const vpsMap = new Map((vps || []).filter(Boolean).map((v) => [v.id, v.name || v.host_alias || v.id]));
+    const vpsMap = new Map(
+      (vps || []).filter(Boolean).map((v) => [v.id, v.name || v.host_alias || v.id]),
+    );
+    const bindingMap = new Map((bindings || []).filter(Boolean).map((b) => [b.id, b]));
     const pills = [];
     if (showManage && Array.isArray(policy.manage) && policy.manage.length)
       pills.push(`<span class="ws-pill focal">管理：${esc(policy.manage.join(' · '))}</span>`);
@@ -97,8 +115,20 @@ window.CodePierSpaces = (() => {
     }
     if ((policy.source_rules || []).length)
       pills.push(`<span class="ws-pill">来源委派 ×${policy.source_rules.length}</span>`);
-    if ((policy.connector_rules || []).length)
-      pills.push(`<span class="ws-pill">外部 MCP ×${policy.connector_rules.length}</span>`);
+    if ((policy.connector_rules || []).some((r) => r.all_connectors))
+      pills.push('<span class="ws-pill focal">External MCP Limit: All Approved Services</span>');
+    const explicitConnectors = (policy.connector_rules || []).filter((r) => !r.all_connectors);
+    for (const rule of explicitConnectors) {
+      const b = bindingMap.get(rule.binding_id);
+      const alias = b?.alias || (rule.binding_id || '').slice(0, 10);
+      const mode = rule.loading === 'on_demand' ? 'On-Demand' : 'Always Loaded';
+      const count = (rule.tools || []).length;
+      pills.push(
+        `<span class="ws-pill focal">External MCP: ${esc(alias)} · ${mode} (${count} ${count === 1 ? 'tool' : 'tools'})</span>`,
+      );
+    }
+    if (showEmptyMcp && !(policy.connector_rules || []).length)
+      pills.push('<span class="ws-pill muted">External MCP: Off</span>');
     if ((policy.plugin_rules || []).length)
       pills.push(`<span class="ws-pill">外部插件 ×${policy.plugin_rules.length}</span>`);
     if ((policy.device_rules || []).length)
@@ -654,7 +684,7 @@ window.CodePierSpaces = (() => {
         (await CodePierGateway.html(space.id)) + (await CodePierExternalPlugins.html(space.id));
     } else {
       const needPolicyNames = ['profiles', 'connections', 'members'].includes(address.tab);
-      const [tabData, policyProjects, policyVps] = await Promise.all([
+      const [tabData, policyProjects, policyVps, policyGw] = await Promise.all([
         api(root(space.id) + '/' + address.tab),
         needPolicyNames
           ? api(root(space.id) + '/projects').catch(() => ({ projects: [] }))
@@ -662,9 +692,16 @@ window.CodePierSpaces = (() => {
         needPolicyNames
           ? api(root(space.id) + '/vps').catch(() => ({ vps: [] }))
           : Promise.resolve({ vps: [] }),
+        needPolicyNames
+          ? api(root(space.id) + '/mcp-gateway').catch(() => ({ bindings: [] }))
+          : Promise.resolve({ bindings: [] }),
       ]);
       data = tabData;
-      const policyCtx = { projects: policyProjects.projects || [], vps: policyVps.vps || [] };
+      const policyCtx = {
+        projects: policyProjects.projects || [],
+        vps: policyVps.vps || [],
+        bindings: policyGw.bindings || [],
+      };
       const rows = data[address.tab] || [];
       const editable = manage(
         space,
@@ -677,7 +714,10 @@ window.CodePierSpaces = (() => {
       let add =
         address.tab !== 'connections' && editable
           ? button('new-' + address.tab, '添加 ' + titles[address.tab]) +
-            (address.tab === 'members' && editable ? button('invite', '建立邀请') : '')
+            (address.tab === 'members' && editable ? button('invite', '建立邀请') : '') +
+            (address.tab === 'profiles' && manage(space, 'resources')
+              ? `<a class="btn small" href="#spaces/${enc(space.id)}/mcp">External MCP Services</a>`
+              : '')
           : '';
       if (address.tab === 'projects') content = projectCollection(rows, { editable });
       if (address.tab === 'sources')
@@ -719,8 +759,11 @@ window.CodePierSpaces = (() => {
           .map((x) =>
             row(
               x.label,
-              `${x.enabled ? '启用' : '停用'} · v${x.version} · ${vpsScope(x.policy)}${policySummaryHTML(x.policy, policyCtx)}`,
-              editable ? button('profile', '编辑权限', x.id) : '',
+              `${x.enabled ? '启用' : '停用'} · v${x.version} · ${vpsScope(x.policy)}${builtinToolsSummaryHTML(x)}${policySummaryHTML(x.policy, { ...policyCtx, showEmptyMcp: true })}`,
+              editable
+                ? `<button type="button" class="btn small primary" data-ws-action="profile-mcp" data-id="${esc(x.id)}">MCP Tools</button>` +
+                    button('profile', '编辑权限', x.id)
+                : '',
             ),
           )
           .join('');
@@ -729,7 +772,7 @@ window.CodePierSpaces = (() => {
           .map((x) =>
             row(
               x.name,
-              `${esc(x.profile?.label || '')} · ${esc(x.status)} · ${x.consent_mode === 'live' ? '明确同意跟随 Profile' : '固定同意范围'} · 到期 ${esc(timeText(x.expires))}${x.status === 'active' ? '<br>' + vpsScope(x.permissions, x.fixed_without_vps) : ''}<br><small>连接 ID：<code>${esc(x.id)}</code></small>${policySummaryHTML(x.permissions, policyCtx)}${x.unavailable_reason ? '<p>' + esc(x.unavailable_reason) + '</p>' : ''}`,
+              `${esc(x.profile?.label || '')} · ${esc(x.status)} · ${x.consent_mode === 'live' ? '明确同意跟随 Profile' : '固定同意范围'} · 到期 ${esc(timeText(x.expires))}${x.status === 'active' ? '<br>' + vpsScope(x.permissions, x.fixed_without_vps) : ''}${x.profile?.builtin_tools ? builtinToolsSummaryHTML(x.profile) : ''}<small>连接 ID：<code>${esc(x.id)}</code></small>${policySummaryHTML(x.permissions, policyCtx)}${x.unavailable_reason ? '<p>' + esc(x.unavailable_reason) + '</p>' : ''}`,
               x.status !== 'revoked'
                 ? button('plugin-consent', '外部插件动作同意', x.id) +
                     button('revoke', '撤销', x.id)
@@ -809,7 +852,7 @@ window.CodePierSpaces = (() => {
               button('copy-mcp-url', '复制 MCP 地址') +
               button('new-connections', '创建访问令牌') +
               '</div>' +
-              '<p class="form-note">支持客户端 OAuth（Gemini / ChatGPT / CLI 登录时选择此工作空间与 Profile），或直接创建绑定指定 Profile 的单次显示 Bearer 访问令牌（PAT）。</p>',
+              '<p class="form-note">支持客户端 OAuth（Gemini / ChatGPT / CLI 登录时选择此工作空间与 Profile，自动套用该 Profile 配置的 Built-in Tools 与 External MCP Tools），或直接创建绑定指定 Profile 的单次显示 Bearer 访问令牌（PAT）。所有工具设置均由 Profile 决定，无需在 URL 添加查询参数。</p>',
           ) + content;
       }
     }
@@ -1799,6 +1842,165 @@ window.CodePierSpaces = (() => {
         ),
     );
   }
+  function builtinToolsControlsHTML(old = null) {
+    const builtin = old?.builtin_tools === 'compact' ? 'compact' : 'all';
+    const desc = old?.tool_descriptions === 'short' ? 'short' : 'full';
+    return (
+      '<fieldset class="ws-choice-grid"><legend>Built-in Tools (CodePier)</legend>' +
+      `<label class="ws-choice-card"><input type="radio" name="builtin_tools" value="all" ${builtin === 'all' ? 'checked' : ''}><span><strong>All Tools (18 Tools)</strong><small>Show read, edit, write, exec, session, vps… individually</small></span></label>` +
+      `<label class="ws-choice-card"><input type="radio" name="builtin_tools" value="compact" ${builtin === 'compact' ? 'checked' : ''}><span><strong>Compact (2 Tools: query + act)</strong><small>Combine built-in tools into query &amp; act (~78% fewer tokens)</small></span></label>` +
+      '</fieldset>' +
+      '<fieldset class="ws-choice-grid"><legend>Tool Descriptions</legend>' +
+      `<label class="ws-choice-card"><input type="radio" name="tool_descriptions" value="full" ${desc === 'full' ? 'checked' : ''}><span><strong>Full Descriptions</strong><small>Include full parameter help and output schemas</small></span></label>` +
+      `<label class="ws-choice-card"><input type="radio" name="tool_descriptions" value="short" ${desc === 'short' ? 'checked' : ''}><span><strong>Short Descriptions</strong><small>Compact validation rules only (lowest token usage)</small></span></label>` +
+      '</fieldset>'
+    );
+  }
+  function externalMcpControlsHTML(space, bindings = [], connectorRules = []) {
+    if (!bindings.length) {
+      return (
+        '<h3>External MCP Tools</h3>' +
+        '<fieldset class="ws-options"><legend>External MCP Services</legend>' +
+        '<p class="form-note">No published External MCP services in this workspace yet.</p>' +
+        (manage(space, 'resources')
+          ? `<a class="btn small" href="#spaces/${enc(space.id)}/mcp" data-open-mcp-services>Open MCP Services</a>`
+          : '') +
+        '</fieldset>'
+      );
+    }
+    const cards = bindings
+      .map((b) => {
+        const matching = (connectorRules || []).filter((r) => r.binding_id === b.id);
+        const checked = new Set(matching.flatMap((r) => r.tools || []));
+        const mode = !checked.size
+          ? 'off'
+          : matching.some((r) => r.loading === 'on_demand')
+            ? 'on_demand'
+            : 'always';
+        const countLabel = `${b.tools.length} ${b.tools.length === 1 ? 'tool' : 'tools'}`;
+        return (
+          `<fieldset class="ws-mcp-service" data-mcp-card="${esc(b.id)}"><legend>External MCP · ${esc(b.alias)} (${countLabel})</legend>` +
+          '<div class="ws-mode-bar">' +
+          `<label class="ws-mode-pill"><input type="radio" name="mcp_mode_${esc(b.id)}" data-mcp-mode="${esc(b.id)}" value="off" ${mode === 'off' ? 'checked' : ''}><span>Off</span></label>` +
+          `<label class="ws-mode-pill"><input type="radio" name="mcp_mode_${esc(b.id)}" data-mcp-mode="${esc(b.id)}" value="always" ${mode === 'always' ? 'checked' : ''}><span>Always Loaded</span></label>` +
+          `<label class="ws-mode-pill"><input type="radio" name="mcp_mode_${esc(b.id)}" data-mcp-mode="${esc(b.id)}" value="on_demand" ${mode === 'on_demand' ? 'checked' : ''}><span>On-Demand</span></label>` +
+          '</div>' +
+          `<p class="form-note" data-mcp-hint="${esc(b.id)}"></p>` +
+          `<div data-mcp-tools="${esc(b.id)}">` +
+          `<div class="ws-mcp-toolbar"><button type="button" class="btn ghost small" data-mcp-all="${esc(b.id)}">Select All</button><button type="button" class="btn ghost small" data-mcp-none="${esc(b.id)}">Clear</button><small class="muted" data-mcp-count="${esc(b.id)}"></small></div>` +
+          `<div class="ws-mcp-tool-grid">${b.tools.map((t) => `<label class="check"><input type="checkbox" data-mcp-tool="${esc(b.id)}" value="${esc(t)}" ${checked.has(t) ? 'checked' : ''}><code>${esc(t)}</code></label>`).join('')}</div>` +
+          '</div></fieldset>'
+        );
+      })
+      .join('');
+    const syncCheck = manage(space, 'members')
+      ? check('sync_member_mcp', 'Also allow selected External MCP tools in my Member Limit', true)
+      : '';
+    return '<h3>External MCP Tools</h3>' + cards + syncCheck;
+  }
+  function bindExternalMcpControls(f, d, bindings = []) {
+    $$('[data-open-mcp-services]', f).forEach((link) => {
+      link.onclick = () => closeModal(d);
+    });
+    for (const b of bindings) {
+      const boxes = () => $$('[data-mcp-tool="' + b.id + '"]', f);
+      const getMode = () => $('[data-mcp-mode="' + b.id + '"]:checked', f)?.value || 'off';
+      const syncCard = (autoSelect = false) => {
+        const mode = getMode();
+        const list = boxes();
+        if (autoSelect && mode !== 'off' && !list.some((n) => n.checked))
+          list.forEach((n) => (n.checked = true));
+        const toolsBox = $('[data-mcp-tools="' + b.id + '"]', f);
+        if (toolsBox) toolsBox.hidden = mode === 'off';
+        const hint = $('[data-mcp-hint="' + b.id + '"]', f);
+        if (hint) {
+          hint.textContent =
+            mode === 'off'
+              ? 'Off: Not available on this Profile.'
+              : mode === 'on_demand'
+                ? `On-Demand: Hidden from tool list; loaded only when you ask to use ${b.alias}.`
+                : `Always Loaded: ${b.alias}__* tools appear directly in the agent tool list.`;
+        }
+        const countNode = $('[data-mcp-count="' + b.id + '"]', f);
+        if (countNode) {
+          const picked = list.filter((n) => n.checked).length;
+          countNode.textContent = `Selected ${picked} / ${list.length}`;
+        }
+      };
+      $$('[data-mcp-mode="' + b.id + '"]', f).forEach((radio) => {
+        radio.onchange = () => syncCard(true);
+      });
+      boxes().forEach((box) => {
+        box.onchange = () => syncCard(false);
+      });
+      const allBtn = $('[data-mcp-all="' + b.id + '"]', f);
+      if (allBtn)
+        allBtn.onclick = () => {
+          boxes().forEach((n) => (n.checked = true));
+          syncCard(false);
+        };
+      const noneBtn = $('[data-mcp-none="' + b.id + '"]', f);
+      if (noneBtn)
+        noneBtn.onclick = () => {
+          boxes().forEach((n) => (n.checked = false));
+          syncCard(false);
+        };
+      syncCard(false);
+    }
+  }
+  function readExternalMcpRules(f, bindings = [], priorRules = []) {
+    const visibleIds = new Set((bindings || []).map((b) => b.id));
+    const preserved = (priorRules || []).filter(
+      (r) => !r.all_connectors && !visibleIds.has(r.binding_id),
+    );
+    const configured = [];
+    for (const b of bindings || []) {
+      const mode = $('[data-mcp-mode="' + b.id + '"]:checked', f)?.value || 'off';
+      if (mode === 'off') continue;
+      const tools = $$('[data-mcp-tool="' + b.id + '"]:checked', f).map((n) => n.value);
+      if (!tools.length)
+        throw new Error(`Select at least one tool for ${b.alias}, or set it to Off.`);
+      const rule = { binding_id: b.id, tools };
+      if (mode === 'on_demand') rule.loading = 'on_demand';
+      configured.push(rule);
+    }
+    return [...preserved, ...configured];
+  }
+  async function syncAdminMemberMcpCeiling(space, connectorRules, idemKey) {
+    const userId = S.identity?.id;
+    if (!manage(space, 'members') || !userId || !(connectorRules || []).length) return;
+    const membersUrl = root(space.id) + '/members';
+    const membersOut = await api(membersUrl).catch(() => null);
+    const own = (membersOut?.members || []).find(
+      (m) => m.user_id === userId && m.source === 'manual',
+    );
+    if (!own || (own.policy?.connector_rules || []).some((r) => r.all_connectors)) return;
+    const prevRules = own.policy?.connector_rules || [];
+    const targetIds = new Set(connectorRules.map((r) => r.binding_id));
+    const untouched = prevRules.filter((r) => !targetIds.has(r.binding_id));
+    const merged = connectorRules.map((rule) => {
+      const priorTools = prevRules
+        .filter((r) => r.binding_id === rule.binding_id)
+        .flatMap((r) => r.tools || []);
+      const unionTools = [...new Set([...priorTools, ...(rule.tools || [])])];
+      const next = { binding_id: rule.binding_id, tools: unionTools };
+      if (rule.loading === 'on_demand') next.loading = 'on_demand';
+      return next;
+    });
+    await save(
+      membersUrl + '/' + enc(userId),
+      change(
+        own,
+        {
+          active: !!own.active,
+          policy: { ...own.policy, connector_rules: [...untouched, ...merged] },
+        },
+        idemKey,
+      ),
+      true,
+    );
+  }
+
   function policyEditorHTML(policy = {}, member = false) {
     return (
       (member
@@ -1826,11 +2028,15 @@ window.CodePierSpaces = (() => {
   }
   async function bindPolicy(f, space, policy = {}) {
     const login = S.session;
-    const [projects, vps] = await Promise.all([
+    const [projects, vps, gateway] = await Promise.all([
       api(root(space.id) + '/projects'),
       api(root(space.id) + '/vps'),
+      api(root(space.id) + '/mcp-gateway').catch(() => ({ bindings: [] })),
     ]);
     if (!f.isConnected || login !== S.session) return;
+    const gwBindings = gateway.bindings || [];
+    const gwBindingMap = new Map(gwBindings.map((b) => [b.id, b]));
+    f._gwBindings = gwBindings;
     const visual = $('[data-policy-pairs]', f),
       raw = f.elements.raw_policy;
     const status = $('[data-policy-status]', f),
@@ -1879,6 +2085,27 @@ window.CodePierSpaces = (() => {
       if (all.length && (all.length !== 1 || projectRules.length !== 1 || all[0].projects?.length))
         return false;
       if (!all.length && projectRules.some((r) => r.excluded_projects?.length)) return false;
+      if (!member) {
+        const connRules = value.connector_rules ?? [];
+        if (!Array.isArray(connRules)) return false;
+        const seenBindings = new Set();
+        for (const r of connRules) {
+          if (!r || typeof r !== 'object' || Array.isArray(r) || r.all_connectors) return false;
+          if (Object.keys(r).some((k) => !['binding_id', 'tools', 'loading'].includes(k)))
+            return false;
+          const b = gwBindingMap.get(r.binding_id);
+          if (!b || seenBindings.has(r.binding_id)) return false;
+          seenBindings.add(r.binding_id);
+          if (r.loading !== undefined && !['always', 'on_demand'].includes(r.loading))
+            return false;
+          if (
+            !Array.isArray(r.tools) ||
+            !r.tools.length ||
+            r.tools.some((t) => typeof t !== 'string' || !b.tools.includes(t))
+          )
+            return false;
+        }
+      }
       return (
         !projectRules.some((r) =>
           [...(r.projects || []), ...(r.excluded_projects || [])].some(
@@ -1965,7 +2192,16 @@ window.CodePierSpaces = (() => {
               `<label class="check"><input type="checkbox" name="selected_vps" value="${esc(p.id)}" ${selectedVPS.has(p.id) ? 'checked' : ''}>${esc(p.name)} · Shell${p.projects?.length ? `（关联：${esc(p.projects.map((x) => x.alias).join('、'))}）` : ''}${p.enabled ? '' : '（已停用，保留原选择；取消勾选可移除）'}</label>`,
           )
           .join('') +
-        '</div>';
+        '</div>' +
+        (member
+          ? '<h3>External MCP Member Limit</h3>' +
+            check(
+              'all_connectors',
+              'Allow All Approved External MCP Services as Member Limit (actual tools are still selected per Profile)',
+              (value.connector_rules || []).some((r) => r.all_connectors),
+            )
+          : externalMcpControlsHTML(space, gwBindings, value.connector_rules || []));
+      if (!member) bindExternalMcpControls(f, f.closest('.modal'), gwBindings);
       const findVpsBox = (vpsId) =>
         [...$$('input[name="selected_vps"]', f)].find((n) => n.value === vpsId);
       const syncLinkedVpsButtons = () => {
@@ -1988,6 +2224,8 @@ window.CodePierSpaces = (() => {
       f.elements.all_projects.onchange = updateScope;
       f.elements.all_vps.disabled = !manage(space, 'workspace');
       f.elements.all_vps.onchange = updateScope;
+      if (f.elements.all_connectors)
+        f.elements.all_connectors.disabled = !manage(space, 'workspace');
       $$('input[name="selected_vps"]', f).forEach((n) => (n.onchange = syncLinkedVpsButtons));
       $$('[data-select-linked-vps]', f).forEach((btn) => {
         btn.onclick = () => {
@@ -2101,27 +2339,98 @@ window.CodePierSpaces = (() => {
       });
       policy[key] = [...groups].map(([id, actions]) => ({ [kind]: [id], actions }));
     }
+    if (member && f.elements.all_connectors) {
+      const explicitRules = (policy.connector_rules || []).filter((r) => !r.all_connectors);
+      policy.connector_rules = f.elements.all_connectors.checked
+        ? [{ all_connectors: true }, ...explicitRules]
+        : explicitRules;
+    } else if (!member && Array.isArray(f._gwBindings)) {
+      policy.connector_rules = readExternalMcpRules(
+        f,
+        f._gwBindings,
+        policy.connector_rules || [],
+      );
+    }
     policy.manage = member ? values(f, 'manage') : [];
     return policy;
+  }
+  async function profileMcpEditor(space, old) {
+    if (!old) return;
+    const current = viewIntent();
+    const [latest, gateway] = await Promise.all([
+      api(root(space.id) + '/profiles/' + enc(old.id)),
+      api(root(space.id) + '/mcp-gateway').catch(() => ({ bindings: [] })),
+    ]);
+    if (!current()) return;
+    const bindings = gateway.bindings || [];
+    const d = form(
+      'MCP Tools · ' + latest.label,
+      '<p class="form-note">Choose how CodePier exposes its Built-in Tools and External MCP Services for connections using this Profile.</p>' +
+        builtinToolsControlsHTML(latest) +
+        externalMcpControlsHTML(space, bindings, latest.policy?.connector_rules || []),
+      async (f, key) => {
+        const nextConnectors = readExternalMcpRules(
+          f,
+          bindings,
+          latest.policy?.connector_rules || [],
+        );
+        const savedProfile = await save(
+          root(space.id) + '/profiles/' + enc(latest.id),
+          {
+            label: latest.label,
+            enabled: !!latest.enabled,
+            builtin_tools: f.elements.builtin_tools.value,
+            tool_descriptions: f.elements.tool_descriptions.value,
+            policy: { ...latest.policy, connector_rules: nextConnectors },
+            expected_version: latest.version,
+            idempotency_key: key,
+          },
+          true,
+        );
+        if (f.elements.sync_member_mcp?.checked && nextConnectors.length) {
+          await syncAdminMemberMcpCeiling(space, nextConnectors, key + '-member');
+        }
+        return savedProfile;
+      },
+      (f, dialog) => bindExternalMcpControls(f, dialog, bindings),
+      async () => {
+        await renderPage(false);
+        toast('MCP Tools saved');
+      },
+    );
+    return d;
   }
   async function profileEditor(space, old = null) {
     const d = form(
       old ? '编辑 Profile' : '建立 Profile',
       field('label', 'Profile 名称', old?.label, 'required maxlength="80"') +
         check('enabled', '启用 Profile', old ? !!old.enabled : true) +
+        builtinToolsControlsHTML(old) +
         policyEditorHTML(old?.policy || {}),
-      (f, key) =>
-        save(
+      async (f, key) => {
+        const nextPolicy = readPolicy(f);
+        const savedProfile = await save(
           root(space.id) + '/profiles' + (old ? '/' + enc(old.id) : ''),
           {
             label: f.elements.label.value,
             enabled: f.elements.enabled.checked,
-            policy: readPolicy(f),
+            builtin_tools: f.elements.builtin_tools.value,
+            tool_descriptions: f.elements.tool_descriptions.value,
+            policy: nextPolicy,
             idempotency_key: key,
             ...(old ? { expected_version: old.version } : {}),
           },
           !!old,
-        ),
+        );
+        if (
+          !f.elements.raw_policy.checked &&
+          f.elements.sync_member_mcp?.checked &&
+          (nextPolicy.connector_rules || []).length
+        ) {
+          await syncAdminMemberMcpCeiling(space, nextPolicy.connector_rules, key + '-member');
+        }
+        return savedProfile;
+      },
       null,
       async (value) => {
         const request = new URLSearchParams(location.search).get('authorize');
@@ -2200,13 +2509,18 @@ window.CodePierSpaces = (() => {
 
   async function newConnection(spaceId = '') {
     if (!spaceId) return chooseSpace('建立 MCP 连接：选择工作空间', newConnection);
-    const [out, projectsOut, vpsOut] = await Promise.all([
+    const [out, projectsOut, vpsOut, gwOut] = await Promise.all([
       api(root(spaceId) + '/profiles'),
       api(root(spaceId) + '/projects').catch(() => ({ projects: [] })),
       api(root(spaceId) + '/vps').catch(() => ({ vps: [] })),
+      api(root(spaceId) + '/mcp-gateway').catch(() => ({ bindings: [] })),
     ]);
     const profiles = out.profiles.filter((x) => x.enabled);
-    const policyCtx = { projects: projectsOut.projects || [], vps: vpsOut.vps || [] };
+    const policyCtx = {
+      projects: projectsOut.projects || [],
+      vps: vpsOut.vps || [],
+      bindings: gwOut.bindings || [],
+    };
     const d = form(
       '建立 MCP 连接',
       field('name', '连接名称', '', 'required maxlength="80"') +
@@ -2252,7 +2566,8 @@ window.CodePierSpaces = (() => {
         f.elements.profile_id.onchange = () => {
           const chosen = profiles.find((x) => x.id === f.elements.profile_id.value);
           $('[data-profile-summary]', d).innerHTML = chosen
-            ? policySummaryHTML(chosen.policy || {}, policyCtx)
+            ? builtinToolsSummaryHTML(chosen) +
+              policySummaryHTML(chosen.policy || {}, { ...policyCtx, showEmptyMcp: true })
             : '';
         };
         $('[data-create-profile]', d).onclick = () => closeModal(d);
@@ -2327,7 +2642,7 @@ window.CodePierSpaces = (() => {
     const updatePolicy = () => {
       const p = profiles.find((x) => x.id === choice.value);
       $('[data-consent-policy]', d).innerHTML = p
-        ? `<h3>${esc(p.label)} · v${p.version}</h3>${policySummaryHTML(p.policy, consentCtx)}`
+        ? `<h3>${esc(p.label)} · v${p.version}</h3>${builtinToolsSummaryHTML(p)}${policySummaryHTML(p.policy, { ...consentCtx, showEmptyMcp: true })}`
         : '';
       allow.disabled = consentLocked || !p;
     };
@@ -2345,19 +2660,24 @@ window.CodePierSpaces = (() => {
       spaces.disabled = true;
       status.textContent = '正在加载所选工作空间的 Profiles…';
       try {
-        const [out, projectsOut, vpsOut] = await Promise.all([
+        const [out, projectsOut, vpsOut, gwOut] = await Promise.all([
           post('/api/oauth/requests/' + enc(id) + '/select-space', {
             space_id: target,
             selection_version: version,
           }),
           api(root(target) + '/projects').catch(() => ({ projects: [] })),
           api(root(target) + '/vps').catch(() => ({ vps: [] })),
+          api(root(target) + '/mcp-gateway').catch(() => ({ bindings: [] })),
         ]);
         if (!d.isConnected || serial !== choiceSerial) return;
         version = out.selection_version;
         selected = out.selected_space_id;
         profiles = out.profiles;
-        consentCtx = { projects: projectsOut.projects || [], vps: vpsOut.vps || [] };
+        consentCtx = {
+          projects: projectsOut.projects || [],
+          vps: vpsOut.vps || [],
+          bindings: gwOut.bindings || [],
+        };
         choice.innerHTML =
           '<option value="">请选择 Profile</option>' +
           profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');
@@ -2605,6 +2925,8 @@ window.CodePierSpaces = (() => {
                 return openProjectExecution(id, space?.id);
               case 'new-profiles':
                 return profileEditor(space);
+              case 'profile-mcp':
+                return profileMcpEditor(space, old);
               case 'profile':
                 return profileEditor(space, old);
               case 'invite':

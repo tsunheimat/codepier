@@ -17,8 +17,14 @@ MCP Server URL. Use it over Streamable HTTP. CodePier supports OAuth
 authorization code with S256 PKCE and dynamic registration for public clients
 and confidential clients using `client_secret_post`.
 The OAuth scope is `codepier.workspace`. The workspace and Profile you select
-on the consent screen determine what the client can access. You can revoke the
-Connection from the workspace panel.
+on the consent screen are the single source of truth for resource permissions,
+**Built-in Tools** mode (`builtin_tools`: `'all'` for all 18 individual tools vs
+`'compact'` for 2 tools `query` + `act`), **Tool Descriptions** detail
+(`tool_descriptions`: `'full'` vs `'short'`), and **External MCP Tools** loading
+(`loading`: `'always'` vs `'on_demand'`). `/mcp` rejects URL query-parameter
+overrides (`?catalog=...`, `?schemas=...`, `?profile=...`). You can configure
+these options via the **MCP Tools** button on any Profile and revoke Connections
+from the workspace panel.
 
 ### Gemini Apps
 

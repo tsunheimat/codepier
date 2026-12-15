@@ -63,7 +63,7 @@ def require_tool(store, principal, binding_id, tool_name):
     return principal, binding, account, connector, tool
 
 
-def visible_tools(store, principal):
+def visible_entries(store, principal):
     try:
         principal, policy = grant_context(store, principal)
     except DevError:
@@ -72,6 +72,8 @@ def visible_tools(store, principal):
     # Bound by AccessPolicy (32 rules) and gateway catalog limits. No cross-await
     # permission cache or backend discovery request is performed by tools/list.
     for rule in policy.connector_rules:
+        if rule.all_connectors or not rule.binding_id:
+            continue
         try:
             binding, account, connector = binding_rows(store, rule.binding_id, principal.space_id)
         except DevError:
@@ -83,8 +85,13 @@ def visible_tools(store, principal):
             key = (binding['id'], tool['name'])
             if (tool['name'] in rule.tools and key not in seen and discovered.get(tool['name']) == fingerprint(tool)
                     and within_fixed_consent(store, principal, binding['id'], tool)):
-                seen.add(key); visible.append((binding, tool))
+                seen.add(key)
+                visible.append((binding, tool, rule.loading))
     return visible
+
+
+def visible_tools(store, principal):
+    return [(binding, tool) for binding, tool, _ in visible_entries(store, principal)]
 
 
 def consent_grant(store, principal, grant_id, expected_profile_version):

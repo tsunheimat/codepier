@@ -61,8 +61,21 @@ def source_actions(policy, identifier):
     return {a for rule in policy.source_rules if identifier in rule.sources for a in rule.actions}
 
 
-def connector_tools(policy, identifier):
-    return {t for rule in policy.connector_rules if rule.binding_id == identifier for t in rule.tools}
+def connector_tools(policy, identifier, approved_tools=None):
+    explicit = {t for rule in policy.connector_rules if rule.binding_id == identifier for t in rule.tools}
+    if any(rule.all_connectors for rule in policy.connector_rules):
+        return set(approved_tools or ()) | explicit
+    return explicit
+
+
+def connector_loading(policy, identifier):
+    explicit = [rule.loading for rule in policy.connector_rules if rule.binding_id == identifier]
+    if explicit:
+        return 'always' if 'always' in explicit else 'on_demand'
+    wildcard = [rule.loading for rule in policy.connector_rules if rule.all_connectors]
+    if wildcard:
+        return 'always' if 'always' in wildcard else 'on_demand'
+    return 'always'
 
 
 def member_policy(store, user_id, space_id):
@@ -105,7 +118,17 @@ def intersect_policies(store, space_id, *policies):
     # Every policy must grant it; a narrow member/connection still narrows it.
     vps = ([VPSRule(all_vps=True)] if all(any(r.all_vps for r in p.vps_rules) for p in policies)
            else [VPSRule(vps=[i]) for i, a in actions('vps', vps_actions) if a])
-    connectors = [ConnectorRule(binding_id=i, tools=sorted(a)) for i, a in actions('connector', connector_tools) if a]
+    binding_tools = {}
+    if any(any(r.all_connectors for r in p.connector_rules) for p in policies):
+        for row in store.all('SELECT id, tools FROM gateway_bindings WHERE space_id=?', (space_id,)):
+            binding_tools[row['id']] = {t['name'] for t in json.loads(row['tools'])}
+    connectors = []
+    for i in ids['connector']:
+        approved = binding_tools.get(i)
+        shared = reduce(set.intersection, (connector_tools(p, i, approved) for p in policies))
+        if shared:
+            loading = 'on_demand' if any(connector_loading(p, i) == 'on_demand' for p in policies) else 'always'
+            connectors.append(ConnectorRule(binding_id=i, tools=sorted(shared), loading=loading))
     plugins = policies[0].plugin_rules
     for policy in policies[1:]:
         plugins = intersect_plugins(AccessPolicy.model_construct(plugin_rules=plugins), policy)
@@ -134,8 +157,8 @@ def connection_policy(store, grant):
     policies = [member_policy(store, grant['user_id'], grant['space_id']), _policy(profile)]
     if grant['consent_mode'] == 'fixed':
         snapshot = _policy({'policy': grant['resource_policy']})
-        if any(r.all_projects for r in snapshot.project_rules):
-            raise DevError('INVALID_TOKEN', 'A fixed connection cannot contain future-project selectors', 401)
+        if any(r.all_projects for r in snapshot.project_rules) or any(r.all_connectors for r in snapshot.connector_rules):
+            raise DevError('INVALID_TOKEN', 'A fixed connection cannot contain future-project or wildcard connector selectors', 401)
         policies.append(snapshot)
     return intersect_policies(store, grant['space_id'], *policies)
 
@@ -196,12 +219,14 @@ def validate_policy(store, space_id, policy):
         'device': {i for r in policy.device_rules for i in r.devices},
         'source': {i for r in policy.source_rules for i in r.sources},
         'vps': {i for r in policy.vps_rules for i in r.vps},
-        'connector': {r.binding_id for r in policy.connector_rules},
+        'connector': {r.binding_id for r in policy.connector_rules if not r.all_connectors and r.binding_id},
     }
     for kind, ids in selections.items():
         if not ids <= available[kind]:
             raise DevError('RESOURCE_OUTSIDE_WORKSPACE', 'The policy selects a '+kind+' resource not provided by this workspace', 403)
     for rule in policy.connector_rules:
+        if rule.all_connectors:
+            continue
         binding = store.one('SELECT tools FROM gateway_bindings WHERE id=? AND space_id=?', (rule.binding_id, space_id))
         if not set(rule.tools) <= {t['name'] for t in json.loads(binding['tools'])}:
             raise DevError('MCP_TOOL_NOT_APPROVED', 'Select only reviewed tools in this workspace binding', 403)

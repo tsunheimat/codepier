@@ -42,14 +42,25 @@ suffix; namespace aliases are unique within a Space and cannot be retargeted.
 ### Implemented
 
 - Multiple fixed HTTP MCP endpoints, private or explicitly shared backend accounts,
-  reviewed tool bindings, and explicit `(binding_id, tool name)` Role rules.
-- Manual backend bearer credentials, encrypted server-side. Blank credentials are
-  allowed for a deliberately unauthenticated endpoint; they are not inferred from
-  the frontend token.
-- Modern `2026-07-28` requests and legacy Streamable HTTP initialization, with JSON
-  and bounded SSE tool responses. Auto negotiation uses a read-only discovery
-  probe, never a mutating call. Authentication, rate-limit and server failures do
-  not cause protocol fallback/replay.
+  reviewed tool bindings, and explicit `(binding_id, tool name)` Profile rules
+  (plus optional `all_connectors: true` member ceiling for workspace administrators).
+- Structured backend credentials (`auth_type`: `'bearer' | 'api_key' | 'basic' | 'none'`),
+  custom API key header names (such as `X-Goog-Api-Key` for Google Stitch MCP), and
+  up to 16 encrypted static `extra_headers` (with strict blocklisting of `Host`,
+  `Cookie`, and MCP framing headers). Blank credentials are allowed for deliberately
+  unauthenticated endpoints; they are never inferred from the frontend token.
+- Always Loaded (`loading: 'always'`, default) and On-Demand (`loading: 'on_demand'`)
+  external MCP tool loading modes. On-Demand services stay hidden from `tools/list` to
+  save schema tokens and prevent unwanted proactive calls, exposing passive
+  `mcp_discover` / `mcp_call` brokers in `All Tools` mode (or `query(action="mcp")` /
+  `act(action="mcp")` in `Compact` 2-tool mode) while keeping full subprocess schema
+  validation and private call receipts.
+- Stateless HTTP (`2026-07-28`) and Streamable HTTP (`2024-11-05` through `2025-11-25`)
+  upstream protocols, with JSON and bounded SSE tool responses. `Auto-detect`
+  (`protocol: 'auto'`) caches the detected protocol (`stateless_http` vs
+  `streamable_http`) per connector to avoid redundant `server/discover` probes,
+  self-heals on protocol upgrades, reconnects once on expired read-only `discover`
+  sessions, and never replays a mutating `tools/call`.
 - Credential/grant-separated legacy sessions; limits on discovery, calls, responses
   and validation workers; current authorization before dispatch and result return.
 - Tool metadata review, cursor-based frontend pagination, optional idempotency keys,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 from hub.db_worker import database_endpoint
 
+import base64
 import json
 import re
 import sqlite3
@@ -20,12 +21,20 @@ from hub.gateway import catalog, network, policy
 from shared.util import DevError
 
 ID = r'^[A-Za-z0-9_-]{1,100}$'
+HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")
+RESERVED_HEADERS = frozenset({
+    'host', 'content-length', 'content-type', 'transfer-encoding', 'connection',
+    'keep-alive', 'upgrade', 'te', 'trailer', 'proxy-authorization', 'proxy-authenticate',
+    'cookie', 'set-cookie', 'origin', 'accept', 'accept-encoding',
+    'mcp-protocol-version', 'mcp-session-id', 'mcp-method', 'mcp-name',
+})
+SECRET_ENVELOPE_KEY = '__cp_gw_auth__'
 
 
 class ConnectorCreate(AccessModel):
     label: str = Field(min_length=1, max_length=80)
     endpoint: str = Field(min_length=1, max_length=2048)
-    protocol: Literal['auto', 'modern', 'legacy'] = 'auto'
+    protocol: Literal['auto', 'streamable_http', 'stateless_http'] = 'auto'
     networks: list[str] = Field(default_factory=list, max_length=16)
     allow_http: bool = False
 
@@ -39,6 +48,9 @@ class AccountCreate(AccessModel):
     connector_id: str = Field(pattern=ID)
     label: str = Field(min_length=1, max_length=80)
     token: SecretStr = SecretStr('')
+    auth_type: Literal['bearer', 'api_key', 'basic', 'none'] = 'bearer'
+    auth_header: str = Field(default='Authorization', min_length=1, max_length=128)
+    extra_headers: dict[str, SecretStr] = Field(default_factory=dict, max_length=16)
     sharing: Literal['private', 'space'] = 'private'
 
 
@@ -46,6 +58,9 @@ class AccountUpdate(AccessModel):
     expected_version: int = Field(ge=1)
     enabled: bool
     token: SecretStr | None = None
+    auth_type: Literal['bearer', 'api_key', 'basic', 'none'] | None = None
+    auth_header: str | None = Field(default=None, min_length=1, max_length=128)
+    extra_headers: dict[str, SecretStr] | None = Field(default=None, max_length=16)
 
 
 class Publish(AccessModel):
@@ -69,10 +84,94 @@ class Consent(AccessModel):
 
 
 def token_value(value):
-    value = value.get_secret_value()
-    if len(value) > 8192 or any(not 33 <= ord(char) <= 126 for char in value):
+    raw = value.get_secret_value() if isinstance(value, SecretStr) else value
+    if not isinstance(raw, str) or len(raw) > 8192 or any(not 33 <= ord(char) <= 126 for char in raw):
         raise DevError('GATEWAY_TOKEN_INVALID', 'Bearer 凭据必须是不含空白的 ASCII 字符，最多 8192 字符')
-    return value
+    return raw
+
+
+def validate_header_name(name: str, *, allow_authorization: bool = False) -> str:
+    if not isinstance(name, str) or not HEADER_NAME.fullmatch(name):
+        raise DevError('GATEWAY_HEADER_INVALID', 'HTTP 标头名称格式无效')
+    lower = name.lower()
+    if lower in RESERVED_HEADERS or (lower == 'authorization' and not allow_authorization):
+        raise DevError('GATEWAY_HEADER_INVALID', '不允许覆盖受保护的 HTTP 或 MCP 协议控制标头')
+    return name
+
+
+def validate_header_value(raw: str, *, max_len: int = 8192) -> str:
+    if (not isinstance(raw, str) or not raw or len(raw) > max_len or raw != raw.strip()
+            or any(c != '\t' and not 32 <= ord(c) <= 126 for c in raw)):
+        raise DevError('GATEWAY_TOKEN_INVALID', '认证凭据与标头值必须是非空、无首尾空白与控制字符的 ASCII 字符')
+    return raw
+
+
+def decode_account_secret(raw_decrypted: str) -> tuple[str, dict[str, str]]:
+    if isinstance(raw_decrypted, str) and raw_decrypted.startswith('{"' + SECRET_ENVELOPE_KEY + '":'):
+        parsed = json.loads(raw_decrypted)
+        if isinstance(parsed, dict):
+            return str(parsed.get('token') or ''), dict(parsed.get('headers') or {})
+    return str(raw_decrypted or ''), {}
+
+
+def normalize_account_credentials(auth_type: str, auth_header: str, raw_token: str, raw_extra) -> tuple[str, str, str, list[str]]:
+    if auth_type == 'bearer':
+        norm_header = 'Authorization'
+        tok = token_value(raw_token)
+    elif auth_type == 'api_key':
+        norm_header = validate_header_name(auth_header, allow_authorization=True)
+        tok = validate_header_value(raw_token, max_len=8192)
+    elif auth_type == 'basic':
+        norm_header = 'Authorization'
+        checked = validate_header_value(raw_token, max_len=8192)
+        if ':' in checked:
+            tok = base64.b64encode(checked.encode('utf-8')).decode('ascii')
+        else:
+            try:
+                base64.b64decode(checked, validate=True)
+            except (ValueError, TypeError) as exc:
+                raise DevError('GATEWAY_TOKEN_INVALID', 'Basic 凭据必须是 user:password 或有效 Base64') from exc
+            tok = checked
+    elif auth_type == 'none':
+        norm_header = 'Authorization'
+        if raw_token:
+            raise DevError('GATEWAY_TOKEN_INVALID', '无认证模式不能同时提交主凭据 token')
+        tok = ''
+    else:
+        raise DevError('GATEWAY_TOKEN_INVALID', '不支持的认证类型')
+
+    if raw_extra is not None and (not isinstance(raw_extra, dict) or len(raw_extra) > 16):
+        raise DevError('GATEWAY_HEADER_INVALID', '附加 HTTP 标头最多支持 16 项')
+    primary_lower = norm_header.lower() if (auth_type != 'none' and tok) else ''
+    seen_lowers = {primary_lower} if primary_lower else set()
+    clean_extra: dict[str, str] = {}
+    for key, val in (raw_extra or {}).items():
+        val_str = val.get_secret_value() if isinstance(val, SecretStr) else val
+        clean_name = validate_header_name(key, allow_authorization=(primary_lower != 'authorization'))
+        lower = clean_name.lower()
+        if lower in seen_lowers:
+            raise DevError('GATEWAY_HEADER_INVALID', '附加 HTTP 标头名称重复或与主认证标头冲突')
+        seen_lowers.add(lower)
+        clean_extra[clean_name] = validate_header_value(val_str, max_len=4096)
+    if not clean_extra and not tok.startswith('{"' + SECRET_ENVELOPE_KEY + '":'):
+        encoded_secret = tok
+    else:
+        encoded_secret = catalog.encoded({SECRET_ENVELOPE_KEY: 1, 'token': tok, 'headers': clean_extra})
+    return auth_type, norm_header, encoded_secret, sorted(clean_extra.keys())
+
+
+def account_request_headers(account: dict, raw_decrypted: str) -> dict[str, str]:
+    tok, extra = decode_account_secret(raw_decrypted)
+    headers = dict(extra)
+    auth_type = account.get('auth_type') or 'bearer'
+    auth_header = account.get('auth_header') or 'Authorization'
+    if auth_type == 'bearer' and tok:
+        headers['Authorization'] = 'Bearer ' + tok
+    elif auth_type == 'api_key' and tok:
+        headers[auth_header] = tok
+    elif auth_type == 'basic' and tok:
+        headers['Authorization'] = 'Basic ' + tok
+    return headers
 
 
 def managed_account(store, principal, identifier):
@@ -83,7 +182,10 @@ def managed_account(store, principal, identifier):
 
 
 def public_account(row):
-    return {key: row[key] for key in ('id', 'connector_id', 'label', 'sharing', 'owner_user_id', 'enabled', 'version', 'catalog_hash')}
+    return ({key: row[key] for key in ('id', 'connector_id', 'label', 'sharing', 'owner_user_id', 'enabled', 'version', 'catalog_hash')}
+            | {'auth_type': row.get('auth_type') or 'bearer',
+               'auth_header': row.get('auth_header') or 'Authorization',
+               'extra_header_names': json.loads(row.get('extra_header_names') or '[]')})
 
 
 def public_binding(row):
@@ -131,6 +233,23 @@ def make_router(auth, runtime):
         accounts = [r for r in store.all('SELECT * FROM gateway_accounts WHERE space_id=? ORDER BY created,id', (principal.space_id,)) if policy.accessible(r, principal)]
         allowed = {r['id'] for r in accounts}
         bindings = [public_binding(r) for r in store.all('SELECT * FROM gateway_bindings WHERE space_id=? ORDER BY alias,id', (principal.space_id,)) if r['account_id'] in allowed]
+        by_binding: dict[str, list[dict]] = {}
+        for prow in store.all('SELECT id,label,enabled,policy FROM access_profiles WHERE space_id=? ORDER BY label_key,id', (principal.space_id,)):
+            try:
+                rules = json.loads(prow['policy']).get('connector_rules', [])
+            except (ValueError, TypeError, AttributeError):
+                rules = []
+            for rule in rules:
+                if isinstance(rule, dict) and rule.get('binding_id') and isinstance(rule.get('tools'), list) and rule['tools']:
+                    by_binding.setdefault(rule['binding_id'], []).append({
+                        'profile_id': prow['id'],
+                        'label': prow['label'],
+                        'enabled': bool(prow['enabled']),
+                        'loading': 'on_demand' if rule.get('loading') == 'on_demand' else 'always',
+                        'tool_count': len(rule['tools']),
+                    })
+        for item in bindings:
+            item['profiles'] = by_binding.get(item['id'], [])
         grants = store.all("""SELECT g.id,g.label,g.profile_id,g.consent_mode,g.resource_policy,p.version AS profile_version,c.consent_version
             FROM grants g JOIN access_profiles p ON p.id=g.profile_id AND p.space_id=g.space_id
             LEFT JOIN gateway_consents c ON c.grant_id=g.id
@@ -192,13 +311,15 @@ def make_router(auth, runtime):
         connector=owned_resource(store,replace(principal,space_id=None),'gateway_connectors',body.connector_id)
         if not connector['enabled']:
             raise DevError('GATEWAY_CONNECTOR_NOT_FOUND', '找不到可用的 MCP 连接', 404)
-        secret = store.encrypt(token_value(body.token))
+        norm_type, norm_header, plain_secret, extra_names = normalize_account_credentials(
+            body.auth_type, body.auth_header, body.token.get_secret_value(), body.extra_headers)
+        secret = store.encrypt(plain_secret)
         identifier = 'gwa_' + uuid.uuid4().hex
         with store.transaction():
             limit(store, 'gateway_accounts', principal.space_id, 128)
-            store.db.execute('''INSERT INTO gateway_accounts(id,connector_id,space_id,owner_user_id,label,sharing,secret,created)
-                VALUES(?,?,?,?,?,?,?,?)''', (identifier, body.connector_id, principal.space_id, principal.user_id, body.label, body.sharing, secret, time.time()))
-            store.audit(principal.actor, 'gateway.account_created', identifier, detail={'sharing': body.sharing}, commit=False)
+            store.db.execute('''INSERT INTO gateway_accounts(id,connector_id,space_id,owner_user_id,label,sharing,secret,auth_type,auth_header,extra_header_names,created)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)''', (identifier, body.connector_id, principal.space_id, principal.user_id, body.label, body.sharing, secret, norm_type, norm_header, json.dumps(extra_names), time.time()))
+            store.audit(principal.actor, 'gateway.account_created', identifier, detail={'sharing': body.sharing, 'auth_type': norm_type}, commit=False)
         return public_account(store.one('SELECT * FROM gateway_accounts WHERE id=?', (identifier,)))
 
     @router.patch('/api/spaces/{space_id}/mcp-gateway/accounts/{identifier}')
@@ -209,11 +330,30 @@ def make_router(auth, runtime):
             row = managed_account(store, principal, identifier)
             if row['version'] != body.expected_version:
                 raise DevError('GATEWAY_CONFIG_CHANGED', '帐户已被修改', 409)
-            secret = store.encrypt(token_value(body.token)) if body.token is not None else row['secret']
-            store.db.execute('UPDATE gateway_accounts SET enabled=?,secret=?,version=version+1 WHERE id=?', (int(body.enabled), secret, identifier))
-            if body.token is not None:
+            rotating = any(x is not None for x in (body.token, body.auth_type, body.auth_header, body.extra_headers))
+            if rotating:
+                old_tok, old_extra = decode_account_secret(store.decrypt(row['secret']))
+                next_type = body.auth_type if body.auth_type is not None else (row.get('auth_type') or 'bearer')
+                next_header = body.auth_header if body.auth_header is not None else (row.get('auth_header') or 'Authorization')
+                if next_type == 'none' and body.token is None:
+                    next_tok = ''
+                else:
+                    next_tok = body.token.get_secret_value() if body.token is not None else old_tok
+                next_extra = body.extra_headers if body.extra_headers is not None else old_extra
+                norm_type, norm_header, plain_secret, extra_names = normalize_account_credentials(
+                    next_type, next_header, next_tok, next_extra)
+                secret = store.encrypt(plain_secret)
+                extra_names_json = json.dumps(extra_names)
+            else:
+                secret = row['secret']
+                norm_type = row.get('auth_type') or 'bearer'
+                norm_header = row.get('auth_header') or 'Authorization'
+                extra_names_json = row.get('extra_header_names') or '[]'
+            store.db.execute('UPDATE gateway_accounts SET enabled=?,secret=?,auth_type=?,auth_header=?,extra_header_names=?,version=version+1 WHERE id=?',
+                             (int(body.enabled), secret, norm_type, norm_header, extra_names_json, identifier))
+            if rotating:
                 store.db.execute("UPDATE gateway_accounts SET catalog='[]',catalog_hash='' WHERE id=?", (identifier,))
-            store.audit(principal.actor, 'gateway.account_changed', identifier, detail={'enabled': body.enabled, 'credential_rotated': body.token is not None}, commit=False)
+            store.audit(principal.actor, 'gateway.account_changed', identifier, detail={'enabled': body.enabled, 'credential_rotated': rotating, 'auth_type': norm_type}, commit=False)
         return public_account(store.one('SELECT * FROM gateway_accounts WHERE id=?', (identifier,)))
 
     @router.post('/api/spaces/{space_id}/mcp-gateway/accounts/{identifier}/discover')

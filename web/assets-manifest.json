@@ -111,12 +111,12 @@
       "bytes": 82054
     },
     "mcp-gateway.css": {
-      "sha256": "7836668107f99f817b0b4391a604638760cc80292510ee3104cb6ac688a85b83",
-      "bytes": 2254
+      "sha256": "76ec6b2661488acf89f3504263c9aa234e5feb7acd4ca74a0ed0a742b0fc0990",
+      "bytes": 2849
     },
     "mcp-gateway.js": {
-      "sha256": "10f060aa2b821cb855b84b8f1ed869c5ef4404d66a6d6b145f6c99431801868f",
-      "bytes": 22610
+      "sha256": "8e7029181e50280caf3d488d60337f65fc40e6caeb776ae9f65daee6dd390716",
+      "bytes": 31205
     },
     "native-hash.js": {
       "sha256": "6f324844279a6dff5f75fda7b284b05319a70a3142f95d253a5e91dae9ddfbb3",
@@ -159,12 +159,12 @@
       "bytes": 6635
     },
     "spaces.css": {
-      "sha256": "b4bfbd2fc6bbd31c73a1eec50a9669cbb1db81e536939054be179018922a92bc",
-      "bytes": 4992
+      "sha256": "f909acae3387027a6ed19f96e0ba8743faa3035b634471f3ba9b88423c7036ce",
+      "bytes": 6912
     },
     "spaces.js": {
-      "sha256": "e480067a875f03a360b60412546a762ac8bf9f34818c1a61209960c17f8701bc",
-      "bytes": 119027
+      "sha256": "5e662b2d0a223dd3d4fce4c03adc3349e1821dde1d6564ee2bbfe2042994c6ee",
+      "bytes": 134985
     },
     "styles.css": {
       "sha256": "0f509e15056bc28b2e3af7652d94c53d6f51635bcb9f0a0bdc288e3a486805f4",

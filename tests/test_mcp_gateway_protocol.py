@@ -4,6 +4,12 @@ import json
 import pytest
 import httpx
 
+from hub.gateway.registry import (
+    SECRET_ENVELOPE_KEY,
+    account_request_headers,
+    decode_account_secret,
+    normalize_account_credentials,
+)
 from hub.gateway.remote import Session, BackendError, RemotePool
 from hub.gateway.service import result_value
 from hub.gateway.validation import Validator
@@ -112,3 +118,143 @@ async def test_cancelled_schema_worker_is_reaped_and_capacity_recovers(monkeypat
         await task
     assert validator.active == 0
     assert len(workers) == 1 and workers[0].returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_structured_auth_headers_and_reserved_header_guardrails():
+    # Plain bearer without extra_headers preserves raw string format for keyring compatibility.
+    auth_type, header, plain, names = normalize_account_credentials('bearer', 'Authorization', 'plain-tok', {})
+    assert (auth_type, header, plain, names) == ('bearer', 'Authorization', 'plain-tok', [])
+    assert decode_account_secret(plain) == ('plain-tok', {})
+
+    # Custom API key + extra_headers uses encrypted envelope and never leaks Authorization.
+    auth_type, header, env_secret, names = normalize_account_credentials(
+        'api_key', 'X-Goog-Api-Key', 'stitch-secret-123', {'X-Goog-User-Project': 'proj-alpha'}
+    )
+    assert auth_type == 'api_key' and header == 'X-Goog-Api-Key'
+    assert names == ['X-Goog-User-Project']
+    assert env_secret.startswith('{"' + SECRET_ENVELOPE_KEY + '":')
+    built = account_request_headers({'auth_type': auth_type, 'auth_header': header}, env_secret)
+    assert built == {'X-Goog-Api-Key': 'stitch-secret-123', 'X-Goog-User-Project': 'proj-alpha'}
+
+    # Basic auth auto-encodes user:password; none mode supports extra headers only.
+    _, _, basic_sec, _ = normalize_account_credentials('basic', 'Authorization', 'dev:secret', {})
+    assert account_request_headers({'auth_type': 'basic', 'auth_header': 'Authorization'}, basic_sec) == {
+        'Authorization': 'Basic ZGV2OnNlY3JldA=='
+    }
+    _, _, none_sec, _ = normalize_account_credentials('none', 'Authorization', '', {'X-Tenant': 't1'})
+    assert account_request_headers({'auth_type': 'none', 'auth_header': 'Authorization'}, none_sec) == {
+        'X-Tenant': 't1'
+    }
+    with pytest.raises(DevError):
+        normalize_account_credentials('none', 'Authorization', 'unexpected-token', {})
+
+    for bad_header in ('Host', 'Cookie', 'Mcp-Session-Id', 'MCP-Protocol-Version', 'Content-Length', 'Bad Header'):
+        with pytest.raises(DevError):
+            normalize_account_credentials('api_key', bad_header, 'secret', {})
+        with pytest.raises(DevError):
+            normalize_account_credentials('bearer', 'Authorization', 'secret', {bad_header: 'v'})
+    with pytest.raises(DevError):
+        normalize_account_credentials('api_key', 'X-Goog-Api-Key', 'secret', {'x-goog-api-key': 'dup'})
+    with pytest.raises(DevError):
+        normalize_account_credentials('api_key', 'X-Goog-Api-Key', 'bad\r\nvalue', {})
+
+    seen_headers = []
+    backend = Backend(modern=False)
+    async def handle(request):
+        seen_headers.append(dict(request.headers))
+        return await backend.handle(request)
+    session = Session(CONFIG, env_secret, resolver=public_dns, transport=httpx.MockTransport(handle), auth_headers=built)
+    try:
+        await session.tools()
+        assert seen_headers[-1]['x-goog-api-key'] == 'stitch-secret-123'
+        assert seen_headers[-1]['x-goog-user-project'] == 'proj-alpha'
+        assert 'authorization' not in seen_headers[-1]
+        assert seen_headers[-1]['host'] == 'mcp.example'
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_protocol_caches_streamable_http_hint_and_accepts_2024_11_05_with_self_healing():
+    methods = []
+    allow_stateless = False
+
+    async def handle(request):
+        body = json.loads(request.content)
+        method = body['method']
+        methods.append(method)
+        rid = body.get('id')
+        if method == 'server/discover':
+            if not allow_stateless:
+                return httpx.Response(404, json={'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'not found'}}, request=request)
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': rid, 'result': {
+                'resultType': 'complete', 'supportedVersions': ['2026-07-28'], 'capabilities': {'tools': {}}
+            }}, request=request)
+        if method == 'initialize':
+            if allow_stateless:
+                return httpx.Response(400, json={'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'stateless only'}}, request=request)
+            return httpx.Response(200, headers={'Mcp-Session-Id': 'streamable-2024'}, json={'jsonrpc': '2.0', 'id': rid, 'result': {
+                'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'stitch-like', 'version': '1'}, 'capabilities': {'tools': {}}
+            }}, request=request)
+        if method == 'notifications/initialized':
+            return httpx.Response(202, request=request)
+        if method == 'tools/list':
+            res = {'tools': TOOLS}
+            if allow_stateless:
+                res['resultType'] = 'complete'
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': rid, 'result': res}, request=request)
+        raise AssertionError(method)
+
+    connector_cfg = {'id': 'gwc_stitch', 'version': 1, **CONFIG}
+    pool = RemotePool(resolver=public_dns, transport=httpx.MockTransport(handle))
+    try:
+        s1 = await pool.get(('grant-1',), connector_cfg, '')
+        await s1.tools()
+        await pool.release(('grant-1',))
+        assert s1.version == '2024-11-05'
+        assert pool.protocol_hints[('gwc_stitch', 1)] == 'streamable_http'
+        assert methods == ['server/discover', 'initialize', 'notifications/initialized', 'tools/list']
+
+        # Second independent session reuses cached 'streamable_http' hint without a failing server/discover round-trip.
+        methods.clear()
+        s2 = await pool.get(('grant-2',), connector_cfg, '')
+        await s2.tools()
+        await pool.release(('grant-2',))
+        assert methods == ['initialize', 'notifications/initialized', 'tools/list']
+
+        # Self-healing fallback when upstream upgrades to stateless 2026-07-28 only.
+        allow_stateless = True
+        methods.clear()
+        s3 = await pool.get(('grant-3',), connector_cfg, '')
+        await s3.tools()
+        await pool.release(('grant-3',))
+        assert methods == ['initialize', 'server/discover', 'tools/list']
+        assert pool.protocol_hints[('gwc_stitch', 1)] == 'stateless_http'
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_expired_streamable_session_reconnects_for_readonly_tools_discovery_only():
+    backend = Backend(modern=False)
+    expire_next_list = False
+
+    async def handle(request):
+        nonlocal expire_next_list
+        body = json.loads(request.content)
+        if body['method'] == 'tools/list' and expire_next_list:
+            expire_next_list = False
+            return httpx.Response(404, request=request)
+        return await backend.handle(request)
+
+    session = Session({**CONFIG, 'protocol': 'streamable_http'}, '', resolver=public_dns, transport=httpx.MockTransport(handle))
+    try:
+        first = await session.tools()
+        assert len(first) == 2 and session.session_id == 'sid-1'
+        expire_next_list = True
+        second = await session.tools()
+        assert len(second) == 2 and session.session_id == 'sid-2'
+        assert backend.initializations == 2
+    finally:
+        await session.close()

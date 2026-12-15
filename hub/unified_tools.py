@@ -58,6 +58,7 @@ _EXAMPLES: dict[tuple[str, str, str], dict[str, Any]] = {
         "args": {"wait_seconds": 5, "after_output_seq": 1},
     },
     ("query", "vps", "list"): {"action": "vps"},
+    ("query", "mcp", "inspect"): {"action": "mcp", "args": {"alias": "service"}},
     ("act", "baseline", "open"): {
         "action": "baseline",
         "project": _PROJECT,
@@ -123,6 +124,11 @@ _EXAMPLES: dict[tuple[str, str, str], dict[str, Any]] = {
         "args": {"action": "definition", "line": 1, "column": 1},
         "idempotency_key": _KEY,
     },
+    ("act", "mcp", "call"): {
+        "action": "mcp",
+        "args": {"alias": "service", "tool": "tool_name", "arguments": {}},
+        "idempotency_key": _KEY,
+    },
 }
 
 _GUIDES: dict[tuple[str, str], str] = {
@@ -138,6 +144,10 @@ _GUIDES: dict[tuple[str, str], str] = {
         "Use args.after_output_seq while running and args.output_offset for exact character-range continuation."
     ),
     ("query", "vps"): "List saved Runner-owned OpenSSH VPS targets visible to this workspace connection.",
+    ("query", "mcp"): (
+        "Inspect on-demand external MCP namespaces and tool schemas (pass args.alias to inspect tools in a namespace). "
+        "Do NOT call proactively; invoke ONLY when the user explicitly requests that external MCP service."
+    ),
     ("act", "exec"): (
         "Run one-shot execution: supply command for shell (or whole-VPS SSH with target='vps:<id>'), "
         "args={action:'git', argv:['git',...]} for Git. For tests use args={action:'test', task:'unit'} "
@@ -153,6 +163,7 @@ _GUIDES: dict[tuple[str, str], str] = {
     ("act", "cancel"): "Request cooperative cancellation for operation IDs (ids=[...]) or incremental searches (view='search').",
     ("act", "rch_job"): "Observe, recover, or cancel an original RCH test job (args.original_operation_id) without replaying the test.",
     ("act", "lsp"): "Run a language-server query (args.action: definition, references, hover, symbols) on an execution-authorized project.",
+    ("act", "mcp"): "Invoke an authorized on-demand external MCP tool via args={alias, tool, arguments} after inspecting its schema with query(action='mcp').",
 }
 
 
@@ -173,13 +184,13 @@ def strip_schema_prose(node: Any) -> Any:
     return out
 
 
-def apply_schema_mode(definitions: list[dict[str, Any]], schemas: str = "full") -> list[dict[str, Any]]:
-    if schemas == "full":
+def apply_schema_mode(definitions: list[dict[str, Any]], tool_descriptions: str = "full") -> list[dict[str, Any]]:
+    if tool_descriptions == "full":
         return definitions
     slimmed = []
     for item in definitions:
         entry = copy.deepcopy(item)
-        if schemas in {"lean", "none"}:
+        if tool_descriptions == "short":
             if entry["name"] != "get_profile":
                 entry.pop("outputSchema", None)
             entry["inputSchema"] = strip_schema_prose(entry["inputSchema"])
@@ -190,7 +201,19 @@ def apply_schema_mode(definitions: list[dict[str, Any]], schemas: str = "full") 
 
 
 @iam.read_decision
-def connection_capabilities(store, principal) -> dict[str, bool]:
+def on_demand_mcp_aliases(store, principal, *, gateway_enabled: bool | None = None) -> list[str]:
+    import os
+    from hub.gateway.policy import visible_entries
+
+    enabled = (os.getenv("CODEPIER_MCP_GATEWAY", "1") == "1") if gateway_enabled is None else gateway_enabled
+    if not enabled:
+        return []
+    entries = visible_entries(store, principal)
+    return sorted({binding["alias"] for binding, _, loading in entries if loading == "on_demand"})
+
+
+@iam.read_decision
+def connection_capabilities(store, principal, *, gateway_enabled: bool | None = None) -> dict[str, bool]:
     from hub.permissions import principal_policy
 
     principal = refresh_principal(store, principal)
@@ -210,6 +233,7 @@ def connection_capabilities(store, principal) -> dict[str, bool]:
     has_computer = ("computer" in scopes) or any(
         "computer" in r.actions for r in policy.project_rules
     )
+    has_on_demand_mcp = bool(on_demand_mcp_aliases(store, principal, gateway_enabled=gateway_enabled))
     return {
         "read": "read" in scopes,
         "project_read": has_project_read,
@@ -220,21 +244,24 @@ def connection_capabilities(store, principal) -> dict[str, bool]:
         "sources": has_sources,
         "project_create": has_project_create,
         "computer": has_computer,
+        "on_demand_mcp": has_on_demand_mcp,
     }
 
 
-def visible_directory(store=None, principal=None) -> dict[str, dict[str, list[str]]]:
+def visible_directory(store=None, principal=None, *, gateway_enabled: bool | None = None) -> dict[str, dict[str, list[str]]]:
     if store is None or principal is None:
         return {
-            tool: {act: list(views) for act, views in acts.items()}
+            tool: {act: list(views) for act, views in acts.items() if act != "mcp"}
             for tool, acts in UNIFIED_ACTIONS.items()
         }
-    caps = connection_capabilities(store, principal)
+    caps = connection_capabilities(store, principal, gateway_enabled=gateway_enabled)
     visible: dict[str, dict[str, list[str]]] = {"query": {}, "act": {}}
     if not caps["read"]:
         return visible
 
     for act, views in UNIFIED_ACTIONS["query"].items():
+        if act == "mcp" and not caps["on_demand_mcp"]:
+            continue
         if act == "execution_options" and not caps["project_execute"]:
             continue
         if act == "sources" and not caps["sources"]:
@@ -282,6 +309,8 @@ def visible_directory(store=None, principal=None) -> dict[str, dict[str, list[st
             continue
         if act == "gui" and not caps["computer"]:
             continue
+        if act == "mcp" and not caps["on_demand_mcp"]:
+            continue
         visible["act"][act] = list(views)
 
     return visible
@@ -289,21 +318,29 @@ def visible_directory(store=None, principal=None) -> dict[str, dict[str, list[st
 
 def catalog_definitions(
     base_native: list[dict[str, Any]],
-    catalog: str = "default",
+    builtin_tools: str = "all",
     *,
     store=None,
     principal=None,
+    gateway_enabled: bool | None = None,
 ) -> list[dict[str, Any]]:
-    if catalog not in {"unified", "compact"}:
+    if builtin_tools != "compact":
         return base_native
-    visible = visible_directory(store, principal)
-    unified = compact_unified_definitions(WORKSPACE_SCOPE, visible=visible)
+    visible = visible_directory(store, principal, gateway_enabled=gateway_enabled)
+    on_demand_aliases = (
+        on_demand_mcp_aliases(store, principal, gateway_enabled=gateway_enabled)
+        if (store is not None and principal is not None)
+        else None
+    )
+    unified = compact_unified_definitions(
+        WORKSPACE_SCOPE, visible=visible, on_demand_mcp_aliases=on_demand_aliases
+    )
     profile_tools = [copy.deepcopy(t) for t in base_native if t["name"] == "get_profile"]
     return [*unified, *profile_tools]
 
 
-def unified_instructions(store, principal) -> str:
-    visible = visible_directory(store, principal)
+def unified_instructions(store, principal, *, gateway_enabled: bool | None = None) -> str:
+    visible = visible_directory(store, principal, gateway_enabled=gateway_enabled)
     q_acts = visible["query"]
     a_acts = visible["act"]
     parts = [
@@ -345,6 +382,11 @@ def unified_instructions(store, principal) -> str:
             "Observe durable operation_id receipts with query(action='job', ids=[...]) (pass args.output_offset for log pagination); "
             + ("cancel with act(action='cancel', ids=[...]); " if "cancel" in a_acts else "")
             + "never replay an uncertain mutation with a new idempotency_key."
+        )
+    if "mcp" in q_acts:
+        aliases = ", ".join(on_demand_mcp_aliases(store, principal, gateway_enabled=gateway_enabled))
+        parts.append(
+            f"On-demand external MCP namespaces ({aliases}) are available via query(action='mcp', args={{alias}}) and act(action='mcp', args={{alias, tool, arguments}}); invoke ONLY when explicitly requested by the user."
         )
     parts.append("Use query(action='help', args={tool, action, view, detail}) for parameters and schemas.")
     return " ".join(parts)
@@ -551,7 +593,13 @@ def unified_help(store, principal, help_for: dict[str, Any]) -> dict[str, Any]:
     from shared.core_contracts import CORE_ACTIONS
     from shared.unified_contracts import _LEAF_TOOLS
 
-    visible = visible_directory(store, principal)
+    if store is None or principal is None:
+        visible = {
+            tool: {act: list(views) for act, views in acts.items()}
+            for tool, acts in UNIFIED_ACTIONS.items()
+        }
+    else:
+        visible = visible_directory(store, principal)
     req_tool = help_for.get("tool", "")
     req_action = help_for.get("action", "")
     req_view = help_for.get("view", "")
@@ -642,6 +690,49 @@ def unified_help(store, principal, help_for: dict[str, Any]) -> dict[str, Any]:
             if top_req:
                 entry["requiredTopLevel"] = top_req
             entry["inputSchema"] = input_schema
+            entry["argsSchema"] = args_schema
+        elif detail == "schema" and target_tool in {"mcp_discover", "mcp_call"}:
+            from hub.gateway.catalog import call_definition, discover_definition
+
+            aliases = (
+                on_demand_mcp_aliases(store, principal)
+                if (store is not None and principal is not None)
+                else []
+            )
+            entry["authorizedAliases"] = aliases
+            raw_def = (
+                discover_definition(aliases or ["mcp"])
+                if target_tool == "mcp_discover"
+                else call_definition(aliases or ["mcp"])
+            )
+            args_schema = copy.deepcopy(raw_def["inputSchema"])
+            if target_tool == "mcp_call":
+                top_key = args_schema["properties"].pop("idempotency_key", None)
+                entry["topLevelFields"] = ["idempotency_key"]
+                entry["inputSchema"] = {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["action", "args"],
+                    "properties": {
+                        "action": {"type": "string", "const": req_action},
+                        "view": {"type": "string", "const": v},
+                        "idempotency_key": top_key
+                        or {"type": "string", "minLength": 8, "maxLength": 128},
+                        "args": args_schema,
+                    },
+                }
+            else:
+                entry["topLevelFields"] = []
+                entry["inputSchema"] = {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["action"],
+                    "properties": {
+                        "action": {"type": "string", "const": req_action},
+                        "view": {"type": "string", "const": v},
+                        "args": args_schema,
+                    },
+                }
             entry["argsSchema"] = args_schema
         views_out[v] = entry
 

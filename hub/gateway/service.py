@@ -14,6 +14,7 @@ from hub.gateway.validation import Validator
 
 from hub.gateway import catalog, policy
 from hub.gateway.remote import RemotePool
+from shared.mcp_protocol import MODERN
 from shared.util import DevError, valid_json_value
 
 
@@ -83,37 +84,110 @@ class Gateway:
     async def close(self):
         await self.pool.close()
 
-    def tools(self, principal):
+    def tools(self, principal, *, builtin_tools='all'):
         if not self.enabled:
             return []
-        result = [catalog.definition(binding['alias'], tool) for binding, tool in policy.visible_tools(self.store, principal)]
+        entries = policy.visible_entries(self.store, principal)
+        result = [catalog.definition(binding['alias'], tool) for binding, tool, loading in entries if loading != 'on_demand']
+        on_demand_aliases = sorted({binding['alias'] for binding, _, loading in entries if loading == 'on_demand'})
         result.extend(self.plugins.tools(principal))
+        if on_demand_aliases and builtin_tools != 'compact':
+            result.append(catalog.discover_definition(on_demand_aliases))
+            result.append(catalog.call_definition(on_demand_aliases))
         try:
             policy.grant_context(self.store, principal)
         except DevError:
             return result
         return result + [catalog.status_definition()]
 
-    def list_tools(self, principal, native, cursor=None):
-        return catalog.page(native + self.tools(principal), cursor,
+    def list_tools(self, principal, native, cursor=None, *, builtin_tools='all'):
+        return catalog.page(native + self.tools(principal, builtin_tools=builtin_tools), cursor,
                             [principal.space_id, principal.user_id, principal.grant_id, principal.profile_id], self.secret)
 
     def context(self, principal):
         groups = {}
         if self.enabled:
-            for binding, tool in policy.visible_tools(self.store, principal):
-                item = groups.setdefault(binding['id'], {'binding_id': binding['id'], 'alias': binding['alias'], 'tools': []})
+            for binding, tool, loading in policy.visible_entries(self.store, principal):
+                item = groups.setdefault(binding['id'], {'binding_id': binding['id'], 'alias': binding['alias'], 'loading': loading, 'tools': []})
                 item['tools'].append(catalog.public_name(binding['alias'], tool['name']))
         return {'enabled': self.enabled, 'bindings': list(groups.values()),
                 'authorization': 'resource policy + explicit gateway consent', 'resource_isolation': 'backend account and reviewed tool; no generic project sandbox'}
 
-    def resolve(self, principal, name):
+    def can_resolve(self, principal, name: str) -> bool:
+        if not self.enabled:
+            return False
+        if name.startswith('ext.'):
+            return any(t['name'] == name for t in self.plugins.tools(principal))
+        try:
+            policy.grant_context(self.store, principal)
+        except DevError:
+            return False
+        if name == catalog.STATUS_TOOL:
+            return True
+        entries = policy.visible_entries(self.store, principal)
+        if name in {catalog.DISCOVER_TOOL, catalog.CALL_TOOL}:
+            return bool(entries)
+        return any(catalog.public_name(binding['alias'], tool['name']) == name for binding, tool, _ in entries)
+
+    def resolve(self, principal, name, *, exact_target=None):
         self.require_enabled()
         policy.grant_context(self.store, principal)
         for binding, tool in policy.visible_tools(self.store, principal):
-            if catalog.public_name(binding['alias'], tool['name']) == name:
+            if exact_target is not None:
+                if (binding['alias'], tool['name']) == exact_target:
+                    return policy.require_tool(self.store, principal, binding['id'], tool['name'])
+            elif catalog.public_name(binding['alias'], tool['name']) == name:
                 return policy.require_tool(self.store, principal, binding['id'], tool['name'])
         raise DevError('GATEWAY_TOOL_NOT_FOUND', '工具不存在或不在此凭据的授权范围', 404)
+
+    def inspect_tools(self, principal, arguments):
+        self.require_enabled()
+        entries = policy.visible_entries(self.store, principal)
+        on_demand_aliases = sorted({b['alias'] for b, _, loading in entries if loading == 'on_demand'})
+        all_aliases = sorted({b['alias'] for b, _, _ in entries})
+        catalog.validate_arguments(catalog.discover_definition(on_demand_aliases or all_aliases or ['mcp']), arguments)
+        policy.grant_context(self.store, principal)
+        grouped = {}
+        for binding, tool, loading in entries:
+            slot = grouped.setdefault(binding['alias'], {'loading': loading, 'tools': []})
+            slot['tools'].append(tool)
+        alias = (arguments.get('alias') or '').strip()
+        tool_filter = (arguments.get('tool') or '').strip()
+        if not alias:
+            if tool_filter:
+                raise DevError('GATEWAY_ARGUMENTS_INVALID', '指定 tool 时必须同时提供 alias')
+            return {
+                'namespaces': [
+                    {
+                        'alias': a,
+                        'loading': info['loading'],
+                        'tool_count': len(info['tools']),
+                        'tools': [t['name'] for t in info['tools']],
+                    }
+                    for a, info in sorted(grouped.items())
+                ]
+            }
+        if alias not in grouped:
+            raise DevError('GATEWAY_TOOL_NOT_FOUND', '命名空间不存在或不在此凭据的授权范围', 404)
+        selected = grouped[alias]['tools']
+        if tool_filter:
+            selected = [t for t in selected if t['name'] == tool_filter]
+            if not selected:
+                raise DevError('GATEWAY_TOOL_NOT_FOUND', '工具不存在或不在此凭据的授权范围', 404)
+        return {
+            'alias': alias,
+            'loading': grouped[alias]['loading'],
+            'tools': [
+                {
+                    'name': t['name'],
+                    'qualified_name': catalog.public_name(alias, t['name']),
+                    'description': t['description'],
+                    'inputSchema': t['inputSchema'],
+                    **({'outputSchema': t['outputSchema']} if 'outputSchema' in t else {}),
+                }
+                for t in selected
+            ],
+        }
 
     def _signature(self, plan):
         _, binding, account, connector, tool = plan
@@ -121,7 +195,7 @@ class Gateway:
                 connector['id'], connector['version'], catalog.fingerprint(tool))
 
     async def discover(self, principal, account_id, reauthenticate):
-        from hub.gateway.registry import managed_account
+        from hub.gateway.registry import account_request_headers, managed_account
         self.require_enabled()
         if self.discovery_inflight >= 4:
             raise DevError('GATEWAY_BUSY', '工具发现容量已满', 429)
@@ -138,9 +212,10 @@ class Gateway:
                 connector = self.store.one('SELECT * FROM gateway_connectors WHERE id=?', (account['connector_id'],))
                 if not connector or not connector['enabled'] or not account['enabled']:
                     raise DevError('GATEWAY_DISABLED', '帐户或连接已暂停', 409)
-                return account, connector, self.store.decrypt(account['secret'])
+                raw_secret = self.store.decrypt(account['secret'])
+                return account, connector, raw_secret, account_request_headers(account, raw_secret)
 
-        def finish(account, connector, tools):
+        def finish(account, connector, tools, negotiated):
             with self.store.transaction():
                 fresh = reauthenticate()
                 if (fresh.user_id, fresh.space_id) != (principal.user_id, principal.space_id):
@@ -152,16 +227,19 @@ class Gateway:
                     raise DevError('GATEWAY_CONFIG_CHANGED', '发现期间帐户或连接已修改；未覆盖目录', 409)
                 digest = catalog.fingerprint(tools)
                 self.store.db.execute('UPDATE gateway_accounts SET catalog=?,catalog_hash=? WHERE id=?', (catalog.encoded(tools), digest, account_id))
-                self.store.audit(fresh.actor, 'gateway.discovered', account_id, detail={'tool_count': len(tools)}, commit=False)
+                if negotiated in {'stateless_http', 'streamable_http'} and latest.get('negotiated_protocol') != negotiated:
+                    self.store.db.execute('UPDATE gateway_connectors SET negotiated_protocol=? WHERE id=?', (negotiated, connector['id']))
+                self.store.audit(fresh.actor, 'gateway.discovered', account_id, detail={'tool_count': len(tools), 'protocol': negotiated}, commit=False)
                 return {'tools': tools, 'catalog_hash': digest, 'published': False}
 
         try:
             async with asyncio.timeout(45):
-                account, connector, secret = await self.store.run(prepare)
+                account, connector, secret, auth_headers = await self.store.run(prepare)
                 key = ('discovery', principal.space_id, principal.user_id, account['id'], account['version'], connector['version'])
-                session = await self.pool.get(key, connector, secret)
+                session = await self.pool.get(key, connector, secret, auth_headers=auth_headers)
                 tools = await session.tools()
-                return await self.store.run(finish, account, connector, tools)
+                negotiated = 'stateless_http' if session.version == MODERN else 'streamable_http'
+                return await self.store.run(finish, account, connector, tools, negotiated)
         except TimeoutError as exc:
             raise DevError('GATEWAY_TIMEOUT', '发现工具超时；未变更已发布的目录', 504) from exc
         finally:
@@ -199,9 +277,33 @@ class Gateway:
         self.require_enabled()
         if name.startswith('ext.'):
             return await self.plugins.call(principal, name, arguments, reauthenticate, request_key)
+        if name == catalog.DISCOVER_TOOL:
+            def inspect_run():
+                value = self.inspect_tools(reauthenticate(), arguments)
+                return {'content': [{'type': 'text', 'text': catalog.encoded(value)}], 'structuredContent': value}
+            return await self.store.run(inspect_run)
+        if name == catalog.CALL_TOOL:
+            catalog.validate_arguments(catalog.call_definition(['mcp']), arguments)
+            target_alias = arguments['alias']
+            target_tool = arguments['tool']
+            call_args = arguments.get('arguments') if arguments.get('arguments') is not None else {}
+            if not isinstance(call_args, dict):
+                raise DevError('GATEWAY_ARGUMENTS_INVALID', 'arguments 必须是 JSON object')
+            arg_key = arguments.get('idempotency_key')
+            if arg_key is not None and request_key is not None and arg_key != request_key:
+                raise DevError('GATEWAY_IDEMPOTENCY_INVALID', '工具参数与 _meta 中的幂等键不一致')
+            effective_key = arg_key if arg_key is not None else request_key
+            return await self._call(
+                principal,
+                catalog.public_name(target_alias, target_tool),
+                call_args,
+                reauthenticate,
+                effective_key,
+                exact_target=(target_alias, target_tool),
+            )
         return await self._call(principal, name, arguments, reauthenticate, request_key)
 
-    async def _call(self, principal, name, arguments, reauthenticate, request_key=None, *, plugin_context=None):
+    async def _call(self, principal, name, arguments, reauthenticate, request_key=None, *, plugin_context=None, exact_target=None):
         self.require_enabled()
         if name == catalog.STATUS_TOOL:
             def recover():
@@ -221,17 +323,19 @@ class Gateway:
         key = None
 
         def prepare():
+            from hub.gateway.registry import account_request_headers
             with self.store.lock:
                 fresh = reauthenticate()
                 if (fresh.space_id, fresh.user_id, fresh.grant_id) != (principal.space_id, principal.user_id, principal.grant_id):
                     raise DevError('GATEWAY_IDENTITY_CHANGED', '请求身份已改变', 403)
-                plan = self.plugins.authorize_context(fresh, plugin_context) if plugin_context else self.resolve(fresh, name)
+                plan = self.plugins.authorize_context(fresh, plugin_context) if plugin_context else self.resolve(fresh, name, exact_target=exact_target)
                 if getattr(self, 'conversations', None):
                     self.conversations.observed_resource(fresh, 'mcp', plan[1]['id'])
                     if plugin_context and plugin_context['project_id']:
                         self.conversations.observed_resource(fresh, 'project', plugin_context['project_id'])
                 catalog.validate_arguments(plan[-1], arguments, schema_check=False)
-                return plan, self.store.decrypt(plan[2]['secret'])
+                raw_secret = self.store.decrypt(plan[2]['secret'])
+                return plan, raw_secret, account_request_headers(plan[2], raw_secret)
 
         def current():
             with self.store.lock:
@@ -290,7 +394,7 @@ class Gateway:
 
         try:
             async with asyncio.timeout(45):
-                plan, secret = await self.store.run(prepare)
+                plan, secret, auth_headers = await self.store.run(prepare)
                 principal, binding, account, connector, tool = plan
                 signature = self._signature(plan)
                 await self.validator.validate(tool['inputSchema'], arguments)
@@ -303,7 +407,7 @@ class Gateway:
                 if cached is not None:
                     return cached
                 key = ('call', principal.space_id, principal.user_id, principal.grant_id, binding['id'], account['id'], account['version'], connector['version'])
-                session = await self.pool.get(key, connector, secret)
+                session = await self.pool.get(key, connector, secret, auth_headers=auth_headers)
                 raw = await session.call(tool['name'], arguments, before_send)
                 value = result_value(raw, tool)
                 if not value.get('isError') and 'outputSchema' in tool:

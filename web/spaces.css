@@ -249,6 +249,101 @@
   color: var(--ui-accent, #746018);
   font-weight: 700;
 }
+.ws-choice-grid {
+  border: 1px solid var(--border, #ddd);
+  border-radius: 12px;
+  padding: 12px;
+  margin: 12px 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+.ws-choice-grid > legend {
+  padding: 0 6px;
+  font-weight: 600;
+}
+.ws-choice-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #d4d4d4);
+  border-radius: 10px;
+  background: var(--ui-panel, rgba(127, 127, 127, 0.05));
+  cursor: pointer;
+  margin: 0;
+}
+.ws-choice-card:has(input:checked) {
+  border-color: var(--ui-accent, #746018);
+  background: var(--ui-accent-soft, rgba(116, 96, 24, 0.1));
+}
+.ws-choice-card > input {
+  margin-top: 3px;
+}
+.ws-choice-card > span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.ws-choice-card strong {
+  font-size: 14px;
+}
+.ws-choice-card small {
+  font-size: 12px;
+  opacity: 0.8;
+  line-height: 1.4;
+}
+.ws-mcp-service {
+  border: 1px solid var(--border, #ddd);
+  border-radius: 12px;
+  padding: 12px;
+  margin: 12px 0;
+  min-width: 0;
+}
+.ws-mcp-service > legend {
+  padding: 0 6px;
+  font-weight: 600;
+}
+.ws-mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 8px;
+}
+.ws-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #d4d4d4);
+  background: var(--ui-panel, rgba(127, 127, 127, 0.06));
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  margin: 0;
+}
+.ws-mode-pill:has(input:checked) {
+  border-color: var(--ui-accent, #746018);
+  background: var(--ui-accent-soft, rgba(116, 96, 24, 0.14));
+  font-weight: 600;
+}
+.ws-mcp-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+.ws-mcp-tool-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.ws-mcp-tool-grid .check {
+  margin: 0;
+}
 @media (max-width: 760px) {
   .ws-selection-row {
     grid-template-columns: 1fr;
