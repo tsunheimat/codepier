@@ -12,7 +12,7 @@ from shared.mcp_presentation import present
 from shared.util import DevError
 
 WORKSPACE = {'list': 'projects_list', 'open': 'open_workspace', 'skills': 'skills_list',
-             'skill': 'skills_read', 'tasks': 'tasks_list', 'status': 'execution_info', 'readiness': 'readiness_get', 'tree': 'fs_tree'}
+             'skill': 'skills_read', 'tasks': 'tasks_list', 'status': 'execution_info', 'tree': 'fs_tree'}
 COMPUTER = {'status': 'computer_status', 'apps': 'computer_apps', 'open': 'computer_session_open',
             'observe': 'computer_observe', 'action': 'computer_action', 'close': 'computer_session_close'}
 

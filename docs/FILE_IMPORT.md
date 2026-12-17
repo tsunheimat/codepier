@@ -43,7 +43,7 @@ CodePier 的附件导入把当前宿主提供的文件保存到已授权项目�
 
 旧配置中已经写出的主机列表按显式限制处理，即使其内容恰好等于旧版默认值，也不会猜测用户意图并扩大权限。需要恢复随版本维护的默认策略时，应由本机所有者核对后移除 `file_hosts`，而不是修改为空数组。
 
-`workspace(operation="readiness", project="项目名")` 返回的 `file_import` 包括来源策略版本、当前生效主机和大小上限。`host_roundtrip="not_run"` 表示本次就绪查询没有实际传输宿主文件，不能当成下载验收通过。
+管理面板的 `readiness_get`（不对 MCP 连接暴露）返回的 `file_import` 包括来源策略版本、当前生效主机和大小上限。`host_roundtrip="not_run"` 表示本次就绪查询没有实际传输宿主文件，不能当成下载验收通过。
 
 来源判断和下载在 Agent 执行。因此更新 GitHub 源码或只更新 Hub，并不代表正在运行的旧 Agent 已获得新策略。应按 [Agent 生命周期](AGENT_LIFECYCLE.md) 更新相应电脑，再核对运行版本；Hub 更新用于获得新的工具帮助、审计摘要和网页错误处理。
 

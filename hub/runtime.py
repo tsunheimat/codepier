@@ -605,6 +605,8 @@ class Runtime:
         from shared.integration_contracts import ADMIN_TOOLS, REMOTE_TOOLS as INTEGRATION_REMOTE_TOOLS
         if name in ADMIN_TOOLS and not principal.admin:
             raise DevError('OWNER_REQUIRED', '此操作只允许面板主理人执行', 403)
+        if name == 'readiness_get' and principal.grant_id:
+            raise DevError('UNKNOWN_TOOL', 'readiness_get 仅用于管理面板，不对 MCP 连接开放', 404)
         if name == 'activity_list':
             return self.integrations.activity(args, principal)
         if name == "get_profile":

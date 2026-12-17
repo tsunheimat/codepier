@@ -42,7 +42,7 @@ REPLACED_MCP_TOOLS = {
     'workbench': 'project_query',  # Retired ChatGPT workspace opener.
     'routed_exec': 'exec',  # Hub-selected internal plan, never a raw MCP entry point.
     **dict.fromkeys(('projects_list', 'projects_resolve', 'open_workspace', 'project_context',
-        'execution_info', 'skills_list', 'skills_read', 'tasks_list', 'readiness_get'), 'workspace'),
+        'execution_info', 'skills_list', 'skills_read', 'tasks_list'), 'workspace'),
     **dict.fromkeys(('fs_read', 'fs_read_many'), 'read'),
     'fs_write': 'write', 'fs_edit': 'edit', 'apply_patch': 'edit',
     **dict.fromkeys(('fs_preview', 'fs_delete', 'fs_move', 'fs_tree', 'fs_search', 'fs_mkdir',
@@ -180,7 +180,7 @@ class Workspace(ComputerArgs):
     options: dict[str, Any] = Field(default_factory=dict, description='Specialized operation arguments; discover with help.')
     tool: Literal['', 'workspace', 'read', 'write', 'edit', 'exec', 'process', 'vps', 'browser', 'computer'] = ''
     action: str = Field(default='', max_length=80, description='For help: exact operation to describe.')
-    operation: Literal['sources', 'project_create', 'list', 'open', 'skills', 'skill', 'tasks', 'status', 'readiness', 'tree', 'help', 'resolve', 'context', 'dashboard', 'worktree_create', 'worktree_list', 'worktree_remove', 'lsp_status', 'tests', 'map', 'map_build'] = 'list'
+    operation: Literal['sources', 'project_create', 'list', 'open', 'skills', 'skill', 'tasks', 'status', 'tree', 'help', 'resolve', 'context', 'dashboard', 'worktree_create', 'worktree_list', 'worktree_remove', 'lsp_status', 'tests', 'map', 'map_build'] = 'list'
     project: str = Field(default='', max_length=100)
     workspace_id: str = Field(default='', pattern=r'^(|[a-f0-9]{32})$')
     path: str = Field(default='.', max_length=1024)

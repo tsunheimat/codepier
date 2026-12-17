@@ -240,7 +240,7 @@ def test_real_agent_discovery_receipts_and_panel_keep_distinct_views(stack):
         Draft202012Validator(schema(name)).validate(value)
         return value
     for name, action in [('workspace', 'open'), ('project_query', 'status'),
-                         ('workspace', 'readiness'), ('project_query', 'tasks')]:
+                         ('project_query', 'tasks')]:
         value = tool(name, {'operation': action, 'project': 'Imago'})
         # Fixture source previews may intentionally mention their own paths.
         metadata = deepcopy(value)

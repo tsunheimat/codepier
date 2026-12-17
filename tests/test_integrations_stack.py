@@ -224,7 +224,7 @@ def test_pause_keeps_reads_and_receipts_but_blocks_new_remote_writes(integrated_
         denied=s.mcp('write',{'project':'Imago','path':'paused-write.txt','content':'no','expected_sha256':'new','idempotency_key':uuid.uuid4().hex})
         assert denied['isError'] and not (s.imago/'paused-write.txt').exists()
         assert not s.mcp('process',{'operation': 'get', 'operation_ids': [previous['operation_id']]})['isError']
-        state=resolved(s,'readiness_get');assert state['admission']['paused']
+        state=resolved(s,'readiness_get',panel=True);assert state['admission']['paused']
     finally:
         assert not resolved(s,'integration_control',{'action':'resume','confirm':'Imago'},panel=True)['paused']
 
@@ -238,7 +238,7 @@ def test_emergency_stop_targets_owned_process_not_the_agent(integrated_stack):
         stopped=resolved(s,'integration_control',{'action':'stop','confirm':'Imago','include_native':False},panel=True)
         assert receipt['operation_id'] in stopped['stopped_verified'],stopped
         assert s.poll(receipt['operation_id'])['state']=='cancelled'
-        assert s.agent.poll() is None and resolved(s,'readiness_get')['admission']['paused']
+        assert s.agent.poll() is None and resolved(s,'readiness_get',panel=True)['admission']['paused']
     finally:resolved(s,'integration_control',{'action':'resume','confirm':'Imago'},panel=True)
 
 
@@ -260,7 +260,7 @@ def test_activity_is_real_timing_not_model_thinking_and_is_scoped(integrated_sta
 
 def test_local_owner_control_is_loopback_authenticated_and_journaled(integrated_stack):
     s=integrated_stack
-    resolved(s,'readiness_get') # registers the authenticated mapping in the local catalogue
+    resolved(s,'readiness_get',panel=True) # registers the authenticated mapping in the local catalogue
     path=s.directory/'agent-state'/'integration-local.json';descriptor=json.loads(path.read_text())
     url='http://127.0.0.1:'+str(descriptor['port'])
     headers={'Authorization':'Bearer '+descriptor['token']}

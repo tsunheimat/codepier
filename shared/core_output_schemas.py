@@ -207,7 +207,7 @@ def build_core_output_schemas(legacy, *, include_queries=False):
     workspace = [project_list, help_index, help_detail, devices, project_created,
         *variants('projects_resolve', 'open_workspace', 'project_context',
                   'skills_list', 'skills_read', 'tasks_list', 'execution_info',
-                  'readiness_get', 'fs_tree', 'workspace_status', 'worktrees_create',
+                  'fs_tree', 'workspace_status', 'worktrees_create',
                   'worktrees_list', 'worktrees_remove', 'lsp_status',
                   'project_knowledge_query', 'project_knowledge_build')]
 
@@ -303,7 +303,7 @@ def build_core_output_schemas(legacy, *, include_queries=False):
     if include_queries:
         result['project_query'] = union([project_list, help_index, help_detail, *variants(
             'fs_tree', 'skills_list', 'skills_read',
-            'open_workspace', 'tasks_list', 'execution_info', 'readiness_get',
+            'open_workspace', 'tasks_list', 'execution_info',
             'workspace_status', 'project_knowledge_query')])
         result['task_query'] = union([process[0], *variants(
             'diagnostics_get', 'activity_list')])

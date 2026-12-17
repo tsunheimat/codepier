@@ -68,21 +68,27 @@ def test_interrupted_call_breaks_timing_continuity_but_serial_calls_measure_it()
         store.db.close()
 
 
-def test_readiness_does_not_present_project_configuration_as_caller_authority(integrated_stack):
+def test_readiness_is_panel_only_and_not_exposed_over_mcp(integrated_stack):
     s = integrated_stack
     grant = s.create_connection(s.create_profile({'project_rules':[{'projects':[s.project['id']],'actions':['read']}]}))
     try:
-        result = s.mcp('workspace', {'project': 'Imago', 'operation': 'readiness'}, token_value=grant['token'])['structuredContent']
-        if result.get('pending'):
-            operation = s.poll(result['operation_id'])
+        for tool, args in (
+            ('workspace', {'project': 'Imago', 'operation': 'readiness'}),
+            ('project_query', {'project': 'Imago', 'operation': 'readiness'}),
+            ('query', {'action': 'project', 'view': 'readiness', 'project': 'Imago'}),
+            ('readiness_get', {'project': 'Imago'}),
+        ):
+            response = s.mcp(tool, args, token_value=grant['token'])
+            assert response.get('isError'), (tool, response)
+        # Panel access remains available for the management UI.
+        panel_result = s.call('readiness_get', {'project': s.project['id']})
+        if panel_result.get('pending'):
+            operation = s.poll(panel_result['operation_id'])
             assert operation['state'] == 'succeeded', operation
-            result = operation['result']['data']
-        checks = {item['name']:item for item in result['checks']}
+            panel_result = operation['result']['data']
+        checks = {item['name']: item for item in panel_result['checks']}
         assert checks['project_read']['state'] == 'ready'
-        assert checks['project_write']['state'] == 'denied'
-        assert checks['shell']['state'] == 'denied'
-        assert result['execution']['shell']['enabled'] is True  # local configuration is still shown, separately
-        assert result['execution']['shell']['caller_permitted'] is False
+        assert panel_result['execution']['shell']['enabled'] is True
     finally:
         s.client.post(f'/api/spaces/{s.space_id}/connections/' + grant['connection_id'] + '/revoke')
 

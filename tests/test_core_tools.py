@@ -300,8 +300,12 @@ def test_bridge_does_not_invent_lookup_filters_or_workspace_arguments():
 async def test_complete_capability_discovery_and_no_unmapped_public_tool(runtime):
     instance, principal = runtime
     assert set(TOOLS) - CORE_TOOLS - QUERY_TOOLS - set(REPLACED_MCP_TOOLS) == {
-        'integration_control', 'validations_accept', 'get_profile', 'get_access_context',
+        'integration_control', 'validations_accept', 'readiness_get', 'get_profile', 'get_access_context',
         'session', 'get_execution_options', 'project_routes_get'}
+    help_catalog = await instance.invoke('workspace', {'operation': 'help'}, principal)
+    assert 'readiness' not in help_catalog['tools']['workspace']['operations']
+    from shared.unified_contracts import UNIFIED_ACTIONS
+    assert 'readiness' not in UNIFIED_ACTIONS['query']['project']
     for profile in ('core', 'coding', 'full'):
         assert {t['name'] for t in tool_definitions(profile)} == CORE_TOOLS | QUERY_TOOLS | {
             'get_profile', 'get_access_context', 'session', 'get_execution_options', 'sources_list', 'projects_create'}

@@ -18,7 +18,7 @@ CodePier 保留的项目 / 执行工具为 `workspace`、`read`、`write`、`edi
 
 ChatGPT 内的项目选择与任务看板已移除。`workbench` 不再出现在工具目录，旧调用按既有迁移约定返回 `TOOL_REMOVED`，提示改用 `project_query`。旧工作区资源仅返回无脚本、无工具调用的退役说明，不再列入资源目录。网页管理面板、项目上下文、原操作及证据存储不受影响。
 
-`project_query` 只允许 `list/open/help/tree/skills/skill/tasks/status/readiness/dashboard`；`open` 不允许捕获基线。项目和任务仍必须明确选择，所有调用复用实时授权。`task_query` 只允许 `list/get/wait/trace/diagnostics/activity`，读取原操作，不执行、取消或重跑。参数及返回结构与对应的 `workspace`、`process` 操作一致；任务查询指 CodePier 已有操作回执，并非 MCP 标准 Tasks 协议。
+`project_query` 只允许 `list/open/help/tree/skills/skill/tasks/status/dashboard`；`open` 不允许捕获基线。项目和任务仍必须明确选择，所有调用复用实时授权。`task_query` 只允许 `list/get/wait/trace/diagnostics/activity`，读取原操作，不执行、取消或重跑。参数及返回结构与对应的 `workspace`、`process` 操作一致；任务查询指 CodePier 已有操作回执，并非 MCP 标准 Tasks 协议。
 
 只读发现从 `project_query` 开始，目录和技能读取无需调用混合工具。公开回执的等待、补读和追踪继续指向 `task_query`，保留原操作编号；捕获基线仍使用 `workspace`，显式取消仍使用 `process`。这些路由不改变实际授权，也不能保证宿主不再出现取消或拒绝提示。
 
@@ -84,7 +84,7 @@ Task 绑定原 operation、Space、用户和确切创建 grant，每次查询/�
 
 | 工具 | 操作 |
 | --- | --- |
-| `workspace` | `devices/project_create/list/open/skills/skill/tasks/status/readiness/tree/help`；`resolve/context/dashboard`；`worktree_create/worktree_list/worktree_remove`；`lsp_status` |
+| `workspace` | `devices/project_create/list/open/skills/skill/tasks/status/tree/help`；`resolve/context/dashboard`；`worktree_create/worktree_list/worktree_remove`；`lsp_status` |
 | `read` | 默认 `file`；`changes/artifact/artifacts/history/symbols/lsp` |
 | `write` | 默认 `file`；`import/artifact` |
 | `edit` | 默认 `file`；`restore/checkpoint` |
