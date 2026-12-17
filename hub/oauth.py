@@ -25,12 +25,13 @@ from hub.runtime import Runtime
 from shared.crypto import digest, token
 from shared.util import DevError, valid_json_value
 from shared.mcp_protocol import DEFAULT_OAUTH_REDIRECT_HOSTS
-from shared.workspace_contracts import WORKSPACE_SCOPE
+from shared.workspace_contracts import ADMIN_SCOPE, WORKSPACE_SCOPE
 from hub import iam
 
 
 # One OAuth delegation scope; resource actions are selected in workspace Profiles.
 OAUTH_SCOPES = [WORKSPACE_SCOPE]
+ADMIN_OAUTH_SCOPES = [ADMIN_SCOPE]
 CLIENT_AUTH_METHODS = ["none", "client_secret_post"]
 DCR_CLIENT_LIMIT = 4096
 LOGGER = logging.getLogger("uvicorn.error")
@@ -44,7 +45,9 @@ class OAuth:
         self.auth, self.runtime, self.store = auth, runtime, auth.store
         self.public_url = public_url
         self.auth.resource = self.resource
+        self.auth.admin_resource = self.admin_resource
         self.store.oauth_resource = self.resource
+        self.store.admin_oauth_resource = self.admin_resource
         self.redirect_hosts = {host.lower() for host in env_csv("OAUTH_REDIRECT_HOSTS", DEFAULT_OAUTH_REDIRECT_HOSTS)}
         self.redirect_uris = frozenset(env_csv("OAUTH_REDIRECT_URIS"))
         self.allow_gemini_redirects = env_bool("OAUTH_ALLOW_GEMINI_REDIRECTS", True)
@@ -53,6 +56,9 @@ class OAuth:
 
     def resource(self):
         return self.public_url() + "/mcp"
+
+    def admin_resource(self):
+        return self.public_url() + "/admin/mcp"
 
     def throttle(self, request: Request):
         ip = "oauth:" + (request.client.host if request.client else "unknown")
@@ -67,6 +73,8 @@ class OAuth:
             self.store.db.execute("DELETE FROM oauth_codes WHERE expires<=?", (now,))
             self.store.db.execute("DELETE FROM oauth_refresh_receipts WHERE expires<=?", (now,))
             self.store.db.execute("DELETE FROM tokens WHERE expires<=?", (now,))
+            self.store.db.execute("DELETE FROM admin_oauth_refresh_receipts WHERE expires<=?", (now,))
+            self.store.db.execute("DELETE FROM admin_mcp_tokens WHERE expires<=?", (now,))
 
     def validate_redirect(self, value: str):
         try:
@@ -115,11 +123,16 @@ class OAuth:
         if params.get("code_challenge_method") != "S256" or not re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge):
             raise DevError("INVALID_PKCE", "必须使用 S256 PKCE")
         resource = params.get("resource", self.resource())
-        if resource != self.resource():
+        if resource == self.admin_resource():
+            scopes = params.get("scope", ADMIN_SCOPE).split()
+            if scopes != [ADMIN_SCOPE]:
+                raise DevError("INVALID_SCOPE", "Only codepier.admin is supported for Hub Admin MCP")
+        elif resource == self.resource():
+            scopes = params.get("scope", WORKSPACE_SCOPE).split()
+            if scopes != [WORKSPACE_SCOPE]:
+                raise DevError("INVALID_SCOPE", "Only codepier.workspace is supported; choose resource permissions at workspace/Profile consent")
+        else:
             raise DevError("INVALID_TARGET", "资源标识不匹配")
-        scopes = params.get("scope", WORKSPACE_SCOPE).split()
-        if scopes != [WORKSPACE_SCOPE]:
-            raise DevError("INVALID_SCOPE", "Only codepier.workspace is supported; choose resource permissions at workspace/Profile consent")
         state = params.get("state", "")
         if len(state) > 2048:
             raise DevError("INVALID_STATE", "state 过长")
@@ -193,6 +206,98 @@ class OAuth:
         if not profile or grant['consent_mode'] not in {'fixed', 'live'}:
             raise DevError('INVALID_TOKEN', 'The bound workspace Profile no longer exists', 401)
         return {WORKSPACE_SCOPE}
+
+    def renewal_admin_scopes(self, grant, *, require_fresh=False):
+        if not grant or grant['revoked']:
+            raise DevError('INVALID_TOKEN', 'Admin MCP grant is revoked', 401)
+        user = iam.user_security(self.store, grant['user_id'])
+        if user['epoch'] != grant['user_epoch']:
+            raise DevError('INVALID_TOKEN', 'Account credentials were revoked', 401)
+        if not user['instance_admin']:
+            raise DevError('INVALID_TOKEN', 'Account is no longer an instance administrator', 401)
+        identity = iam.check_identity(self.store, grant.get('identity_id'), require_fresh=require_fresh)
+        if identity and identity['user_id'] != grant['user_id']:
+            raise DevError('INVALID_TOKEN', 'External identity does not belong to this connection', 401)
+        return {ADMIN_SCOPE}
+
+    def new_admin_tokens(self, grant_id: str, *, renewal=False):
+        self.store.require_transaction()
+        grant = self.store.one("SELECT * FROM admin_mcp_grants WHERE id=?", (grant_id,))
+        self.renewal_admin_scopes(grant, require_fresh=not renewal)
+        now = time.time()
+        policy = self.auth.policy
+        access, refresh = "rdaa_" + token(), "rdar_" + token()
+        self.store.db.execute("INSERT INTO admin_mcp_tokens VALUES (?,?,?,'access',?,?)",
+                              ('admt_' + token(16), digest(access), grant_id, now + policy.access_seconds, now))
+        self.store.db.execute("INSERT INTO admin_mcp_tokens VALUES (?,?,?,'refresh',?,?)",
+                              ('admt_' + token(16), digest(refresh), grant_id, policy.refresh_deadline(now), now))
+        return {"access_token": access, "token_type": "Bearer", "expires_in": policy.access_seconds,
+                "refresh_token": refresh, "scope": ADMIN_SCOPE}
+
+    def refresh_admin_tokens(self, form):
+        def rejected(error='invalid_grant'):
+            return JSONResponse({'error': error}, status_code=400,
+                                headers={'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
+        with self.store.transaction():
+            expected_resource = self.admin_resource()
+            if form.get('resource') is not None and form['resource'] != expected_resource:
+                return rejected('invalid_target')
+            now = time.time()
+            row = self.store.one(
+                "SELECT t.*,g.client_id,g.revoked,g.resource FROM admin_mcp_tokens t "
+                "JOIN admin_mcp_grants g ON g.id=t.grant_id WHERE t.hash=? AND t.kind IN ('refresh','refresh_used')",
+                (digest(form.get('refresh_token', '')),),
+            )
+            if (not row or row['revoked'] or row['expires'] <= now
+                    or row['client_id'] != form.get('client_id') or row['resource'] != expected_resource):
+                return rejected()
+            grant = self.store.one('SELECT * FROM admin_mcp_grants WHERE id=?', (row['grant_id'],))
+            if form.get('scope') is not None and set(form['scope'].split()) != {ADMIN_SCOPE}:
+                return rejected('invalid_scope')
+            self.renewal_admin_scopes(grant)
+            actor = 'oauth:' + row['client_id']
+            if row['kind'] == 'refresh_used':
+                receipt = self.store.one(
+                    'SELECT * FROM admin_oauth_refresh_receipts WHERE predecessor_hash=? AND grant_id=? AND expires>?',
+                    (row['hash'], row['grant_id'], now),
+                )
+                if receipt and self.auth.policy.refresh_retry_seconds:
+                    successor = self.store.one(
+                        "SELECT 1 FROM admin_mcp_tokens WHERE hash=? AND grant_id=? AND kind='refresh' AND expires>?",
+                        (receipt['successor_hash'], row['grant_id'], now),
+                    )
+                    if not successor:
+                        return rejected()
+                    result = json.loads(self.store.decrypt(receipt['response']))
+                    access = self.store.one(
+                        "SELECT expires FROM admin_mcp_tokens WHERE hash=? AND grant_id=? AND kind='access'",
+                        (digest(result['access_token']), row['grant_id']),
+                    )
+                    if not access or access['expires'] <= now:
+                        return rejected()
+                    result['expires_in'] = min(result['expires_in'], math.ceil(access['expires'] - now))
+                    self.store.audit(actor, 'oauth.admin_refresh_retry', row['grant_id'],
+                                     detail={'rotation_reused': True}, commit=False)
+                    return JSONResponse(result, headers={'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
+                self.store.db.execute('UPDATE admin_mcp_grants SET revoked=1 WHERE id=?', (row['grant_id'],))
+                self.store.db.execute('DELETE FROM admin_oauth_refresh_receipts WHERE grant_id=?', (row['grant_id'],))
+                self.store.audit(actor, 'oauth.admin_refresh_reuse', row['grant_id'], 'revoked',
+                                 {'reason': 'outside_retry_window'}, commit=False)
+                return rejected()
+            self.store.db.execute(
+                "UPDATE admin_mcp_tokens SET kind='refresh_used',expires=? WHERE hash=? AND kind='refresh'",
+                (now + REFRESH_TOMBSTONE_SECONDS, row['hash']),
+            )
+            result = self.new_admin_tokens(row['grant_id'], renewal=True)
+            grace = self.auth.policy.refresh_retry_seconds
+            if grace:
+                self.store.db.execute(
+                    'INSERT INTO admin_oauth_refresh_receipts VALUES(?,?,?,?,?)',
+                    (row['hash'], row['grant_id'], digest(result['refresh_token']),
+                     self.store.encrypt(json.dumps(result)), now + grace),
+                )
+            self.store.audit(actor, 'oauth.admin_refresh', row['grant_id'], detail={'retry_window_seconds': grace}, commit=False)
+            return JSONResponse(result, headers={'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
 
     def new_tokens(self, grant_id: str, *, renewal=False):
         self.store.require_transaction()
@@ -306,6 +411,15 @@ class OAuth:
                 'scopes_supported': OAUTH_SCOPES, 'bearer_methods_supported': ['header'],
                 'resource_name': 'CodePier'}, headers={'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store'})
 
+        @router.get("/.well-known/oauth-protected-resource/admin/mcp")
+        @database_endpoint(self.store)
+        def admin_protected_metadata(request: Request):
+            if request.query_params.get('authorization') is not None:
+                raise DevError('INVALID_REQUEST', 'Authorization mode URL selectors are not supported')
+            return JSONResponse({'resource': self.admin_resource(), 'authorization_servers': [self.public_url() + '/admin'],
+                'scopes_supported': ADMIN_OAUTH_SCOPES, 'bearer_methods_supported': ['header'],
+                'resource_name': 'CodePier Hub Admin'}, headers={'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store'})
+
         @router.get("/.well-known/oauth-authorization-server")
         @database_endpoint(self.store)
         def server_metadata():
@@ -320,6 +434,20 @@ class OAuth:
                 # RFC 8414 permits omitting supported scopes from this list.
                 # Resource-use policies are not encoded as global OAuth action scopes.
                 "scopes_supported": OAUTH_SCOPES}, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+
+        @router.get("/.well-known/oauth-authorization-server/admin")
+        @router.get("/admin/.well-known/oauth-authorization-server")
+        @database_endpoint(self.store)
+        def admin_server_metadata():
+            base = self.public_url()
+            return JSONResponse({"issuer": base + "/admin", "authorization_endpoint": base + "/oauth/authorize", "token_endpoint": base + "/oauth/token",
+                "registration_endpoint": base + "/oauth/register", "revocation_endpoint": base + "/oauth/revoke",
+                "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"],
+                "token_endpoint_auth_methods_supported": CLIENT_AUTH_METHODS,
+                "revocation_endpoint_auth_methods_supported": CLIENT_AUTH_METHODS,
+                "code_challenge_methods_supported": ["S256"],
+                "authorization_response_iss_parameter_supported": True,
+                "scopes_supported": ADMIN_OAUTH_SCOPES}, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
 
         @router.post("/oauth/register")
         async def register(request: Request):
@@ -379,9 +507,13 @@ class OAuth:
             with self.store.transaction():
                 principal = self.auth.panel(request)
                 row = self.bound_request(id, request, principal)
+                is_admin = row['resource'] == self.admin_resource()
                 from hub.iam_api import spaces_for
-                spaces = spaces_for(self.store, principal.user_id)
-            return {'id': id, 'selected_space_id': row['space_id'], 'selection_version': row['selection_version'],
+                spaces = [] if is_admin else spaces_for(self.store, principal.user_id)
+            return {'id': id, 'kind': 'admin' if is_admin else 'workspace',
+                    'instance_admin': principal.instance_admin,
+                    'scopes': json.loads(row['scopes']),
+                    'selected_space_id': row['space_id'], 'selection_version': row['selection_version'],
                     'spaces': spaces, 'client_name': row['client_name'], 'client_id': row['client_id'],
                     'redirect_uri': row['redirect_uri'], 'resource': row['resource'], 'expires': row['expires']}
 
@@ -393,6 +525,10 @@ class OAuth:
                 raise DevError('INVALID_REQUEST', 'Select a workspace with the current consent selection version')
             def finish():
                 with self.store.transaction():
+                    account = self.auth.panel(request, True)
+                    req_row = self.bound_request(id, request, account)
+                    if req_row['resource'] == self.admin_resource():
+                        raise DevError('INVALID_REQUEST', 'Admin OAuth consent does not select a workspace')
                     principal = self.auth.panel(request, True, space_id=body['space_id'])
                     row = self.bound_request(id, request, principal, select_space=True, expected_version=body['selection_version'])
                     from hub.access_profiles import public_profile
@@ -405,7 +541,7 @@ class OAuth:
             await self.store.run(self.auth.session_write, request)
             body = await self.json_object(request)
             allowed = {'allow', 'space_id', 'selection_version', 'profile_id', 'profile_version', 'consent_mode',
-                       'confirm_live_profile', 'confirm_external_mcp'}
+                       'confirm_live_profile', 'confirm_external_mcp', 'confirm_admin_access'}
             if not set(body) <= allowed or type(body.get('allow')) is not bool:
                 raise DevError('INVALID_REQUEST', 'Use workspace/Profile consent fields and an explicit allow decision')
             def finish():
@@ -414,6 +550,23 @@ class OAuth:
                     row = self.bound_request(id, request, account)
                     if type(body.get('selection_version')) is not int or body['selection_version'] != row['selection_version']:
                         raise DevError('CONSENT_SELECTION_CHANGED', 'The consent selection changed; reload it before confirming', 409)
+                    if row['resource'] == self.admin_resource():
+                        if not body['allow']:
+                            self.store.db.execute('UPDATE oauth_requests SET used=1 WHERE id=? AND used=0', (id,))
+                            iam.audit(self.store, account, 'oauth.admin_consent_denied', id)
+                            return {'redirect': self.redirect(row, error='access_denied')}
+                        if not account.instance_admin:
+                            raise DevError('INSTANCE_ADMIN_REQUIRED', '只有实例管理员可以授权 Hub 管理 MCP', 403)
+                        if body.get('confirm_admin_access') is not True:
+                            raise DevError('ADMIN_CONSENT_REQUIRED', '请明确确认授予完整 Hub 实例管理权限')
+                        result = self.auth.issue_admin_grant(account, row['client_name'], client_id=row['client_id'], issue_token=False)
+                        used = self.store.db.execute('UPDATE oauth_requests SET used=1 WHERE id=? AND used=0 AND expires>?', (id, time.time())).rowcount
+                        if not used:
+                            raise DevError('AUTH_REQUEST_EXPIRED', 'This consent request has already been handled', 410)
+                        code = token()
+                        self.store.db.execute('INSERT INTO oauth_codes VALUES(?,?,?,?,?,?,?)',
+                            (digest(code), row['client_id'], row['redirect_uri'], row['challenge'], row['resource'], result['grant_id'], time.time() + 300))
+                        return {'redirect': self.redirect(row, code=code)}
                     if not body['allow']:
                         self.store.db.execute('UPDATE oauth_requests SET used=1 WHERE id=? AND used=0', (id,))
                         iam.audit(self.store, account, 'oauth.consent_denied', id)
@@ -444,7 +597,9 @@ class OAuth:
                 def exchange_form():
                     if not self.client_secret_matches(form):
                         return JSONResponse({"error": "invalid_client"}, status_code=400)
-                    if form.get("resource", self.resource()) != self.resource():
+                    explicit_resource = form.get("resource")
+                    valid_resources = {self.resource(), self.admin_resource()}
+                    if explicit_resource is not None and explicit_resource not in valid_resources:
                         return JSONResponse({"error": "invalid_target"}, status_code=400)
                     if form.get("grant_type") == "authorization_code":
                         verifier = form.get("code_verifier", "")
@@ -452,12 +607,42 @@ class OAuth:
                             return JSONResponse({"error": "invalid_grant"}, status_code=400)
                         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
                         with self.store.lock, self.store.db:
-                            row = self.store.db.execute("SELECT c.*,g.revoked FROM oauth_codes c JOIN grants g ON g.id=c.grant_id WHERE c.hash=?", (digest(form.get("code", "")),)).fetchone()
-                            if not row or row["revoked"] or row["expires"] <= time.time() or row["client_id"] != form.get("client_id") or row["redirect_uri"] != form.get("redirect_uri") or row["resource"] != self.resource() or not hmac.compare_digest(row["challenge"], challenge):
+                            code_row = self.store.db.execute("SELECT * FROM oauth_codes WHERE hash=?", (digest(form.get("code", "")),)).fetchone()
+                            if not code_row:
                                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
-                            self.store.db.execute("DELETE FROM oauth_codes WHERE hash=?", (row["hash"],))
-                            result = self.new_tokens(row["grant_id"])
+                            if code_row["resource"] == self.admin_resource():
+                                if explicit_resource is not None and explicit_resource != self.admin_resource():
+                                    return JSONResponse({"error": "invalid_target"}, status_code=400)
+                                grant = self.store.db.execute("SELECT revoked FROM admin_mcp_grants WHERE id=?", (code_row["grant_id"],)).fetchone()
+                                if (not grant or grant["revoked"] or code_row["expires"] <= time.time()
+                                        or code_row["client_id"] != form.get("client_id")
+                                        or code_row["redirect_uri"] != form.get("redirect_uri")
+                                        or not hmac.compare_digest(code_row["challenge"], challenge)):
+                                    return JSONResponse({"error": "invalid_grant"}, status_code=400)
+                                self.store.db.execute("DELETE FROM oauth_codes WHERE hash=?", (code_row["hash"],))
+                                result = self.new_admin_tokens(code_row["grant_id"])
+                            else:
+                                expected_res = self.resource()
+                                if explicit_resource is not None and explicit_resource != expected_res:
+                                    return JSONResponse({"error": "invalid_target"}, status_code=400)
+                                grant = self.store.db.execute("SELECT revoked FROM grants WHERE id=?", (code_row["grant_id"],)).fetchone()
+                                if (not grant or grant["revoked"] or code_row["expires"] <= time.time()
+                                        or code_row["client_id"] != form.get("client_id")
+                                        or code_row["redirect_uri"] != form.get("redirect_uri")
+                                        or code_row["resource"] != expected_res
+                                        or not hmac.compare_digest(code_row["challenge"], challenge)):
+                                    return JSONResponse({"error": "invalid_grant"}, status_code=400)
+                                self.store.db.execute("DELETE FROM oauth_codes WHERE hash=?", (code_row["hash"],))
+                                result = self.new_tokens(code_row["grant_id"])
                     elif form.get("grant_type") == "refresh_token":
+                        if explicit_resource == self.admin_resource():
+                            return self.refresh_admin_tokens(form)
+                        if explicit_resource == self.resource():
+                            return self.refresh_tokens(form)
+                        # Resource omitted on refresh: dispatch by which table owns the refresh token hash.
+                        rt_hash = digest(form.get('refresh_token', ''))
+                        if self.store.one("SELECT 1 AS ok FROM admin_mcp_tokens WHERE hash=? AND kind IN ('refresh','refresh_used')", (rt_hash,)):
+                            return self.refresh_admin_tokens(form)
                         return self.refresh_tokens(form)
                     else:
                         return JSONResponse({"error": "unsupported_grant_type"}, status_code=400)
@@ -498,6 +683,22 @@ class OAuth:
                         return JSONResponse({})
                     self.store.execute("UPDATE grants SET revoked=1 WHERE id=?", (row["grant_id"],))
                     self.store.audit("oauth:" + str(row["client_id"]), "oauth.revoke", row["grant_id"], target_kind="grant")
+                    return JSONResponse({})
+                admin_row = self.store.one(
+                    "SELECT t.grant_id, g.client_id, c.secret_hash FROM admin_mcp_tokens t "
+                    "JOIN admin_mcp_grants g ON g.id=t.grant_id "
+                    "LEFT JOIN oauth_clients c ON c.id=g.client_id "
+                    "WHERE t.hash=?",
+                    (digest(form.get("token", "")),),
+                )
+                if admin_row:
+                    if admin_row["secret_hash"] is not None:
+                        if supplied_client_id != admin_row["client_id"] or not self.client_secret_matches(form):
+                            return JSONResponse({"error": "invalid_client"}, status_code=400)
+                    elif supplied_client_id is not None and supplied_client_id != admin_row["client_id"]:
+                        return JSONResponse({})
+                    self.store.execute("UPDATE admin_mcp_grants SET revoked=1 WHERE id=?", (admin_row["grant_id"],))
+                    self.store.audit("oauth:" + str(admin_row["client_id"]), "oauth.admin_revoke", admin_row["grant_id"])
                 return JSONResponse({})
 
             return await self.store.run(finish)

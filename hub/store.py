@@ -134,6 +134,9 @@ class Store:
         if not scoped and actor.startswith('mcp:'):
             grant = self.one('SELECT space_id,user_id FROM grants WHERE id=?', (actor.split(':', 2)[1],))
             if grant: sid, uid = grant['space_id'], grant['user_id']
+        elif not scoped and actor.startswith('admin_mcp:'):
+            grant = self.one('SELECT user_id FROM admin_mcp_grants WHERE id=?', (actor.split(':', 2)[1],))
+            if grant: uid = grant['user_id']
         elif actor.startswith('panel:') and uid is None:
             user = self.one('SELECT id FROM users WHERE username=?', (actor[6:],))
             if user:
@@ -167,7 +170,7 @@ class Store:
         # Conservative invalidation is safe even if the transaction rolls back.
         # No SQL text or bound value is retained in this process-local revision.
         import re
-        if re.search(r"\b(?:sessions|session_security|users|iam_users|spaces|memberships|membership_blocks|external_identities|oidc_providers|access_profiles|grants|tokens|projects|devices|external_integrations|project_integrations|external_plugin_consents|space_devices|storage_pools|storage_mappings|folders|space_source_mappings|space_sources|space_vps|vps_connections|vps_projects|project_shell_settings|space_execution_settings|project_execution_settings|gateway_[a-z_]+)\b", sql, re.I):
+        if re.search(r"\b(?:sessions|session_security|users|iam_users|spaces|memberships|membership_blocks|external_identities|oidc_providers|access_profiles|grants|tokens|admin_mcp_grants|admin_mcp_tokens|projects|devices|external_integrations|project_integrations|external_plugin_consents|space_devices|storage_pools|storage_mappings|folders|space_source_mappings|space_sources|space_vps|vps_connections|vps_projects|project_shell_settings|space_execution_settings|project_execution_settings|gateway_[a-z_]+)\b", sql, re.I):
             self.session_revision += 1
 
     def after_commit(self, callback):

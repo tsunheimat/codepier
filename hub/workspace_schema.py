@@ -64,6 +64,7 @@ def initialize(db):
         from hub.operation_output import migrate as migrate_operation_output
         migrate_operation_output(db)
         migrate_mcp_and_profile_options(db)
+        migrate_admin_mcp(db)
         return
     statement = ''
     for line in SCHEMA.splitlines(keepends=True):
@@ -130,4 +131,36 @@ def migrate_mcp_and_profile_options(db):
     db.execute("UPDATE gateway_connectors SET negotiated_protocol='streamable_http' WHERE negotiated_protocol='legacy'")
     db.execute("UPDATE gateway_connectors SET negotiated_protocol='stateless_http' WHERE negotiated_protocol='modern'")
     _migrate_policy_connector_loading(db)
+
+
+def migrate_admin_mcp(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS admin_mcp_grants (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        label TEXT NOT NULL,
+        client_id TEXT,
+        resource TEXT,
+        revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)),
+        created REAL NOT NULL,
+        identity_id TEXT REFERENCES external_identities(id),
+        user_epoch INTEGER NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS admin_mcp_tokens (
+        id TEXT PRIMARY KEY,
+        hash TEXT UNIQUE NOT NULL,
+        grant_id TEXT NOT NULL REFERENCES admin_mcp_grants(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK(kind IN ('pat','access','refresh','refresh_used')),
+        expires REAL NOT NULL,
+        created REAL NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS admin_oauth_refresh_receipts (
+        predecessor_hash TEXT PRIMARY KEY REFERENCES admin_mcp_tokens(hash) ON DELETE CASCADE,
+        grant_id TEXT NOT NULL REFERENCES admin_mcp_grants(id) ON DELETE CASCADE,
+        successor_hash TEXT NOT NULL,
+        response TEXT NOT NULL,
+        expires REAL NOT NULL
+    )""")
+    db.execute('CREATE INDEX IF NOT EXISTS admin_mcp_grants_user ON admin_mcp_grants(user_id, created DESC)')
+    db.execute('CREATE INDEX IF NOT EXISTS admin_mcp_tokens_grant ON admin_mcp_tokens(grant_id, kind)')
+    db.execute('CREATE INDEX IF NOT EXISTS admin_oauth_refresh_receipts_expiry ON admin_oauth_refresh_receipts(expires)')
 

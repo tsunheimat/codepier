@@ -1173,7 +1173,12 @@ async function renderPage(showLoading = true) {
       await loadBasics();
       html = await artifactsHTML(seq);
     } else if (page === 'settings') {
-      S.settings = await api('/api/settings');
+      const [settingsOut, adminMcpOut] = await Promise.all([
+        api('/api/settings'),
+        S.identity?.instance_admin ? api('/api/admin-mcp/tokens').catch(() => null) : Promise.resolve(null),
+      ]);
+      S.settings = settingsOut;
+      S.adminMcp = adminMcpOut;
       html = settingsHTML();
     }
     if (!showLoading) await uiWaitForPagePointer();
@@ -2381,6 +2386,29 @@ async function operationDetail(id) {
 async function consentModal(id) {
   return CodePierSpaces.consent(id);
 }
+function adminMcpHTML(s) {
+  const endpoint = s.admin_mcp_url || (s.public_url ? s.public_url + '/admin/mcp' : '/admin/mcp');
+  const tokens = S.adminMcp?.tokens || [];
+  const rows = tokens.length
+    ? `<div class="table-wrap"><table class="table"><thead><tr><th>名称</th><th>方式</th><th>管理员</th><th>状态</th><th>过期时间</th><th>操作</th></tr></thead><tbody>${tokens
+        .map(
+          (t) =>
+            `<tr><td>${esc(t.label)}</td><td>${t.kind === 'oauth' ? 'OAuth' : 'Token'}</td><td>${esc(t.owner_username || '-')}</td><td>${esc(t.status)}</td><td>${t.expires ? esc(shortTime(t.expires)) : '-'}</td><td>${
+              t.status === 'active'
+                ? `<button class="btn ghost small" type="button" data-admin-mcp-revoke="${esc(t.id)}">撤销</button>`
+                : '—'
+            }</td></tr>`,
+        )
+        .join('')}</tbody></table></div>`
+    : '<p class="form-note">尚未创建管理员 MCP 凭据。</p>';
+  return (
+    `<section class="panel"><div class="panel-head"><h2>${icon('shield')}Hub 管理 MCP</h2></div><div class="panel-body">` +
+    `<div class="field"><label>独立管理端点</label><div class="row"><input type="text" value="${esc(endpoint)}" readonly><button class="btn ghost" type="button" id="copy-admin-mcp-url">复制地址</button></div><small>独立于工作空间 /mcp，支持管理员 Bearer Token 与 OAuth 2.1（scope: <code>codepier.admin</code>），可管理 WebUI 中的全部 Hub 设置。</small></div>` +
+    notice('此端点拥有完整实例管理员权限。普通工作空间 /mcp 凭据无法访问 /admin/mcp，管理员凭据也无法访问 /mcp。', true) +
+    `<div class="spacer"></div><form id="admin-mcp-token-form"><div class="row"><div class="field"><label>凭据名称</label><input name="label" required maxlength="80" placeholder="例如：运维助手 / Claude Admin"></div><div class="field"><label>有效天数</label><input name="days" type="number" min="1" max="365" value="90" required></div></div><button class="btn primary" type="submit">创建管理员 Token</button></form>` +
+    `<div class="spacer"></div>${rows}</div></section>`
+  );
+}
 function settingsHTML() {
   const s = S.settings;
   if (!S.identity?.instance_admin)
@@ -2395,6 +2423,7 @@ function settingsHTML() {
   return (
     heading('系统设置', 'SYSTEM / SETTINGS') +
     `<div class="settings-grid"><section class="panel"><div class="panel-head"><h2>${icon('plug')}对外地址</h2></div><div class="panel-body"><form id="settings-form"><div class="field"><label>基础地址</label><input name="public_url" value="${esc(s.public_url)}" required><small>HTTP / HTTPS 均可，不带 /mcp。</small></div>${notice('只修改 MCP / OAuth 标识，不改变监听端口或 Agent 地址。变更后请重新连接并授权。')}<div class="spacer"></div><button class="btn primary" type="submit">保存地址</button></form>${uiHelp('服务信息', `<dl class="kv"><dt>版本</dt><dd>${esc(s.version)}</dd><dt>监听端口</dt><dd>${s.listen_port}（容器内）</dd><dt>MCP 协议</dt><dd>${esc(s.protocol_versions.join(' / '))}</dd><dt>数据目录</dt><dd><code>${esc(s.data_dir)}</code></dd></dl>`)}</div></section><section class="panel"><div class="panel-head"><h2>${icon('lock')}管理员密码</h2></div><div class="panel-body"><form id="password-form"><div class="field"><label>当前密码</label><input name="current_password" type="password" required autocomplete="current-password"></div><div class="field"><label>新密码</label><input name="new_password" type="password" minlength="12" maxlength="256" required autocomplete="new-password" placeholder="至少 12 位"></div><div class="field"><label>确认新密码</label><input name="confirm_password" type="password" minlength="12" required autocomplete="new-password" aria-describedby="password-match-error"><p id="password-match-error" class="field-error" role="status" hidden></p></div><p class="form-note">修改后退出全部浏览器登录，并撤销 MCP 授权；设备密钥不变。</p><button class="btn" type="submit">更新密码并退出</button></form></div></section></div>` +
+    adminMcpHTML(s) +
     CodePierPanelUpdate.html() +
     agentExecutionHelp() +
     uiHelp(
@@ -2406,6 +2435,40 @@ function settingsHTML() {
 function bindSettings() {
   if (!S.identity?.instance_admin) return;
   CodePierPanelUpdate.bind();
+  const copyAdminUrl = $('#copy-admin-mcp-url');
+  if (copyAdminUrl) {
+    copyAdminUrl.onclick = () => copy(S.settings?.admin_mcp_url || S.settings?.public_url + '/admin/mcp');
+  }
+  const adminTokenForm = $('#admin-mcp-token-form');
+  if (adminTokenForm) {
+    adminTokenForm.onsubmit = (e) => {
+      e.preventDefault();
+      const f = e.target;
+      busy($('button[type="submit"]', f), async () => {
+        const result = await post('/api/admin-mcp/tokens', {
+          label: f.elements.label.value.trim(),
+          days: Number(f.elements.days.value || 90),
+        });
+        await renderPage(false);
+        const saved = modal(
+          '保存管理员 MCP 凭据',
+          notice(result.note || '此凭据仅显示一次，请妥善保存。', true) +
+            `<dl class="kv"><dt>端点</dt><dd><code>${esc(result.endpoint)}</code></dd><dt>Header</dt><dd><code>Authorization: Bearer ${esc(result.token)}</code></dd></dl>` +
+            `<div class="code-box secret">${esc(result.token)}</div>`,
+          '<button class="btn ghost" data-action="close-modal">完成</button><button class="btn primary" data-copy-admin-token>复制凭据</button>',
+        );
+        $('[data-copy-admin-token]', saved).onclick = () => copy(result.token);
+      });
+    };
+  }
+  $$('[data-admin-mcp-revoke]').forEach((btn) => {
+    btn.onclick = () =>
+      busy(btn, async () => {
+        await post('/api/admin-mcp/tokens/' + encodeURIComponent(btn.dataset.adminMcpRevoke) + '/revoke');
+        toast('已撤销管理员 MCP 凭据');
+        await renderPage(false);
+      });
+  });
   const passwordForm = $('#password-form');
   passwordForm.addEventListener('input', () => {
     const error = $('#password-match-error', passwordForm);

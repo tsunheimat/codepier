@@ -8,10 +8,12 @@ from hub.store import Store
 from hub.access_profiles import effective_grant, validate_profile_consent
 from shared.crypto import digest, token, password_verify
 from shared.util import DevError
-from shared.workspace_contracts import WORKSPACE_SCOPE
+from shared.workspace_contracts import ADMIN_SCOPE, WORKSPACE_SCOPE
 from hub import iam
 
 from hub.auth_policy import AuthPolicy
+
+ADMIN_MCP_SCOPE_KEY = 'codepier._admin_mcp_context'
 
 
 class Auth:
@@ -24,8 +26,73 @@ class Auth:
         self.dummy = password_hash(token())
         self.login_inflight = 0
         self.resource = None
+        self.admin_resource = None
+        self._admin_mcp_sentinel = object()
+
+    def make_admin_mcp_scope(self, token_hash: str):
+        return (self._admin_mcp_sentinel, token_hash)
+
+    def _admin_mcp_context(self, request: Request):
+        ctx = request.scope.get(ADMIN_MCP_SCOPE_KEY)
+        if isinstance(ctx, tuple) and len(ctx) == 2 and ctx[0] is self._admin_mcp_sentinel and isinstance(ctx[1], str) and ctx[1]:
+            return ctx[1]
+        return None
+
+    def _validate_admin_token_hash(self, token_hash: str):
+        now = time.time()
+        row = self.store.one(
+            "SELECT g.*,t.kind AS token_kind,t.expires AS token_expires FROM admin_mcp_tokens t "
+            "JOIN admin_mcp_grants g ON g.id=t.grant_id "
+            "WHERE t.hash=? AND t.kind IN ('access','pat') AND t.expires>? AND g.revoked=0",
+            (token_hash, now),
+        )
+        if not row or (row['token_kind'] == 'access' and self.admin_resource and row['resource'] != self.admin_resource()):
+            raise DevError('INVALID_TOKEN', 'Admin MCP credential expired or revoked', 401)
+        user = iam.user_security(self.store, row['user_id'])
+        if user['epoch'] != row['user_epoch']:
+            raise DevError('INVALID_TOKEN', 'Admin MCP account credentials were revoked', 401)
+        if not user['instance_admin']:
+            raise DevError('INSTANCE_ADMIN_REQUIRED', 'Admin MCP requires an active instance administrator', 403)
+        identity = iam.check_identity(self.store, row.get('identity_id'), require_fresh=True)
+        if identity and identity['user_id'] != row['user_id']:
+            raise DevError('INVALID_TOKEN', 'External identity does not belong to this credential', 401)
+        actor = 'admin_mcp:' + row['id'] + ':' + row['label']
+        return row, user, actor
+
+    def admin_bearer(self, request: Request):
+        scheme, separator, value = request.headers.get('authorization', '').partition(' ')
+        if not separator or scheme.lower() != 'bearer':
+            raise DevError('TOKEN_REQUIRED', 'An Admin MCP Bearer credential is required', 401)
+        value = value.strip()
+        if not value or len(value) > 500:
+            raise DevError('INVALID_TOKEN', 'Invalid credential', 401)
+        token_hash = digest(value)
+        row, user, actor = self._validate_admin_token_hash(token_hash)
+        iam.audit_context.set((self.store, actor, None, user['id']))
+        return Principal(
+            actor, user['id'], {'read'}, [],
+            grant_id=None, admin=False, profile_id=None, space_id=None,
+            instance_admin=True, user_epoch=user['epoch'], identity_id=row.get('identity_id'),
+            session_hash='', token_hash='', admin_token_hash=token_hash,
+        )
 
     def session(self, request: Request):
+        admin_hash = self._admin_mcp_context(request)
+        if admin_hash:
+            row, user, actor = self._validate_admin_token_hash(admin_hash)
+            return {
+                'id_hash': '',
+                'user_id': user['id'],
+                'username': user['username'],
+                'csrf': '',
+                'expires': row['token_expires'],
+                'identity_id': row.get('identity_id'),
+                'user_epoch': user['epoch'],
+                'instance_admin': True,
+                'authenticated_at': row['created'],
+                'admin_mcp_actor': actor,
+                'admin_mcp_token_hash': admin_hash,
+            }
         cookie = request.cookies.get("rd_session", "")
         if not cookie:
             raise DevError("LOGIN_REQUIRED", "请先登录面板", 401)
@@ -146,6 +213,8 @@ class Auth:
     def session_write(self, request: Request):
         # Account-local logout/revocation/linking must remain possible when
         # Space membership or periodic entitlement freshness has expired.
+        if self._admin_mcp_context(request):
+            return self.session(request)
         session = self.session(request)
         self.check_origin(request)
         if not __import__('hmac').compare_digest(request.headers.get("x-rd-csrf", "").encode("utf-8"), session["csrf"].encode("utf-8")):
@@ -172,9 +241,15 @@ class Auth:
                         raise DevError('RESOURCE_NOT_FOUND', 'Resource not found', 404)
                     space_id = row['space_id']
                     break
-        principal = Principal('panel:'+session['username'], session['user_id'], {'read'}, [],
-                              space_id=space_id, identity_id=session['identity_id'],
-                              user_epoch=session['user_epoch'], session_hash=session['id_hash'])
+        if session.get('admin_mcp_actor'):
+            principal = Principal(session['admin_mcp_actor'], session['user_id'], {'read'}, [],
+                                  space_id=space_id, identity_id=session['identity_id'],
+                                  user_epoch=session['user_epoch'], session_hash='',
+                                  admin_token_hash=session['admin_mcp_token_hash'])
+        else:
+            principal = Principal('panel:'+session['username'], session['user_id'], {'read'}, [],
+                                  space_id=space_id, identity_id=session['identity_id'],
+                                  user_epoch=session['user_epoch'], session_hash=session['id_hash'])
         principal = iam.live_principal(self.store, principal)
         from hub.resource_context import in_resource, project_context
         path = request.url.path
@@ -325,4 +400,39 @@ class Auth:
         result = {'grant_id':gid,'connection_id':gid}
         if issue_token:
             result.update(token=secret, expires=now+days*86400)
+        return result
+
+    def issue_admin_grant(self, principal: Principal, label: str, days: int = 90,
+                          client_id=None, *, issue_token=True):
+        if type(days) is not int or not 1 <= days <= 365:
+            raise DevError('INVALID_ARGUMENTS', 'Token lifetime must be between 1 and 365 days')
+        from hub.workspace_mutations import label_key
+        label, _ = label_key(label)
+        gid, tid, secret = 'admg_' + token(16), 'admt_' + token(16), 'rdadm_' + token()
+        now = time.time()
+        with self.store.transaction():
+            principal = iam.live_principal(self.store, principal)
+            if principal.grant_id or not principal.instance_admin:
+                raise DevError('INSTANCE_ADMIN_REQUIRED', '此操作需要实例管理员权限', 403)
+            resource = self.admin_resource() if (client_id is not None and self.admin_resource) else None
+            self.store.db.execute(
+                'INSERT INTO admin_mcp_grants(id,user_id,label,client_id,resource,revoked,created,identity_id,user_epoch) '
+                'VALUES(?,?,?,?,?,0,?,?,?)',
+                (gid, principal.user_id, label, client_id, resource, now, principal.identity_id, principal.user_epoch),
+            )
+            if issue_token:
+                self.store.db.execute(
+                    "INSERT INTO admin_mcp_tokens(id,hash,grant_id,kind,expires,created) VALUES(?,?,?,'pat',?,?)",
+                    (tid, digest(secret), gid, now + days * 86400, now),
+                )
+            self.store.audit(
+                principal.actor,
+                'admin_mcp.oauth_consent' if client_id is not None else 'admin_mcp.token_created',
+                gid,
+                detail={'label': label, 'client_id': client_id, 'days': days if issue_token else None},
+                commit=False,
+            )
+        result = {'grant_id': gid, 'id': gid, 'label': label, 'created': now}
+        if issue_token:
+            result.update(token=secret, expires=now + days * 86400)
         return result

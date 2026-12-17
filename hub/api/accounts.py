@@ -70,6 +70,7 @@ def make_accounts_router(context: HubContext):
                     raise DevError("PASSWORD_CHANGED", "密码已变化，请重新登录后重试", 409)
                 store.db.execute("DELETE FROM sessions WHERE user_id=?", (principal.user_id,))
                 store.db.execute("UPDATE grants SET revoked=1 WHERE user_id=?", (principal.user_id,))
+                store.db.execute("UPDATE admin_mcp_grants SET revoked=1 WHERE user_id=?", (principal.user_id,))
             store.audit(principal.actor, "auth.password_changed", detail={"all_sessions_and_grants_revoked": True})
             return {"ok": True, "relogin_required": True}
 

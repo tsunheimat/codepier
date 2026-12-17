@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serial
 from shared.util import valid_json_value
 
 WORKSPACE_SCOPE = 'codepier.workspace'
+ADMIN_SCOPE = 'codepier.admin'
 CAPABILITIES = frozenset({'read', 'write', 'execute', 'computer'})
 IDENTIFIER = re.compile(r'^[A-Za-z0-9_-]{1,100}$')
 

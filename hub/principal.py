@@ -17,6 +17,7 @@ class Principal:
     identity_id: str | None = None
     session_hash: str = ""
     token_hash: str = ""
+    admin_token_hash: str = ""
 
 
 
@@ -45,6 +46,20 @@ def validate_credential(store, principal):
         resource = getattr(store, "oauth_resource", None)
         if row["token_kind"] == "access" and resource and row["resource"] != resource():
             raise DevError("INVALID_TOKEN", "凭据的资源标识已改变", 401)
+    if principal.admin_token_hash:
+        row = store.one(
+            "SELECT g.*,t.kind AS token_kind FROM admin_mcp_tokens t JOIN admin_mcp_grants g ON g.id=t.grant_id "
+            "WHERE t.hash=? AND t.kind IN ('access','pat') AND t.expires>? AND g.revoked=0",
+            (principal.admin_token_hash, time.time()),
+        )
+        if not row or row["user_id"] != principal.user_id or row["user_epoch"] != principal.user_epoch:
+            raise DevError("INVALID_TOKEN", "Admin MCP credential expired or revoked", 401)
+        admin_resource = getattr(store, "admin_oauth_resource", None)
+        if row["token_kind"] == "access" and admin_resource and row["resource"] != admin_resource():
+            raise DevError("INVALID_TOKEN", "Admin MCP credential resource mismatch", 401)
+        user = store.one("SELECT active,instance_admin,epoch FROM iam_users WHERE user_id=?", (principal.user_id,))
+        if not user or not user["active"] or not user["instance_admin"] or user["epoch"] != row["user_epoch"]:
+            raise DevError("INSTANCE_ADMIN_REQUIRED", "Admin MCP credential no longer holds instance administrator privileges", 403)
     return principal
 
 

@@ -326,6 +326,7 @@ def make_iam_router(auth, runtime):
                 store.db.execute('UPDATE iam_users SET active=?,instance_admin=?,version=version+1,epoch=epoch+1 WHERE user_id=?', (int(body.active), int(body.instance_admin), user_id))
                 store.db.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
                 store.db.execute('UPDATE grants SET revoked=1 WHERE user_id=?', (user_id,))
+                store.db.execute('UPDATE admin_mcp_grants SET revoked=1 WHERE user_id=?', (user_id,))
                 wake(principal, 'user.updated', user_id, body.model_dump())
                 return store.all('SELECT id FROM devices WHERE owner_user_id=?', (user_id,)) if not body.active else []
         for device in await store.run(update):

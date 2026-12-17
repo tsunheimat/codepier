@@ -16,7 +16,7 @@ from shared.util import DevError
 
 def require_settings_access(runtime, principal, device_id, *, online=False):
     principal = iam.live_principal(runtime.store, principal)
-    if principal.grant_id or not principal.actor.startswith('panel:'):
+    if principal.grant_id or not principal.actor.startswith(('panel:', 'admin_mcp:')):
         raise DevError('PANEL_REQUIRED', 'Runner settings require a device-owning panel account', 403)
     device = iam.require_device(runtime.store, replace(principal, space_id=None), device_id, manage=True)
     require_external_device(runtime.store, device_id)

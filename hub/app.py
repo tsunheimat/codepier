@@ -44,6 +44,7 @@ from hub.panel_update import make_panel_update_router
 from hub.integrations import CallTimingMiddleware
 from hub.mcp_request_audit import MCPRequestAuditMiddleware
 from hub.mcp import make_router
+from hub.admin_mcp import make_admin_mcp_router
 from hub.oauth import OAuth
 from shared.panel_maintenance import PanelMaintenance, PanelMaintenanceMiddleware
 from shared.instance_lock import InstanceLock
@@ -131,6 +132,7 @@ def create_app(data_dir: str | None = None):
             app.include_router(make(auth, runtime))
         app.include_router(runtime.oauth.router)
         app.include_router(make_router(auth, runtime, public_url))
+        app.include_router(make_admin_mcp_router(auth, runtime, public_url))
         for make in (make_artifact_router, make_native_router,
                      make_vps_router, make_vps_terminal_router, make_panel_update_router):
             app.include_router(make(auth, runtime))

@@ -46,7 +46,7 @@ def operation_rows(store, principal,limit=40, offset=0, status="", project="", s
     for column,value in [('o.state',status),('o.project_id',project)]:
         if value:
             where.append(column+'=?');args.append(value)
-    if source in {"mcp", "panel"}:
+    if source in {"mcp", "panel", "admin_mcp"}:
         where.append("o.actor LIKE ?");args.append(source+":%")
     sql = "SELECT o.id,o.space_id,o.device_id,o.project_id,o.actor,o.tool,o.state,o.created,o.updated,o.error,o.attempts,o.accepted_at,o.deadline,o.cancel_requested,o.transport_error,p.alias,d.name AS device_name FROM operations o LEFT JOIN projects p ON p.id=o.project_id LEFT JOIN devices d ON d.id=o.device_id"
     rows=store.all(sql+' WHERE '+' AND '.join(where)+' ORDER BY o.created DESC,o.id LIMIT ? OFFSET ?',(*args,limit,offset))
@@ -78,7 +78,7 @@ def audit_rows(store, principal,limit=40, offset=0, query="", status="", source=
     if status:
         where.append("status=?")
         args.append(status)
-    if source in {"mcp", "panel", "device"}:
+    if source in {"mcp", "panel", "device", "admin_mcp"}:
         where.append("actor LIKE ?")
         args.append(source + ":%")
     sql = "SELECT * FROM audit" + (" WHERE " + " AND ".join(where) if where else "")

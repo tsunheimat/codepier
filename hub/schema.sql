@@ -588,3 +588,36 @@ CREATE TRIGGER workspace_execution_sessions_grant_id_insert BEFORE INSERT ON exe
 CREATE TRIGGER workspace_execution_sessions_grant_id_update BEFORE UPDATE ON execution_sessions
  WHEN NEW.grant_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM grants WHERE id=NEW.grant_id AND space_id=NEW.space_id)
  BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
+
+CREATE TABLE admin_mcp_grants (
+ id TEXT PRIMARY KEY,
+ user_id TEXT NOT NULL REFERENCES users(id),
+ label TEXT NOT NULL,
+ client_id TEXT,
+ resource TEXT,
+ revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)),
+ created REAL NOT NULL,
+ identity_id TEXT REFERENCES external_identities(id),
+ user_epoch INTEGER NOT NULL
+);
+
+CREATE TABLE admin_mcp_tokens (
+ id TEXT PRIMARY KEY,
+ hash TEXT UNIQUE NOT NULL,
+ grant_id TEXT NOT NULL REFERENCES admin_mcp_grants(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL CHECK(kind IN ('pat','access','refresh','refresh_used')),
+ expires REAL NOT NULL,
+ created REAL NOT NULL
+);
+
+CREATE TABLE admin_oauth_refresh_receipts (
+ predecessor_hash TEXT PRIMARY KEY REFERENCES admin_mcp_tokens(hash) ON DELETE CASCADE,
+ grant_id TEXT NOT NULL REFERENCES admin_mcp_grants(id) ON DELETE CASCADE,
+ successor_hash TEXT NOT NULL,
+ response TEXT NOT NULL,
+ expires REAL NOT NULL
+);
+
+CREATE INDEX admin_mcp_grants_user ON admin_mcp_grants(user_id, created DESC);
+CREATE INDEX admin_mcp_tokens_grant ON admin_mcp_tokens(grant_id, kind);
+CREATE INDEX admin_oauth_refresh_receipts_expiry ON admin_oauth_refresh_receipts(expires);

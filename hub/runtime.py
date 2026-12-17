@@ -1146,7 +1146,7 @@ class Runtime:
                     return
             # Never trust a client-supplied origin, UA or project field. Durable
             # actor/grant columns originate from Auth, not tool arguments.
-            panel = not op['grant_id'] and op['actor'].startswith('panel:')
+            panel = not op['grant_id'] and op['actor'].startswith(('panel:', 'admin_mcp:'))
             grant = self.store.one('SELECT * FROM grants WHERE id=?', (op['grant_id'],)) if op['grant_id'] else None
             try:
                 delivery_principal = self.operation_principal(op, request)

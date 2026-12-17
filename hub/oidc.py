@@ -422,6 +422,7 @@ class OIDCService:
         self.store.db.execute('DELETE FROM sessions WHERE id_hash IN (SELECT session_hash FROM session_security WHERE identity_id=?)',(identity['id'],))
         if revoke:
             self.store.db.execute('UPDATE grants SET revoked=1 WHERE identity_id=?',(identity['id'],))
+            self.store.db.execute('UPDATE admin_mcp_grants SET revoked=1 WHERE identity_id=?',(identity['id'],))
             self.store.db.execute('UPDATE external_identities SET upstream_tokens=NULL WHERE id=?',(identity['id'],))
             # Cancel link attempts begun before unlink, including a callback
             # currently awaiting the provider. provision() rechecks this row in

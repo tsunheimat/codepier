@@ -23,7 +23,7 @@ def make_settings_router(context: HubContext):
     @database_endpoint(store)
     def settings(request: Request):
         principal = auth.panel(request)
-        return {"public_url": public_url(), "mcp_url": public_url() + "/mcp", "http_supported": True, "version": VERSION,
+        return {"public_url": public_url(), "mcp_url": public_url() + "/mcp", "admin_mcp_url": public_url() + "/admin/mcp", "http_supported": True, "version": VERSION,
             "protocol_versions": sorted(VERSIONS), "tools": tool_definitions(), "instructions": INSTRUCTIONS,
             "single_process": True, "reliability": {"queue_ttl_seconds": runtime.queue_seconds, "call_wait_seconds": runtime.wait_seconds, "delivery_retry_seconds": runtime.retry_seconds, "durable_queue": True}, "listen_port": config.port, "data_dir": str(store.directory) if principal.instance_admin else "", "instance_admin":principal.instance_admin,
             "oauth": {"authorization_endpoint": public_url() + "/oauth/authorize", "token_endpoint": public_url() + "/oauth/token", "registration_endpoint": public_url() + "/oauth/register"}}

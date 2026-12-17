@@ -141,7 +141,7 @@ class MCPRequestAuditMiddleware:
         self.gate = gate or RateGate()
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http' or scope.get('path') != '/mcp':
+        if scope['type'] != 'http' or scope.get('path') not in {'/mcp', '/admin/mcp'}:
             return await self.app(scope, receive, send)
         sampled, suppressed = self.gate.admit()
         if suppressed: write_event({'stage': 'sampling_summary', 'suppressed_requests': suppressed})

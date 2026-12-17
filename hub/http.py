@@ -54,7 +54,7 @@ def install_http_behaviors(app):
         # Preserve the framework default 500 body and exception propagation.
         # ServerErrorMiddleware sits outside user middleware, so attach the
         # already-generated ID here as well. Never expose exception text.
-        headers = error_headers(request.scope) if request.url.path == "/mcp" else {}
+        headers = error_headers(request.scope) if request.url.path in {"/mcp", "/admin/mcp"} else {}
         return PlainTextResponse("Internal Server Error", status_code=500, headers=headers)
 
     @app.exception_handler(DevError)

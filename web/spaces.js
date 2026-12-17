@@ -2592,6 +2592,59 @@ window.CodePierSpaces = (() => {
 
   async function consent(id, preferredProfile = '') {
     const request = await api('/api/oauth/requests/' + enc(id));
+    if (request.kind === 'admin') {
+      const version = request.selection_version;
+      const canApprove = Boolean(request.instance_admin);
+      const d = modal(
+        '确认 Hub 管理 MCP 授权',
+        `<p><strong>${esc(request.client_name)}</strong> 请求连接到 CodePier Hub 管理端点。</p>` +
+          `<dl class="kv"><dt>客户端</dt><dd>${esc(request.client_id)}</dd><dt>回调</dt><dd class="ws-wrap">${esc(request.redirect_uri)}</dd><dt>资源</dt><dd class="ws-wrap">${esc(request.resource)}</dd><dt>权限范围</dt><dd><code>${esc((request.scopes || []).join(' '))}</code></dd></dl>` +
+          notice(
+            canApprove
+              ? '此授权将授予完整的 Hub 实例管理员权限（可修改系统设置、用户、OIDC、设备、工作空间、Profile、MCP 网关等全部 WebUI 配置）。随时可在「系统设置 → Hub 管理 MCP」中撤销。'
+              : '当前账号不是实例管理员，无法批准 Hub 管理 MCP 授权。请拒绝此请求或切换实例管理员账号。',
+            true,
+          ) +
+          (canApprove
+            ? check('confirm_admin_access', '我明确确认授予此客户端完整 CodePier Hub 实例管理权限')
+            : '') +
+          '<p data-consent-status role="status"></p>',
+        '<button class="btn ghost" data-consent-deny>拒绝</button>' +
+          (canApprove
+            ? '<button class="btn primary" data-consent-allow disabled>确认授予管理权限</button>'
+            : ''),
+        true,
+        false,
+      );
+      const allow = $('[data-consent-allow]', d),
+        deny = $('[data-consent-deny]', d),
+        confirmBox = $('[name="confirm_admin_access"]', d),
+        status = $('[data-consent-status]', d);
+      if (confirmBox && allow) {
+        confirmBox.onchange = () => {
+          allow.disabled = !confirmBox.checked;
+        };
+      }
+      const decideAdmin = async (yes) => {
+        if (allow) allow.disabled = true;
+        if (deny) deny.disabled = true;
+        try {
+          const response = await post('/api/oauth/requests/' + enc(id) + '/decide', {
+            allow: yes,
+            selection_version: version,
+            ...(yes ? { confirm_admin_access: Boolean(confirmBox && confirmBox.checked) } : {}),
+          });
+          location.assign(response.redirect);
+        } catch (error) {
+          status.textContent = error.message;
+          if (deny) deny.disabled = false;
+          if (allow && confirmBox) allow.disabled = !confirmBox.checked;
+        }
+      };
+      if (deny) deny.onclick = () => decideAdmin(false);
+      if (allow) allow.onclick = () => decideAdmin(true);
+      return d;
+    }
     let version = request.selection_version,
       selected = '',
       profiles = [],
