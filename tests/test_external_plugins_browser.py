@@ -4,19 +4,15 @@ import uuid
 from urllib.parse import urlsplit
 
 import pytest
-from playwright.sync_api import sync_playwright, expect
+from playwright.sync_api import expect
 
 from tests.external_plugin_support import plugin_env, setup, invoke, code
 from tests.identity_fixtures import set_member, must
 
 
 @pytest.fixture(params=['chromium', 'webkit'])
-def plugin_browser(request):
-    with sync_playwright() as pw:
-        executable = os.getenv('CODEPIER_TEST_CHROMIUM_EXECUTABLE') if request.param == 'chromium' else None
-        browser = getattr(pw, request.param).launch(**({'executable_path': executable} if executable else {}))
-        yield browser
-        browser.close()
+def plugin_browser(request, chat_browser_pool):
+    return chat_browser_pool(request.param)
 
 
 def open_page(browser, value, user, width):

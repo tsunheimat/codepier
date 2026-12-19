@@ -37,6 +37,7 @@ def module_tiers(filename):
         if isinstance(node, ast.ImportFrom) and node.module:
             imports.add(node.module)
             if (node.module == 'tests.support' and any(alias.name in {'running_stack', 'Stack'} for alias in node.names)
+                    or node.module == 'tests.workspace_stack' and any(alias.name in {'workspace_stack', 'WorkspaceStack'} for alias in node.names)
                     or node.module == 'tests.routing_support' and any(alias.name in {'routing_stack', 'RoutingFixture'} for alias in node.names)):
                 shared_stack = True
         elif isinstance(node, ast.Import):

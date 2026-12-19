@@ -194,3 +194,34 @@ def test_large_collection_has_linear_node_parsing_budget():
     assert sum(len(job['nodeids']) for job in jobs) == len(nodes)
     assert all(job['selectors'] == [job['module']] for job in jobs)
     assert CountedNode.splits <= 3 * len(nodes)
+
+
+def test_weighted_lpt_sharding_balances_heavy_modules_deterministically():
+    nodes = [f'tests/test_m{i}.py::test_case' for i in range(6)]
+    weights = {'test_m0': 200.0, 'test_m1': 180.0, 'test_m2': 100.0, 'test_m3': 90.0, 'test_m4': 50.0, 'test_m5': 40.0}
+    shards = [plan_jobs(nodes, shard_index=i, shard_count=2, weights=weights) for i in range(2)]
+    all_nodes = [n for shard in shards for job in shard for n in job['nodeids']]
+    assert sorted(all_nodes) == sorted(nodes)
+    assert len(all_nodes) == len(set(all_nodes))
+    loads = [sum(weights[job['name']] for job in shard) for shard in shards]
+    assert abs(loads[0] - loads[1]) <= 20.0
+
+
+def test_unit_batching_groups_only_pure_unit_modules_preserving_all_cases():
+    nodes = [
+        'tests/test_u1.py::test_a', 'tests/test_u2.py::test_b', 'tests/test_u3.py::test_c',
+        'tests/test_browser.py::test_ui', 'tests/test_serial.py::test_s',
+    ]
+    markers = {
+        'tests/test_browser.py::test_ui': ['browser'],
+        'tests/test_serial.py::test_s': ['serial_regression'],
+    }
+    jobs = plan_jobs(nodes, markers, batch_unit_size=2)
+    actual = [n for job in jobs for n in job['nodeids']]
+    assert sorted(actual) == sorted(nodes)
+    assert len(actual) == len(set(actual))
+    batched = [job for job in jobs if job['name'].startswith('unit-batch-')]
+    assert len(batched) == 1
+    assert batched[0]['selectors'] == ['tests/test_u1.py', 'tests/test_u2.py']
+    assert any(job['name'] == 'test_browser' and job['limited'] for job in jobs)
+    assert any(job['name'] == 'test_serial' and job['exclusive'] for job in jobs)

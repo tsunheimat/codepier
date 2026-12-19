@@ -1,6 +1,6 @@
 """Real loopback Hub + outbound Agent used by integration and browser tests."""
 from __future__ import annotations
-import contextlib, json, os, socket, subprocess, sys, time, uuid
+import atexit, contextlib, json, os, shutil, socket, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 import httpx
 from hub.store import Store
@@ -77,6 +77,39 @@ def wait_for_agent(process, is_online, timeout=45):
     raise AssertionError(f'Fixture Agent did not become online within {timeout}s: {last}; inspect its preserved agent.log')
 
 
+_PROJECT_TEMPLATE_DIR = None
+
+
+def _ensure_project_template() -> Path:
+    global _PROJECT_TEMPLATE_DIR
+    if _PROJECT_TEMPLATE_DIR is not None and Path(_PROJECT_TEMPLATE_DIR.name).is_dir():
+        return Path(_PROJECT_TEMPLATE_DIR.name)
+    _PROJECT_TEMPLATE_DIR = tempfile.TemporaryDirectory(prefix='codepier-fixture-repos-')
+    atexit.register(_PROJECT_TEMPLATE_DIR.cleanup)
+    root = Path(_PROJECT_TEMPLATE_DIR.name)
+    for name in ('Imago', 'Nexus', 'Lumen'):
+        path = root / name
+        path.mkdir()
+        (path / 'src').mkdir()
+        (path / 'tests').mkdir()
+        (path / 'README.md').write_text('# ' + name + '\n\nIntegration fixture, not user repository.\n', encoding='utf-8')
+        (path / 'src' / 'main.py').write_text(
+            '"""Local development workspace."""\n\ndef greeting(name: str) -> str:\n    return f"Hello, {name}!"\n\nif __name__ == "__main__":\n    print(greeting("CodePier"))\n',
+            encoding='utf-8',
+        )
+        (path / 'tests' / 'test_main.py').write_text('def test_example():\n    assert 2 + 2 == 4\n', encoding='utf-8')
+        (path / '.env').write_text('SECRET=never-return-this\n')
+        subprocess.run(['git', 'init', '-q', str(path)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(path), 'add', 'README.md', 'src', 'tests'], check=True, capture_output=True)
+        subprocess.run(
+            ['git', '-C', str(path), '-c', 'user.name=CodePier Test', '-c', 'user.email=codepier@example.invalid',
+             'commit', '-qm', 'Initial test fixture'],
+            check=True,
+            capture_output=True,
+        )
+    return root
+
+
 class Stack:
     def __init__(self, directory, *, space_label=None):
         self.directory=Path(directory); self.directory.mkdir(parents=True,exist_ok=True)
@@ -84,19 +117,11 @@ class Stack:
             s.bind(('127.0.0.1',0)); self.port=s.getsockname()[1]
         self.url=f'http://127.0.0.1:{self.port}'
         self.password='Integration-only-'+token(18)
-        self.root=self.directory/'projects'; self.root.mkdir()
-        self.imago=self.root/'Imago'; self.imago.mkdir()
-        self.nexus=self.root/'Nexus'; self.nexus.mkdir()
-        self.lumen=self.root/'Lumen'; self.lumen.mkdir()
-        for path in (self.imago,self.nexus,self.lumen):
-            (path/'src').mkdir(); (path/'tests').mkdir()
-            (path/'README.md').write_text('# '+path.name+'\n\nIntegration fixture, not user repository.\n',encoding='utf-8')
-            (path/'src'/'main.py').write_text('"""Local development workspace."""\n\ndef greeting(name: str) -> str:\n    return f"Hello, {name}!"\n\nif __name__ == "__main__":\n    print(greeting("CodePier"))\n',encoding='utf-8')
-            (path/'tests'/'test_main.py').write_text('def test_example():\n    assert 2 + 2 == 4\n',encoding='utf-8')
-            (path/'.env').write_text('SECRET=never-return-this\n')
-            subprocess.run(['git','init','-q',str(path)],check=True,capture_output=True)
-            subprocess.run(['git','-C',str(path),'add','README.md','src','tests'],check=True,capture_output=True)
-            subprocess.run(['git','-C',str(path),'-c','user.name=CodePier Test','-c','user.email=codepier@example.invalid','commit','-qm','Initial test fixture'],check=True,capture_output=True)
+        self.root=self.directory/'projects'
+        shutil.copytree(_ensure_project_template(), self.root)
+        self.imago=self.root/'Imago'
+        self.nexus=self.root/'Nexus'
+        self.lumen=self.root/'Lumen'
         self.hubdir=self.directory/'hub-data'
         store=Store(self.hubdir)
         self.user_id=uuid.uuid4().hex

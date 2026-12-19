@@ -95,11 +95,20 @@ def main():
     parser.add_argument('--shard-index', type=int, default=0)
     parser.add_argument('--coverage', action='store_true', help='Capture parent/child Python coverage without a legacy whole-suite threshold')
     parser.add_argument('--timeout', type=int, default=900)
+    parser.add_argument('--batch-unit', type=int, default=1, help='Batch up to N pure-unit modules into one pytest process to cut interpreter startup overhead')
+    parser.add_argument('--weights', type=Path, default=None, help='Optional JSON map of module/job durations for deterministic LPT shard balancing')
     args = parser.parse_args()
     if not 1 <= args.workers <= available_workers():
         parser.error(f'--workers must be between 1 and {available_workers()} available CPUs')
     if not 1 <= args.shard_count <= 64 or not 0 <= args.shard_index < args.shard_count:
         parser.error('Require 1 <= --shard-count <= 64 and 0 <= --shard-index < --shard-count')
+    if args.batch_unit < 1:
+        parser.error('--batch-unit must be >= 1')
+    weights = None
+    if args.weights is not None:
+        weights = json.loads(args.weights.read_text(encoding='utf-8'))
+        if not isinstance(weights, dict):
+            parser.error('--weights JSON must be an object mapping job/module names to seconds')
     if args.coverage:
         import importlib.util
         if importlib.util.find_spec('pytest_cov') is None:
@@ -114,6 +123,8 @@ def main():
     (plugin_dir/'codepier_regression_capture.py').write_text(PLUGIN)
     env = {**os.environ, 'PYTHONPATH':os.pathsep.join([str(plugin_dir),str(ROOT)]),
            'PYTHONUNBUFFERED':'1', 'PYTEST_ADDOPTS':''}
+    if os.getenv('CODEPIER_SAVE_EVIDENCE') != '1':
+        env.setdefault('CODEPIER_SKIP_EVIDENCE_SCREENSHOTS', '1')
     compat = ROOT/('.venv-compat/Scripts/python.exe' if os.name == 'nt' else '.venv-compat/bin/python')
     if 'MCP_COMPAT_PYTHON' not in env and compat.is_file(): env['MCP_COMPAT_PYTHON'] = str(compat)
     env.update(CODEPIER_COLLECTION=str(output/'collection.json'),CODEPIER_EVENTS=str(output/'collection-events.jsonl'),CODEPIER_MARKERS=str(output/'markers.json'))
@@ -128,10 +139,11 @@ def main():
         return result.returncode
     full_collection = json.loads((output/'collection.json').read_text())
     markers = json.loads((output/'markers.json').read_text())
-    jobs = plan_jobs(full_collection, markers, shard_index=args.shard_index, shard_count=args.shard_count)
+    jobs = plan_jobs(full_collection, markers, shard_index=args.shard_index, shard_count=args.shard_count,
+                     weights=weights, batch_unit_size=args.batch_unit)
     selected = {nodeid for job in jobs for nodeid in job['nodeids']}
     expected = [nodeid for nodeid in full_collection if nodeid in selected]
-    modules = sorted({job['module'] for job in jobs})
+    modules = sorted({nodeid.split('::', 1)[0] for nodeid in expected})
     write_json(output/'plan.json', jobs)
     exclusive_jobs = [job for job in jobs if job.get('exclusive')]
     limited_jobs = [job for job in jobs if not job.get('exclusive') and job.get('limited')]

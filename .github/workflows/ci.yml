@@ -3,19 +3,381 @@ name: CodePier CI
 on:
   push:
     branches: [main]
+    tags: ['v*.*.*']
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    # Nightly exhaustive cross-platform release acceptance (03:17 UTC+8).
+    - cron: '17 19 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'CI depth: full (3-OS exhaustive release proof), auto (tiered), or fast (PR gate)'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - auto
+          - fast
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: >-
+    ci-${{ github.workflow }}-${{
+      (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ci:full')
+      && format('noop-label-{0}', github.run_id)
+      || (github.event_name == 'schedule' || github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode || 'full') == 'full'))
+      && format('full-{0}-{1}', github.event_name, github.ref)
+      || github.ref
+    }}
+  cancel-in-progress: >-
+    ${{
+      github.ref_type != 'tag'
+      && github.event_name != 'schedule'
+      && !(github.event_name == 'workflow_dispatch' && (github.event.inputs.mode || 'full') == 'full')
+      && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ci:full')
+    }}
 
 jobs:
+  preflight:
+    name: Preflight lint, assets, release check & routing
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      full_acceptance: ${{ steps.filter.outputs.full_acceptance }}
+      code_changed: ${{ steps.filter.outputs.code_changed }}
+      web_changed: ${{ steps.filter.outputs.web_changed }}
+      oidc_changed: ${{ steps.filter.outputs.oidc_changed }}
+      windows_changed: ${{ steps.filter.outputs.windows_changed }}
+      windows_service_changed: ${{ steps.filter.outputs.windows_service_changed }}
+      deps_changed: ${{ steps.filter.outputs.deps_changed }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Classify changed paths and CI tier
+        id: filter
+        shell: bash
+        env:
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          DISPATCH_MODE: ${{ github.event.inputs.mode || 'auto' }}
+          BEFORE_SHA: ${{ github.event.before || '' }}
+        run: |
+          python3 scripts/ci_path_filter.py \
+            --event "$GITHUB_EVENT_NAME" \
+            --ref-type "$GITHUB_REF_TYPE" \
+            --before "$BEFORE_SHA" \
+            --dispatch-mode "$DISPATCH_MODE" \
+            --pr-labels "$PR_LABELS"
+      - name: Read source VERSION and verify release consistency (stdlib only)
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(python3 -c 'from scripts.build_source_bundle import source_version; print(source_version())')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          python3 scripts/check_release.py
+          git diff --check
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        if: steps.filter.outputs.code_changed == 'true' || steps.filter.outputs.web_changed == 'true'
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.filter.outputs.code_changed == 'true' || steps.filter.outputs.web_changed == 'true'
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements*.txt') }}
+          restore-keys: uv-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: steps.filter.outputs.code_changed == 'true' || steps.filter.outputs.web_changed == 'true'
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/mcp-apps/package-lock.json
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: node-modules
+        if: steps.filter.outputs.code_changed == 'true' || steps.filter.outputs.web_changed == 'true'
+        with:
+          path: web/mcp-apps/node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/mcp-apps/package-lock.json') }}
+      - name: Install hash-verified Python tools (uv fast path)
+        if: steps.filter.outputs.code_changed == 'true' || steps.filter.outputs.web_changed == 'true'
+        shell: bash
+        run: |
+          if command -v uv >/dev/null 2>&1; then
+            uv venv .venv --python "$(which python3)"
+            uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
+          else
+            python -m venv .venv
+            .venv/bin/python -m pip install --require-hashes -r requirements-dev.txt
+          fi
+      - name: Verify reproducible browser build, formatting and release inputs
+        if: steps.filter.outputs.code_changed == 'true' || steps.filter.outputs.web_changed == 'true'
+        shell: bash
+        run: |
+          if [[ "${{ steps.node-modules.outputs.cache-hit }}" != "true" ]]; then
+            npm --prefix web/mcp-apps ci --ignore-scripts
+          fi
+          npm --prefix web/mcp-apps run format:check
+          npm --prefix web/mcp-apps run build
+          .venv/bin/python scripts/build_integration_assets.py
+          .venv/bin/python scripts/build_web_assets.py --check
+          git diff --exit-code -- web
+      - name: Static and type checks
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: bash
+        run: |
+          .venv/bin/python -m ruff check agent hub shared scripts tests
+          .venv/bin/python -m mypy
+      - name: Dependency advisories (on dependency changes, full runs, or code/web pushes)
+        if: >-
+          steps.filter.outputs.deps_changed == 'true'
+          || steps.filter.outputs.full_acceptance == 'true'
+          || (github.event_name == 'push' && (steps.filter.outputs.code_changed == 'true' || steps.filter.outputs.web_changed == 'true'))
+        shell: bash
+        run: |
+          if command -v uv >/dev/null 2>&1; then
+            uv venv .venv-compat --python "$(which python3)"
+            uv pip install --python .venv-compat/bin/python --require-hashes -r requirements-compat.txt
+          else
+            python -m venv .venv-compat
+            .venv-compat/bin/python -m pip install --require-hashes -r requirements-compat.txt
+          fi
+          .venv/bin/python -m pip_audit --local
+          .venv/bin/python -m pip_audit --path .venv-compat/lib/python3.13/site-packages
+          npm --prefix web/mcp-apps audit
+      - name: Build and verify public source archive once for full acceptance
+        if: steps.filter.outputs.full_acceptance == 'true'
+        shell: bash
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          .venv/bin/python scripts/build_source_bundle.py --public
+          .venv/bin/python scripts/check_release.py --bundle "dist/codepier-$VERSION-source.zip" --output dist/public-check.json
+          .venv/bin/python scripts/check_release.py --panel-update --bundle "dist/codepier-$VERSION-source.zip" --output dist/panel-update-check.json
+      - name: Retain verified public source archive for shards
+        if: steps.filter.outputs.full_acceptance == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: public-source-bundle-${{ github.run_id }}
+          path: |
+            dist/codepier-*-source*.zip
+            dist/codepier-*-source*.manifest.json
+            dist/public-check.json
+            dist/panel-update-check.json
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Tier 1 / Tier 2: Fast PR & Main Branch Verification (minutes, not hours)
+  # ---------------------------------------------------------------------------
+  fast-unit:
+    name: Fast unit suite (Linux, 4 workers)
+    needs: preflight
+    if: needs.preflight.outputs.code_changed == 'true' && needs.preflight.outputs.full_acceptance != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements*.txt') }}
+          restore-keys: uv-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: node-modules
+        with:
+          path: web/mcp-apps/node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/mcp-apps/package-lock.json') }}
+      - name: Install hash-verified dependencies (no browsers)
+        shell: bash
+        run: |
+          if command -v uv >/dev/null 2>&1; then
+            uv venv .venv --python "$(which python3)"
+            uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
+          else
+            python -m venv .venv
+            .venv/bin/python -m pip install --require-hashes -r requirements-dev.txt
+          fi
+          if [[ "${{ steps.node-modules.outputs.cache-hit }}" != "true" ]]; then
+            npm --prefix web/mcp-apps ci --ignore-scripts
+          fi
+      - name: Run all pure-unit modules in parallel batches
+        shell: bash
+        run: .venv/bin/python scripts/run_fast_ci.py --tier unit --workers 4 --batch-size 16 --output dist/fast-unit
+
+  fast-integration:
+    name: Fast integration shard ${{ matrix.shard }} of 2 (Linux)
+    needs: preflight
+    if: needs.preflight.outputs.code_changed == 'true' && needs.preflight.outputs.full_acceptance != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements*.txt') }}
+          restore-keys: uv-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install hash-verified dependencies and compat SDK
+        shell: bash
+        run: |
+          if command -v uv >/dev/null 2>&1; then
+            uv venv .venv --python "$(which python3)"
+            uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
+            uv venv .venv-compat --python "$(which python3)"
+            uv pip install --python .venv-compat/bin/python --require-hashes -r requirements-compat.txt
+          else
+            python -m venv .venv
+            .venv/bin/python -m pip install --require-hashes -r requirements-dev.txt
+            python -m venv .venv-compat
+            .venv-compat/bin/python -m pip install --require-hashes -r requirements-compat.txt
+          fi
+      - name: Run non-browser integration tests
+        shell: bash
+        env:
+          MCP_COMPAT_PYTHON: ${{ github.workspace }}/.venv-compat/bin/python
+        run: |
+          .venv/bin/python scripts/run_fast_ci.py \
+            --tier integration --workers 4 --shard-count 2 --shard-index ${{ matrix.shard }} \
+            --batch-size 4 --output dist/fast-integration
+      - name: Real loopback OpenSSH acceptance (main pushes)
+        id: openssh_fast
+        if: matrix.shard == 0 && github.event_name == 'push'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openssh-server
+          mkdir -p dist/openssh
+          .venv/bin/python scripts/check_openssh_execution.py --output dist/openssh/proof.json
+
+  fast-browser:
+    name: Fast Chromium UI smoke (Linux)
+    needs: preflight
+    if: >-
+      needs.preflight.outputs.code_changed == 'true'
+      && needs.preflight.outputs.full_acceptance != 'true'
+      && (needs.preflight.outputs.web_changed == 'true' || github.event_name == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.work/playwright-browsers
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements*.txt') }}
+          restore-keys: uv-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .work/playwright-browsers
+          key: browsers-chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements-dev.txt') }}
+      - name: Install hash-verified dependencies and Chromium
+        shell: bash
+        run: |
+          if command -v uv >/dev/null 2>&1; then
+            uv venv .venv --python "$(which python3)"
+            uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
+          else
+            python -m venv .venv
+            .venv/bin/python -m pip install --require-hashes -r requirements-dev.txt
+          fi
+          .venv/bin/python -m playwright install --with-deps chromium
+      - name: Run core Chromium UI acceptance
+        shell: bash
+        run: .venv/bin/python scripts/run_fast_ci.py --tier browser-smoke --workers 2 --batch-size 1 --output dist/fast-browser
+
+  windows-fast:
+    name: Windows fast native & core checks
+    needs: preflight
+    if: >-
+      needs.preflight.outputs.full_acceptance != 'true'
+      && (needs.preflight.outputs.windows_changed == 'true' || github.event_name == 'push')
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/uv/cache
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements*.txt') }}
+          restore-keys: uv-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install isolated hash-verified dependencies
+        shell: pwsh
+        run: |
+          if (Get-Command uv -ErrorAction SilentlyContinue) {
+            uv venv .venv --python (Get-Command python).Source
+            uv pip install --python .venv/Scripts/python.exe --require-hashes -r requirements-dev.txt
+          } else {
+            python -m venv .venv
+            .venv/Scripts/python -m pip install --require-hashes -r requirements-dev.txt
+          }
+      - name: Core pytest (explicit Windows subset, no browser)
+        shell: pwsh
+        run: |
+          $CoreTests = .venv/Scripts/python -c "from tests.classification import WINDOWS_CORE; print('\n'.join('tests/' + name for name in sorted(WINDOWS_CORE)))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .venv/Scripts/python -m pytest -q @CoreTests -m windows_core --strict-markers --tb=short
+      - name: All native Windows Session cases
+        shell: pwsh
+        run: .venv/Scripts/python scripts/check_native_execution.py --output dist/windows-native
+      - name: Real PowerShell argument and error behavior
+        shell: pwsh
+        run: .venv/Scripts/python scripts/check_windows_bootstrap.py --output dist/windows/bootstrap.json
+      - name: Real temporary scheduled task recovery (when Windows service files change)
+        if: needs.preflight.outputs.windows_service_changed == 'true'
+        shell: pwsh
+        run: .venv/Scripts/python scripts/check_windows_service.py --output dist/windows/service.json
+
+  # ---------------------------------------------------------------------------
+  # Tier 3: Exhaustive Cross-Platform Release Proof (nightly, tags, ci:full)
+  # ---------------------------------------------------------------------------
   windows-core:
     name: Windows core, bootstrap and background recovery
+    needs: preflight
+    if: needs.preflight.outputs.full_acceptance == 'true'
     runs-on: windows-2025
     timeout-minutes: 25
     steps:
@@ -27,11 +389,21 @@ jobs:
           python-version: '3.13'
           cache: pip
           cache-dependency-path: requirements*.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/uv/cache
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements*.txt') }}
+          restore-keys: uv-${{ runner.os }}-${{ runner.arch }}-
       - name: Install isolated hash-verified dependencies
         shell: pwsh
         run: |
-          python -m venv .venv
-          .venv/Scripts/python -m pip install --require-hashes -r requirements-dev.txt
+          if (Get-Command uv -ErrorAction SilentlyContinue) {
+            uv venv .venv --python (Get-Command python).Source
+            uv pip install --python .venv/Scripts/python.exe --require-hashes -r requirements-dev.txt
+          } else {
+            python -m venv .venv
+            .venv/Scripts/python -m pip install --require-hashes -r requirements-dev.txt
+          }
       - name: Core pytest (explicit Windows subset, no browser)
         shell: pwsh
         run: |
@@ -70,6 +442,8 @@ jobs:
 
   verify:
     name: Regression ${{ matrix.os }} shard ${{ matrix.shard }} of 4
+    needs: preflight
+    if: needs.preflight.outputs.full_acceptance == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -91,56 +465,58 @@ jobs:
           python-version: '3.13'
           cache: pip
           cache-dependency-path: requirements*.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements*.txt') }}
+          restore-keys: uv-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: web/mcp-apps/package-lock.json
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: node-modules
+        with:
+          path: web/mcp-apps/node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/mcp-apps/package-lock.json') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .work/playwright-browsers
           key: browsers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements-dev.txt') }}
+      - name: Download verified public source archive built by preflight
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: public-source-bundle-${{ github.run_id }}
+          path: dist
       - name: Fresh environments; cached downloads, never shared virtualenvs
         run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install --require-hashes -r requirements-dev.txt
-          python -m venv .venv-compat
-          .venv-compat/bin/python -m pip install --require-hashes -r requirements-compat.txt
+          if command -v uv >/dev/null 2>&1; then
+            uv venv .venv --python "$(which python3)"
+            uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
+            uv venv .venv-compat --python "$(which python3)"
+            uv pip install --python .venv-compat/bin/python --require-hashes -r requirements-compat.txt
+          else
+            python -m venv .venv
+            .venv/bin/python -m pip install --require-hashes -r requirements-dev.txt
+            python -m venv .venv-compat
+            .venv-compat/bin/python -m pip install --require-hashes -r requirements-compat.txt
+          fi
+          if [[ "${{ steps.node-modules.outputs.cache-hit }}" != "true" ]]; then
+            npm --prefix web/mcp-apps ci --ignore-scripts
+          fi
           .venv/bin/python -m playwright install --with-deps chromium webkit
       - name: macOS standalone Compose validation tool (no daemon)
         if: runner.os == 'macOS'
         run: |
           if ! docker compose version >/dev/null 2>&1 && ! docker-compose version >/dev/null 2>&1; then
-            brew install docker-compose
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install docker-compose
           fi
           docker compose version || docker-compose version
-      - name: Verify reproducible browser build and release inputs
-        run: |
-          npm --prefix web/mcp-apps ci --ignore-scripts
-          npm --prefix web/mcp-apps run format:check
-          npm --prefix web/mcp-apps run build
-          .venv/bin/python scripts/build_integration_assets.py
-          .venv/bin/python scripts/build_web_assets.py --check
-          git diff --exit-code -- web
-          .venv/bin/python scripts/check_release.py
-      - name: Static and type checks
-        run: |
-          .venv/bin/python -m ruff check agent hub shared scripts tests
-          .venv/bin/python -m mypy
-          git diff --check
-      - name: Dependency advisories (one copy per OS)
-        if: matrix.shard == 0
-        run: |
-          .venv/bin/python -m pip_audit --local
-          .venv/bin/python -m pip_audit --path .venv-compat/lib/python3.13/site-packages
-          npm --prefix web/mcp-apps audit
-      - name: Build and bind the public source archive to this commit
+      - name: Bind the verified public source archive to this commit
         id: archive
         run: |
-          VERSION=$(.venv/bin/python -c 'from scripts.build_source_bundle import source_version; print(source_version())')
-          .venv/bin/python scripts/build_source_bundle.py --public
-          .venv/bin/python scripts/check_release.py --bundle "dist/codepier-$VERSION-source.zip" --output dist/public-check.json
-          .venv/bin/python scripts/check_release.py --panel-update --bundle "dist/codepier-$VERSION-source.zip" --output dist/panel-update-check.json
+          VERSION="${{ needs.preflight.outputs.version }}"
           ACCEPTANCE="$RUNNER_TEMP/codepier-public-$GITHUB_RUN_ID-${{ matrix.shard }}"
           BUNDLE="$GITHUB_WORKSPACE/dist/codepier-$VERSION-source.zip"
           .venv/bin/python scripts/release_acceptance.py prepare --root "$GITHUB_WORKSPACE" --archive "$BUNDLE" --destination "$ACCEPTANCE" --proof "$GITHUB_WORKSPACE/dist/ci-results/archive-proof.json" --commit "$GITHUB_SHA"
@@ -150,6 +526,7 @@ jobs:
           echo "root=$ACCEPTANCE" >> "$GITHUB_OUTPUT"
           echo "bundle=$BUNDLE" >> "$GITHUB_OUTPUT"
       - name: Real loopback OpenSSH, keys, agent, ProxyJump and execution modes
+        id: openssh
         if: matrix.os == 'ubuntu-24.04' && matrix.shard == 0
         run: |
           sudo apt-get update
@@ -157,7 +534,7 @@ jobs:
           mkdir -p dist/openssh
           .venv/bin/python scripts/check_openssh_execution.py --output dist/openssh/proof.json
       - name: Retain real OpenSSH evidence without keys or daemon logs
-        if: always() && matrix.os == 'ubuntu-24.04' && matrix.shard == 0
+        if: always() && matrix.os == 'ubuntu-24.04' && matrix.shard == 0 && steps.openssh.outcome != 'skipped'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: openssh-${{ github.run_id }}
@@ -168,6 +545,7 @@ jobs:
         env:
           ACCEPTANCE: ${{ steps.archive.outputs.root }}
           MCP_COMPAT_PYTHON: ${{ github.workspace }}/.venv-compat/bin/python
+          WORKERS: ${{ matrix.os == 'ubuntu-24.04' && '4' || '3' }}
         run: |
           cd "$ACCEPTANCE"
           .venv/bin/python - <<'PY'
@@ -177,7 +555,12 @@ jobs:
           for module in (agent.config, hub.config, tests.support, scripts.regression_plan):
               assert Path(module.__file__).resolve().is_relative_to(root), module.__name__
           PY
-          .venv/bin/python scripts/check_full_regression.py --output "$GITHUB_WORKSPACE/dist/ci-results" --workers 2 --timeout 1200 --shard-count 4 --shard-index ${{ matrix.shard }} --coverage
+          .venv/bin/python scripts/check_full_regression.py \
+            --output "$GITHUB_WORKSPACE/dist/ci-results" \
+            --workers "$WORKERS" --timeout 1200 \
+            --shard-count 4 --shard-index ${{ matrix.shard }} \
+            --batch-unit 12 --weights scripts/ci_test_weights.json \
+            --coverage
       - name: Verify archive and all extracted public files after regression
         if: always() && steps.archive.outcome == 'success'
         env:
@@ -209,23 +592,11 @@ jobs:
             dist/ci-results/*/results.xml
           if-no-files-found: warn
           retention-days: 14
-      - name: Retain checked public source archive
-        if: matrix.shard == 0 && success()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: public-source-${{ matrix.os }}
-          path: |
-            dist/codepier-*-source*.zip
-            dist/codepier-*-source*.manifest.json
-            dist/public-check.json
-            dist/panel-update-check.json
-          if-no-files-found: error
-          retention-days: 14
 
   complete:
     name: Complete evidence ${{ matrix.os }}
     needs: [verify, windows-core]
-    if: always() && !cancelled()
+    if: always() && !cancelled() && (needs.verify.result != 'skipped' || needs.windows-core.result != 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -239,12 +610,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 2
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.13'
           cache: pip
           cache-dependency-path: requirements*.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements*.txt') }}
+          restore-keys: uv-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: regression-${{ matrix.os }}-*
@@ -256,8 +632,13 @@ jobs:
           path: .work/native-windows
       - name: Require all shards, exactly-once tests, matching sources and coverage
         run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install --require-hashes -r requirements-dev.txt
+          if command -v uv >/dev/null 2>&1; then
+            uv venv .venv --python "$(which python3)"
+            uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
+          else
+            python -m venv .venv
+            .venv/bin/python -m pip install --require-hashes -r requirements-dev.txt
+          fi
           mapfile -t REPORTS < <(find .work/shards -name summary.json -type f | sort)
           .venv/bin/python scripts/merge_regression.py "${REPORTS[@]}" --coverage --native-windows .work/native-windows/native-proof.json --output dist/complete/summary.json
           .venv/bin/python scripts/release_acceptance.py verify --commit "$GITHUB_SHA" --native-windows .work/native-windows/native-proof.json --output dist/complete/archive-proof.json "${REPORTS[@]}"
@@ -267,6 +648,8 @@ jobs:
         run: |
           if [[ -z "$DIFF_BASE" || "$DIFF_BASE" =~ ^0+$ ]]; then
             DIFF_BASE=$(git rev-parse HEAD^ 2>/dev/null || git rev-parse HEAD)
+          elif ! git cat-file -e "${DIFF_BASE}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$DIFF_BASE" || DIFF_BASE=$(git rev-parse HEAD^ 2>/dev/null || git rev-parse HEAD)
           fi
           .venv/bin/python scripts/diff_coverage.py --coverage dist/complete/coverage.json --base "$DIFF_BASE" --output dist/complete/diff-coverage.json
       - name: Retain complete-platform proof
@@ -282,27 +665,82 @@ jobs:
 
   oidc-authentik:
     name: Real Authentik OIDC acceptance
+    needs: preflight
+    if: needs.preflight.outputs.full_acceptance == 'true' || needs.preflight.outputs.oidc_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.work/playwright-browsers
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.13'
-      - name: Install locked OIDC and browser test tools
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements*.txt') }}
+          restore-keys: uv-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .work/playwright-browsers
+          key: browsers-chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements-dev.txt') }}
+      - name: Install locked hash-verified OIDC and browser test tools
+        shell: bash
         run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install -r requirements-dev.txt
+          if command -v uv >/dev/null 2>&1; then
+            uv venv .venv --python "$(which python3)"
+            uv pip install --python .venv/bin/python --require-hashes -r requirements-dev.txt
+          else
+            python -m venv .venv
+            .venv/bin/python -m pip install --require-hashes -r requirements-dev.txt
+          fi
           .venv/bin/python -m playwright install --with-deps chromium
       - name: Real isolated provider, two users, OAuth consent and offboarding
+        shell: bash
         run: .venv/bin/python scripts/check_oidc_authentik.py --output dist/authentik-acceptance.json
       - name: Retain non-secret acceptance evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: codepier-authentik-${{ github.run_id }}
           path: dist/authentik-acceptance.json
           if-no-files-found: warn
           retention-days: 14
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - preflight
+      - fast-unit
+      - fast-integration
+      - fast-browser
+      - windows-fast
+      - oidc-authentik
+      - windows-core
+      - verify
+      - complete
+    if: always() && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:full')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all selected CI tiers succeeded
+        shell: bash
+        env:
+          RESULTS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ['RESULTS_JSON'])
+          bad = {name: info.get('result') for name, info in needs.items()
+                 if info.get('result') not in ('success', 'skipped')}
+          for name, info in needs.items():
+              print(f"{name:20s}: {info.get('result')}")
+          if bad:
+              print("Failed or cancelled jobs:", bad, file=sys.stderr)
+              sys.exit(1)
+          PY

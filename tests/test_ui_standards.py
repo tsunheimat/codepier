@@ -5,10 +5,10 @@ from shared.util import VERSION
 import time
 
 import pytest
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import expect
 
-from tests.browser_support import chat_page
-from tests.test_ui_unification import _login, _layout, _navigate, _set_scheme
+from tests.browser_support import auth_context, chat_page, maybe_screenshot
+from tests.test_ui_unification import _layout, _navigate, _set_scheme
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs/evidence/ui-standards-20260916/screenshots"
@@ -24,12 +24,19 @@ def test_dimension_tokens_and_cache_contract():
     assert "maximum-scale" not in html and "user-scalable=no" not in html
 
 
+def _open_authenticated(chat_browser_pool, stack, engine, route="overview", **context_kwargs):
+    context = auth_context(chat_browser_pool(engine), stack, **context_kwargs)
+    page = context.new_page()
+    page.goto(f"{stack.url}/#{route}", wait_until="domcontentloaded")
+    expect(page.locator(".shell")).to_be_visible(timeout=15_000)
+    expect(page.locator(".skeleton")).to_have_count(0, timeout=15_000)
+    return context, page
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_field_semantics_invalid_reset_and_clear_search(stack, engine):
-    with sync_playwright() as pw:
-        browser = getattr(pw, engine).launch()
-        page = browser.new_page(viewport={"width": 390, "height": 844})
-        _login(page, stack, "resources/projects")
+def test_field_semantics_invalid_reset_and_clear_search(stack, chat_browser_pool, engine):
+    context, page = _open_authenticated(chat_browser_pool, stack, engine, "resources/projects", viewport={"width": 390, "height": 844})
+    try:
         page.fill("#project-query", "no-match-ui-standards")
         page.get_by_role("button", name="清除筛选").click()
         expect(page.locator("#project-query")).to_have_value("")
@@ -78,15 +85,14 @@ def test_field_semantics_invalid_reset_and_clear_search(stack, engine):
               document.getElementById(el.getAttribute('aria-labelledby'))?.textContent ||
               el.querySelector(':scope > legend')?.textContent)""")
         expect(page.locator('#grant-form,[data-legacy-grant]')).to_have_count(0)
-        browser.close()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_busy_preserves_geometry_name_nodes_and_duplicate_guard(stack, engine):
-    with sync_playwright() as pw:
-        browser = getattr(pw, engine).launch()
-        page = browser.new_page(viewport={"width": 1440, "height": 1000})
-        _login(page, stack, "settings")
+def test_busy_preserves_geometry_name_nodes_and_duplicate_guard(stack, chat_browser_pool, engine):
+    context, page = _open_authenticated(chat_browser_pool, stack, engine, "settings", viewport={"width": 1440, "height": 1000})
+    try:
         button = page.locator('#settings-form button[type="submit"]')
         original = button.bounding_box()
         page.evaluate("""() => {
@@ -108,15 +114,14 @@ def test_busy_preserves_geometry_name_nodes_and_duplicate_guard(stack, engine):
         assert button.get_attribute("aria-busy") is None
         assert page.evaluate("savedButton.firstChild===savedButtonChild")
         assert button.evaluate("el=>el.style.minWidth") == ""
-        browser.close()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_command_first_arrow_node_identity_and_filter_reset(stack, engine):
-    with sync_playwright() as pw:
-        browser = getattr(pw, engine).launch()
-        page = browser.new_page(viewport={"width": 1440, "height": 1000})
-        _login(page, stack)
+def test_command_first_arrow_node_identity_and_filter_reset(stack, chat_browser_pool, engine):
+    context, page = _open_authenticated(chat_browser_pool, stack, engine, "overview", viewport={"width": 1440, "height": 1000})
+    try:
         page.evaluate("""() => {
           const original=window.api;
           window.api=(path,...args)=>path==='/api/projects'
@@ -149,19 +154,21 @@ def test_command_first_arrow_node_identity_and_filter_reset(stack, engine):
         query.fill("系统设置")
         query.press("Enter")
         expect(page.locator("#page h1")).to_have_text("系统设置")
-        browser.close()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("width,height", [(320, 568), (390, 844), (768, 1024), (1440, 1000), (667, 375)])
-def test_long_modal_layout_targets_and_focus(stack, engine, scheme, width, height):
-    OUT.mkdir(parents=True, exist_ok=True)
-    with sync_playwright() as pw:
-        browser = getattr(pw, engine).launch()
-        page = browser.new_page(viewport={"width": width, "height": height}, color_scheme=scheme)
+def test_long_modal_layout_targets_and_focus(stack, chat_browser_pool, engine, scheme, width, height):
+    context = auth_context(chat_browser_pool(engine), stack, viewport={"width": width, "height": height}, color_scheme=scheme)
+    try:
+        page = context.new_page()
         page.emulate_media(reduced_motion="reduce")
-        _login(page, stack, "settings")
+        page.goto(f"{stack.url}/#settings", wait_until="domcontentloaded")
+        expect(page.locator(".shell")).to_be_visible(timeout=15_000)
+        expect(page.locator(".skeleton")).to_have_count(0, timeout=15_000)
         _set_scheme(page, scheme)
         page.evaluate("""() => {
           const fields=Array.from({length:12},(_,i)=>`<div class="field"><label>字段 ${i+1}</label><input id="qa-field-${i}" required value="验证布局，不会提交数据"><small>说明文字与输入框关联，检查滚动和键盘焦点。</small></div>`).join('');
@@ -195,18 +202,17 @@ def test_long_modal_layout_targets_and_focus(stack, engine, scheme, width, heigh
         page.locator("#qa-save").focus()
         page.keyboard.press("Tab")
         expect(page.locator('.modal-header [data-action="close-modal"]')).to_be_focused()
-        page.screenshot(path=str(OUT / f"{engine}-{scheme}-{width}-modal.png"), animations="disabled")
+        maybe_screenshot(page, OUT / f"{engine}-{scheme}-{width}-modal.png", animations="disabled")
         page.keyboard.press("Escape")
         expect(page.locator(".modal")).to_have_count(0)
-        browser.close()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_mobile_toast_does_not_cover_dock_and_errors_are_explicit(stack, engine):
-    with sync_playwright() as pw:
-        browser = getattr(pw, engine).launch()
-        page = browser.new_page(viewport={"width": 390, "height": 844})
-        _login(page, stack)
+def test_mobile_toast_does_not_cover_dock_and_errors_are_explicit(stack, chat_browser_pool, engine):
+    context, page = _open_authenticated(chat_browser_pool, stack, engine, "overview", viewport={"width": 390, "height": 844})
+    try:
         page.evaluate("toast('操作完成：保留当前工作区')")
         expect(page.locator('.toast[role="status"]')).to_contain_text("操作完成")
         toast_box = page.locator(".toast").bounding_box()
@@ -226,17 +232,20 @@ def test_mobile_toast_does_not_cover_dock_and_errors_are_explicit(stack, engine)
         expect(page.locator(".toast")).to_have_count(1)
         page.evaluate("endSession()")
         expect(page.locator(".toast")).to_have_count(0)
-        browser.close()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_password_mismatch_stays_at_field_without_submission(stack, engine):
-    with sync_playwright() as pw:
-        browser = getattr(pw, engine).launch()
-        page = browser.new_page()
+def test_password_mismatch_stays_at_field_without_submission(stack, chat_browser_pool, engine):
+    context = auth_context(chat_browser_pool(engine), stack)
+    try:
+        page = context.new_page()
         submitted = []
         page.on("request", lambda req: submitted.append(req.url) if req.method == "POST" and "/api/account/password" in req.url else None)
-        _login(page, stack, "settings")
+        page.goto(f"{stack.url}/#settings", wait_until="domcontentloaded")
+        expect(page.locator(".shell")).to_be_visible(timeout=15_000)
+        expect(page.locator(".skeleton")).to_have_count(0, timeout=15_000)
         page.fill('[name="current_password"]', "only-a-test-password")
         page.fill('[name="new_password"]', "new-test-password-1")
         page.fill('[name="confirm_password"]', "new-test-password-2")
@@ -247,7 +256,8 @@ def test_password_mismatch_stays_at_field_without_submission(stack, engine):
         page.fill('[name="confirm_password"]', "new-test-password-1")
         expect(page.locator("#password-match-error")).to_be_hidden()
         assert not submitted
-        browser.close()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("chat_page", ["chromium", "webkit"], indirect=True)
@@ -269,5 +279,5 @@ def test_chat_touch_contract_and_search_font(chat_page, width, height):
     assert page.locator("#chat-model-search").evaluate("el=>getComputedStyle(el).fontSize") == "16px"
     page.locator("#chat-popover-close").click()
     page.fill("#chat-compose", "保留草稿，不发送")
-    page.screenshot(path=str(OUT / f"chat-{page.context.browser.browser_type.name}-{width}.png"), animations="disabled")
+    maybe_screenshot(page, OUT / f"chat-{page.context.browser.browser_type.name}-{width}.png", animations="disabled")
     assert not page.evaluate("requests.some(r=>r.path.endsWith('/start'))")

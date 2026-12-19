@@ -1,16 +1,32 @@
 name: Container image
 
 # Builds the deploy-ready Hub image from the repository Dockerfile and publishes
-# it to GHCR. Deployments (Kubernetes/k3s, Compose with CODEPIER_HUB_IMAGE) pull
-# this image instead of building on the server with install.sh. The workflow
-# gates on the release consistency check and a real boot of the candidate under
-# the same hardening as compose.yml; it never creates a Release or deploys.
+# it to GHCR. PRs run a fast native linux/amd64 build + boot/admission test.
+# Main pushes skip docs-only commits and publish native linux/amd64 + linux/arm64
+# manifests. Version tags (`v*.*.*`) additionally require a completed, passing
+# full CodePier CI run for the exact tagged commit before building or updating
+# any version tags in GHCR.
 
 on:
   push:
     branches: [main]
     tags: ['v*.*.*']
   pull_request:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'compose.yml'
+      - 'deploy/**'
+      - 'hub/**'
+      - 'shared/**'
+      - 'agent/**'
+      - 'web/**'
+      - 'scripts/**'
+      - 'requirements.txt'
+      - 'requirements-agent.txt'
+      - 'LICENSE'
+      - 'RELEASE.json'
+      - '.github/workflows/image.yml'
   workflow_dispatch:
 
 permissions:
@@ -24,20 +40,60 @@ env:
   REGISTRY_IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
-  image:
-    name: Build, boot-test and publish
+  candidate:
+    name: Build & boot-test linux/amd64 candidate
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     permissions:
       contents: read
-      packages: write
+      actions: read
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      should_publish: ${{ steps.route.outputs.should_publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      - name: Decide whether this push changes container inputs
+        id: route
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before || '' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$GITHUB_REF_TYPE" == "tag" || "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 scripts/ci_path_filter.py \
+            --event "$GITHUB_EVENT_NAME" \
+            --ref-type "$GITHUB_REF_TYPE" \
+            --before "$BEFORE_SHA" \
+            --github-output "$RUNNER_TEMP/path-flags.env"
+          docker_changed=$(awk -F= '$1=="docker_changed"{print $2}' "$RUNNER_TEMP/path-flags.env")
+          echo "should_build=$docker_changed" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$docker_changed" >> "$GITHUB_OUTPUT"
+
+      - name: Version tags require passing full CodePier CI on this exact commit
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/check_tag_ci_gate.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA"
 
       - name: Release inputs must agree with source VERSION (host Python, standard library only)
         id: source
+        if: steps.route.outputs.should_build == 'true'
         shell: bash
         run: |
           mkdir -p dist/image
@@ -49,50 +105,25 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Image tags and OCI metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        env:
-          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
-        with:
-          images: ${{ env.REGISTRY_IMAGE }}
-          flavor: |
-            latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=ref,event=branch
-            type=ref,event=pr
-            type=sha,prefix=sha-
-          labels: |
-            org.opencontainers.image.title=CodePier Hub
-            org.opencontainers.image.description=CodePier Hub panel and MCP endpoint; root single instance with state in /app/data
-            org.opencontainers.image.version=${{ steps.source.outputs.version }}
-          annotations: |
-            org.opencontainers.image.title=CodePier Hub
-            org.opencontainers.image.version=${{ steps.source.outputs.version }}
+        if: steps.route.outputs.should_build == 'true'
 
       - name: Build the linux/amd64 candidate into the local daemon
+        if: steps.route.outputs.should_build == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
           load: true
           tags: codepier:candidate
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,ignore-error=true
+          cache-from: type=gha,scope=amd64
+          cache-to: type=gha,mode=max,scope=amd64,ignore-error=true
           provenance: false
           sbom: false
 
       - name: Candidate must boot healthy from an empty data directory under the Compose hardening
         id: boot
+        if: steps.route.outputs.should_build == 'true'
         shell: bash
         env:
           VERSION: ${{ steps.source.outputs.version }}
@@ -106,9 +137,9 @@ jobs:
             if body=$(curl --silent --show-error --fail --max-time 3 http://127.0.0.1:8765/healthz); then
               break
             fi
-            sleep 2
+            sleep 1
           done
-          [[ -n "$body" ]] || { echo '::error::Hub did not report healthy within 60 seconds'; exit 1; }
+          [[ -n "$body" ]] || { echo '::error::Hub did not report healthy within 30 seconds'; exit 1; }
           python3 - "$body" <<'PY'
           import json, os, sys
           health = json.loads(sys.argv[1])
@@ -132,49 +163,247 @@ jobs:
           [[ "$(docker exec candidate id -u)" == 0 ]] || { echo '::error::Hub is not running as UID 0'; exit 1; }
 
       - name: Candidate must admit current data and reject old data without migration
+        if: steps.route.outputs.should_build == 'true'
         shell: bash
         run: |
           python3 scripts/check_installation_docker.py \
             --image codepier:candidate --output dist/image/root-volume-check.json
 
       - name: Candidate logs and cleanup
-        if: always()
+        if: always() && steps.route.outputs.should_build == 'true'
         shell: bash
         run: |
           docker logs candidate 2>&1 | tail -n 100 || true
           docker rm --force --volumes candidate >/dev/null 2>&1 || true
 
+      - name: Retain release and admission checks
+        if: always() && steps.route.outputs.should_build == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: image-checks-${{ github.run_id }}
+          path: dist/image/*.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  build-arch:
+    name: Native build ${{ matrix.platform }}
+    needs: candidate
+    if: needs.candidate.outputs.should_publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            scope: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            scope: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build linux/amd64 and linux/arm64; publish only outside pull requests
-        id: publish
+      - name: OCI labels and annotations
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY_IMAGE }}
+          labels: |
+            org.opencontainers.image.title=CodePier Hub
+            org.opencontainers.image.description=CodePier Hub panel and MCP endpoint; root single instance with state in /app/data
+            org.opencontainers.image.version=${{ needs.candidate.outputs.version }}
+
+      - name: Build and push native ${{ matrix.platform }} digest
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          annotations: ${{ steps.meta.outputs.annotations }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,ignore-error=true
+          outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.scope }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.scope }},ignore-error=true
           provenance: mode=max
           sbom: true
 
+      - name: Export verified architecture digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.scope }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Invalid digest for $ARCH: $DIGEST"
+            exit 1
+          fi
+          mkdir -p /tmp/digests
+          printf '%s\n' "$DIGEST" > "/tmp/digests/${ARCH}.digest"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: digests-${{ matrix.scope }}-${{ github.run_id }}
+          path: /tmp/digests/${{ matrix.scope }}.digest
+          if-no-files-found: error
+          retention-days: 14
+
+  merge:
+    name: Publish multi-arch manifest
+    needs: [candidate, build-arch]
+    if: needs.candidate.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Re-verify full CodePier CI passed for version tag commit before updating GHCR
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/check_tag_ci_gate.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA"
+
+      - name: Download required linux/amd64 digest artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: digests-amd64-${{ github.run_id }}
+          path: /tmp/digests/amd64
+
+      - name: Download required linux/arm64 digest artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: digests-arm64-${{ github.run_id }}
+          path: /tmp/digests/arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags and OCI metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          images: ${{ env.REGISTRY_IMAGE }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=branch
+            type=sha,prefix=sha-
+          annotations: |
+            org.opencontainers.image.title=CodePier Hub
+            org.opencontainers.image.version=${{ needs.candidate.outputs.version }}
+
+      - name: Verify both linux/amd64 and linux/arm64 digests and publish multi-arch manifest list
+        id: publish
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          VERSION: ${{ needs.candidate.outputs.version }}
+        run: |
+          image=${REGISTRY_IMAGE,,}
+          amd64_digest=$(tr -d '[:space:]' < /tmp/digests/amd64/amd64.digest)
+          arm64_digest=$(tr -d '[:space:]' < /tmp/digests/arm64/arm64.digest)
+          python3 - "$image" "$amd64_digest" "$arm64_digest" <<'PY'
+          import json, re, subprocess, sys
+          image, amd64_digest, arm64_digest = sys.argv[1:4]
+          pattern = re.compile(r'^sha256:[a-f0-9]{64}$')
+          if not pattern.fullmatch(amd64_digest) or not pattern.fullmatch(arm64_digest):
+              raise SystemExit(f'Invalid digests: amd64={amd64_digest!r}, arm64={arm64_digest!r}')
+          if amd64_digest == arm64_digest:
+              raise SystemExit('Refusing to publish duplicate digest for amd64 and arm64')
+          for expected_arch, digest in (('amd64', amd64_digest), ('arm64', arm64_digest)):
+              raw = subprocess.check_output(
+                  ['docker', 'buildx', 'imagetools', 'inspect', f'{image}@{digest}', '--raw'],
+                  text=True,
+              )
+              manifest = json.loads(raw)
+              arches = set()
+              if 'manifests' in manifest:
+                  for item in manifest['manifests']:
+                      plat = item.get('platform') or {}
+                      if plat.get('os') == 'linux' and plat.get('architecture') and plat.get('architecture') != 'unknown':
+                          arches.add(plat['architecture'])
+              else:
+                  # Single-platform manifest without outer index: verify via config inspect
+                  info = subprocess.check_output(
+                      ['docker', 'buildx', 'imagetools', 'inspect', f'{image}@{digest}'],
+                      text=True,
+                  )
+                  if f'linux/{expected_arch}' in info:
+                      arches.add(expected_arch)
+              if expected_arch not in arches:
+                  raise SystemExit(f'Expected linux/{expected_arch} in {image}@{digest}, found {sorted(arches)}')
+          print(f'Verified both linux/amd64 ({amd64_digest}) and linux/arm64 ({arm64_digest})')
+          PY
+          tag_args=()
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] && tag_args+=(--tag "$tag")
+          done <<< "$TAGS"
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.title=CodePier Hub" \
+            --annotation "index:org.opencontainers.image.version=$VERSION" \
+            "${tag_args[@]}" \
+            "${image}@${amd64_digest}" \
+            "${image}@${arm64_digest}"
+          first_tag=$(head -n1 <<< "$TAGS")
+          python3 - "$first_tag" <<'PY'
+          import json, subprocess, sys
+          raw = subprocess.check_output(['docker', 'buildx', 'imagetools', 'inspect', sys.argv[1], '--raw'], text=True)
+          index = json.loads(raw)
+          platforms = {
+              (m.get('platform', {}).get('os'), m.get('platform', {}).get('architecture'))
+              for m in index.get('manifests', [])
+              if m.get('platform', {}).get('architecture') not in (None, 'unknown')
+          }
+          required = {('linux', 'amd64'), ('linux', 'arm64')}
+          if not required <= platforms:
+              raise SystemExit(f'Published manifest {sys.argv[1]} missing required platforms: {sorted(platforms)}')
+          print('Verified published multi-arch platforms:', sorted(platforms))
+          PY
+          digest=$(docker buildx imagetools inspect "$first_tag" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Record the published reference (pin deployments to the digest)
-        if: github.event_name != 'pull_request'
         shell: bash
         env:
           DIGEST: ${{ steps.publish.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
-          VERSION: ${{ steps.source.outputs.version }}
+          VERSION: ${{ needs.candidate.outputs.version }}
         run: |
+          mkdir -p dist/image
           image=${REGISTRY_IMAGE,,}
           {
             echo '## CodePier Hub image'
@@ -197,7 +426,7 @@ jobs:
                             'tags': os.environ['TAGS'].split()}, indent=2))
           PY
 
-      - name: Retain image reference and release check
+      - name: Retain published image reference
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

@@ -6,11 +6,11 @@ from scripts.check_release import check_web_assets
 from shared.util import VERSION
 
 import pytest
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import expect
 
+from tests.browser_support import auth_context
 from tests.test_ui_unification import (
     _layout,
-    _login,
     _native_management_round_trip,
     _prepare_native_fixture,
     _set_scheme,
@@ -31,13 +31,15 @@ def _uncovered(locator) -> None:
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("width,height", [(320, 568), (390, 844), (768, 1024), (1440, 1000)])
-def test_reference_navigation_filter_and_reachability(stack, engine, scheme, width, height):
-    with sync_playwright() as pw:
-        browser = getattr(pw, engine).launch()
-        page = browser.new_page(viewport={"width": width, "height": height}, color_scheme=scheme)
+def test_reference_navigation_filter_and_reachability(stack, chat_browser_pool, engine, scheme, width, height):
+    context = auth_context(chat_browser_pool(engine), stack, viewport={"width": width, "height": height}, color_scheme=scheme)
+    try:
+        page = context.new_page()
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
-        _login(page, stack)
+        page.goto(f"{stack.url}/#overview", wait_until="domcontentloaded")
+        expect(page.locator(".shell")).to_be_visible(timeout=15_000)
+        expect(page.locator(".skeleton")).to_have_count(0, timeout=15_000)
         _set_scheme(page, scheme)
         _layout(page, f"{engine}-{scheme}-{width}-overview")
         dock = page.locator(".mobile-dock")
@@ -83,20 +85,23 @@ def test_reference_navigation_filter_and_reachability(stack, engine, scheme, wid
             expect(page.locator(".sidebar")).to_be_visible()
             assert not page.locator(".main").evaluate("el => el.inert")
         assert not errors, errors
-        browser.close()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 @pytest.mark.parametrize("width,height", [(390, 844), (1440, 1000)])
-def test_reference_chat_stays_focused_and_keeps_draft(stack, engine, width, height):
+def test_reference_chat_stays_focused_and_keeps_draft(stack, chat_browser_pool, engine, width, height):
     _prepare_native_fixture(stack)
-    with sync_playwright() as pw:
-        browser = getattr(pw, engine).launch()
-        page = browser.new_page(viewport={"width": width, "height": height})
+    context = auth_context(chat_browser_pool(engine), stack, viewport={"width": width, "height": height})
+    try:
+        page = context.new_page()
         submitted = []
         page.on("request", lambda request: submitted.append(request.url)
                 if request.method == "POST" and "/api/native/sessions" in request.url else None)
-        _login(page, stack, "native")
+        page.goto(f"{stack.url}/#native", wait_until="domcontentloaded")
+        expect(page.locator(".shell")).to_be_visible(timeout=15_000)
+        expect(page.locator(".skeleton")).to_have_count(0, timeout=15_000)
         expect(page.locator("#chat-root")).to_be_visible()
         expect(page.locator(".mobile-dock")).to_be_hidden()
         draft = "保留这份草稿，先不要发送。"
@@ -106,7 +111,8 @@ def test_reference_chat_stays_focused_and_keeps_draft(stack, engine, width, heig
         _set_scheme(page, "dark")
         _layout(page, f"{engine}-{width}-native")
         assert not submitted, submitted
-        browser.close()
+    finally:
+        context.close()
 
 
 def test_reference_workspace_asset_order_and_native_terminal_absence():

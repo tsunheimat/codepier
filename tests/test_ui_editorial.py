@@ -4,9 +4,10 @@ from scripts.check_release import check_web_assets
 from shared.util import VERSION
 import json
 import pytest
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import expect
 from scripts.ui_comfort_audit import MEASURE
-from tests.test_ui_unification import _login, _navigate, _prepare_native_fixture, _set_scheme
+from tests.browser_support import auth_context, maybe_screenshot, should_save_evidence
+from tests.test_ui_unification import _navigate, _prepare_native_fixture, _set_scheme
 
 ROOT=Path(__file__).resolve().parents[1]
 OUT=ROOT/'docs/evidence/ui-editorial-20260916/screenshots'
@@ -30,14 +31,16 @@ def readable(page,label):
 @pytest.mark.parametrize('engine',['chromium','webkit'])
 @pytest.mark.parametrize('scheme',['light','dark'])
 @pytest.mark.parametrize('width,height',[(1280,720),(1440,900),(390,844)])
-def test_editorial_composition_navigation_and_live_controls(stack,engine,scheme,width,height):
-    OUT.mkdir(parents=True,exist_ok=True)
+def test_editorial_composition_navigation_and_live_controls(stack,chat_browser_pool,engine,scheme,width,height):
     _prepare_native_fixture(stack)
-    with sync_playwright() as pw:
-        browser=getattr(pw,engine).launch()
-        page=browser.new_page(viewport={'width':width,'height':height},color_scheme=scheme,reduced_motion='reduce')
+    context=auth_context(chat_browser_pool(engine),stack,viewport={'width':width,'height':height},color_scheme=scheme,reduced_motion='reduce')
+    try:
+        page=context.new_page()
         errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
-        _login(page,stack);_set_scheme(page,scheme)
+        page.goto(f'{stack.url}/#overview',wait_until='domcontentloaded')
+        expect(page.locator('.shell')).to_be_visible(timeout=15_000)
+        expect(page.locator('.skeleton')).to_have_count(0,timeout=15_000)
+        _set_scheme(page,scheme)
         results=[]
         for route in ['overview','resources/projects','resources/devices','native']:
             _navigate(page,route)
@@ -76,20 +79,26 @@ def test_editorial_composition_navigation_and_live_controls(stack,engine,scheme,
                 page.keyboard.press('Escape')
                 expect(page.locator('#chat-compose')).to_have_value('保留草稿，不发送')
                 within(page,'#chat-compose,#chat-send,#chat-effort-select')
-            page.screenshot(path=str(OUT/f'{engine}-{scheme}-{width}-{route.replace(chr(47), chr(45))}.png'),animations='disabled')
-        (OUT/f'{engine}-{scheme}-{width}.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
+            maybe_screenshot(page,OUT/f'{engine}-{scheme}-{width}-{route.replace(chr(47), chr(45))}.png',animations='disabled')
+        if should_save_evidence():
+            OUT.mkdir(parents=True,exist_ok=True)
+            (OUT/f'{engine}-{scheme}-{width}.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
         assert not errors,errors
-        browser.close()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize('engine',['chromium','webkit'])
 @pytest.mark.parametrize('width,height',[(320,568),(1280,720)])
-def test_long_names_empty_states_and_colored_card_actions(stack,engine,width,height):
-    with sync_playwright() as pw:
-        browser=getattr(pw,engine).launch();page=browser.new_page(viewport={'width':width,'height':height},reduced_motion='reduce')
+def test_long_names_empty_states_and_colored_card_actions(stack,chat_browser_pool,engine,width,height):
+    context=auth_context(chat_browser_pool(engine),stack,viewport={'width':width,'height':height},reduced_motion='reduce')
+    try:
+        page=context.new_page()
         # Synthetic project data must not be replaced by live event refreshes.
         page.route('**/api/events?*', lambda route: route.abort())
-        _login(page,stack,'resources/projects')
+        page.goto(f'{stack.url}/#resources/projects',wait_until='domcontentloaded')
+        expect(page.locator('.shell')).to_be_visible(timeout=15_000)
+        expect(page.locator('.skeleton')).to_have_count(0,timeout=15_000)
         page.evaluate('''() => {
           S.projects=S.projects.map(p=>({...p,alias:'长项目名称_'.repeat(12),description:'说明文字 '.repeat(20),root:'/project/'+('long-path/'.repeat(40))}));
           document.querySelector('#page').innerHTML=CodePierSpaces.projectCollection(S.projects,{workspaceLabels:true});uiPageReady();
@@ -102,7 +111,8 @@ def test_long_names_empty_states_and_colored_card_actions(stack,engine,width,hei
         expect(page.locator('#page')).to_contain_text('先导入 Folder 或 Storage Pool 再建立 Project')
         expect(page.locator('[data-project-row]')).to_have_count(0)
         readable(page,'empty projects')
-        browser.close()
+    finally:
+        context.close()
 
 
 def test_editorial_implementation_has_no_fake_metrics_or_hidden_mobile_primary():

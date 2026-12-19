@@ -5,10 +5,38 @@ assistant rendering. No external model calls or persisted browser storage.
 """
 from pathlib import Path
 import json
+import os
 import pytest
 from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def should_save_evidence() -> bool:
+    if os.getenv('CODEPIER_SAVE_EVIDENCE') == '1':
+        return True
+    if os.getenv('CODEPIER_SKIP_EVIDENCE_SCREENSHOTS') == '1' or os.getenv('CI') == 'true':
+        return False
+    return True
+
+
+def maybe_screenshot(page, path, **kwargs):
+    if not should_save_evidence():
+        return None
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return page.screenshot(path=str(target), **kwargs)
+
+
+def auth_context(browser, stack, **context_kwargs):
+    """Create an isolated browser context pre-authenticated with the stack's session cookie."""
+    context = browser.new_context(**context_kwargs)
+    context.add_cookies([
+        {'name': cookie.name, 'value': cookie.value, 'url': stack.url,
+         'httpOnly': True, 'sameSite': 'Lax'}
+        for cookie in stack.client.cookies.jar
+    ])
+    return context
 
 @pytest.fixture
 def chat_page(request, chat_browser_pool):

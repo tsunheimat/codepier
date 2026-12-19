@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import expect
 
 
 @pytest.fixture
@@ -18,11 +18,11 @@ def roots_api():
 
 
 @pytest.fixture(params=['chromium', 'webkit'])
-def builtin_page(request, roots_api):
+def builtin_page(request, roots_api, chat_browser_pool):
     # Load authored scripts directly; the coordinator regenerates assets separately.
-    with sync_playwright() as playwright:
-        browser = getattr(playwright, request.param).launch()
-        page = browser.new_page()
+    context = chat_browser_pool(request.param).new_context()
+    page = context.new_page()
+    try:
 
         def serve(route):
             req = route.request
@@ -117,7 +117,8 @@ def builtin_page(request, roots_api):
           $('#page').innerHTML=devicesHTML();
         }""")
         yield page
-        browser.close()
+    finally:
+        context.close()
 
 
 def assert_no_standalone_controls(page, selector):

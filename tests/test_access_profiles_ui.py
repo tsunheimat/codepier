@@ -8,6 +8,7 @@ from urllib.parse import parse_qs,urlsplit
 
 import pytest
 from playwright.sync_api import expect
+from tests.browser_support import auth_context
 
 
 @pytest.fixture(params=['chromium','webkit'])
@@ -17,13 +18,13 @@ def profiles_browser(request,chat_browser_pool):
 
 @pytest.fixture(params=[{'width':1280,'height':900},{'width':390,'height':844}])
 def profiles_page(profiles_browser,request,stack):
-    page=profiles_browser.new_page(viewport=request.param);errors=[]
+    context=auth_context(profiles_browser,stack,viewport=request.param)
+    page=context.new_page();errors=[]
     page.on('pageerror',lambda error:errors.append(str(error)))
     page.goto(stack.url+'/#spaces/'+stack.space_id+'/profiles')
-    page.fill('#username','admin');page.fill('#password',stack.password);page.click('#login-form button')
     expect(page.locator('#workspace-page h2')).to_have_text('Profiles',timeout=15000)
     try:yield page,errors
-    finally:page.close()
+    finally:context.close()
 
 
 def profile_url(stack,identifier=''):

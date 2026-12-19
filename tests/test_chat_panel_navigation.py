@@ -2,10 +2,10 @@
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import expect
 
-from tests.browser_support import chat_page
-from tests.test_ui_unification import _login, _navigate, _prepare_native_fixture
+from tests.browser_support import auth_context, chat_page, maybe_screenshot
+from tests.test_ui_unification import _navigate, _prepare_native_fixture
 
 
 OUT = Path(__file__).resolve().parents[1] / 'docs/evidence/cli-workspace-20260922'
@@ -48,63 +48,64 @@ def test_mobile_focus_cannot_scroll_chat_header_offscreen(chat_page):
 
 @pytest.mark.parametrize('engine', ['chromium', 'webkit'])
 @pytest.mark.parametrize('scheme,width,height', [('light',1440,900), ('dark',390,844), ('light',320,568)])
-def test_real_panel_roundtrip_retains_session_draft_and_theme(stack, engine, scheme, width, height):
+def test_real_panel_roundtrip_retains_session_draft_and_theme(stack, chat_browser_pool, engine, scheme, width, height):
     _prepare_native_fixture(stack)
-    OUT.mkdir(parents=True, exist_ok=True)
-    with sync_playwright() as pw:
-        browser = getattr(pw, engine).launch()
-        try:
-            page = browser.new_page(viewport={'width':width, 'height':height}, reduced_motion='reduce')
-            errors = []
-            page.on('pageerror', lambda error: errors.append(str(error)))
-            _login(page, stack, 'overview')
-            page.evaluate('scheme => CodePierAppearance.setPreference(scheme)', scheme)
-            page.screenshot(path=str(OUT / f'{engine}-{scheme}-{width}-panel.png'))
-            _navigate(page, 'native')
-            expect(page.locator('#chat-root')).to_be_visible()
-            expect(page.locator('#chat-effort-select')).to_be_enabled(timeout=20_000)
-            assert page.locator('#chat-scroll').evaluate('(el) => el.scrollTop') == 0
-            expect(page.locator('#chat-empty h2')).to_be_in_viewport()
-            page.fill('#chat-compose', '保留草稿与模型选择，返回面板后继续')
-            page.screenshot(path=str(OUT / f'{engine}-{scheme}-{width}-chat.png'))
-            page.locator('#chat-back').click()
-            expect(page.locator('.editorial-board')).to_be_visible()
-            assert page.evaluate("document.body.classList.contains('chat-mode')") is False
-            _navigate(page, 'native')
-            expect(page.locator('#chat-compose')).to_have_value('保留草稿与模型选择，返回面板后继续')
-            expect(page.locator('#chat-root')).to_have_attribute('data-appearance', scheme)
-            for selector in ['#chat-back', '#chat-compose', '#chat-send', '#chat-model-picker']:
-                bounds = page.locator(selector).bounding_box()
-                assert bounds and bounds['x'] >= 0 and bounds['y'] >= 0, (selector, bounds)
-                assert bounds['x'] + bounds['width'] <= width + 1, (selector, bounds)
-                assert bounds['y'] + bounds['height'] <= height + 1, (selector, bounds)
-            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-            assert not errors, errors
-        finally:
-            browser.close()
+    context = auth_context(chat_browser_pool(engine), stack, viewport={'width':width, 'height':height}, reduced_motion='reduce')
+    try:
+        page = context.new_page()
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.goto(f'{stack.url}/#overview', wait_until='domcontentloaded')
+        expect(page.locator('.shell')).to_be_visible(timeout=15_000)
+        expect(page.locator('.skeleton')).to_have_count(0, timeout=15_000)
+        page.evaluate('scheme => CodePierAppearance.setPreference(scheme)', scheme)
+        maybe_screenshot(page, OUT / f'{engine}-{scheme}-{width}-panel.png')
+        _navigate(page, 'native')
+        expect(page.locator('#chat-root')).to_be_visible()
+        expect(page.locator('#chat-effort-select')).to_be_enabled(timeout=20_000)
+        assert page.locator('#chat-scroll').evaluate('(el) => el.scrollTop') == 0
+        expect(page.locator('#chat-empty h2')).to_be_in_viewport()
+        page.fill('#chat-compose', '保留草稿与模型选择，返回面板后继续')
+        maybe_screenshot(page, OUT / f'{engine}-{scheme}-{width}-chat.png')
+        page.locator('#chat-back').click()
+        expect(page.locator('.editorial-board')).to_be_visible()
+        assert page.evaluate("document.body.classList.contains('chat-mode')") is False
+        _navigate(page, 'native')
+        expect(page.locator('#chat-compose')).to_have_value('保留草稿与模型选择，返回面板后继续')
+        expect(page.locator('#chat-root')).to_have_attribute('data-appearance', scheme)
+        for selector in ['#chat-back', '#chat-compose', '#chat-send', '#chat-model-picker']:
+            bounds = page.locator(selector).bounding_box()
+            assert bounds and bounds['x'] >= 0 and bounds['y'] >= 0, (selector, bounds)
+            assert bounds['x'] + bounds['width'] <= width + 1, (selector, bounds)
+            assert bounds['y'] + bounds['height'] <= height + 1, (selector, bounds)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert not errors, errors
+    finally:
+        context.close()
 
 
-def test_failed_chat_load_cannot_overwrite_a_new_panel_page(stack):
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        try:
-            page = browser.new_page()
-            _login(page, stack, 'overview')
-            page.evaluate('''() => {
-              window.savedChatPage=chatPage;
-              chatPage=()=>new Promise((resolve,reject)=>window.failChatLoad=reject);
-              window.loadingChat=navigate('native');
-            }''')
-            page.wait_for_function('typeof failChatLoad === "function"')
-            _navigate(page, 'resources/projects')
-            page.evaluate('''async () => {
-              failChatLoad(new Error('A late failed chat load'));
-              await loadingChat;
-              chatPage=savedChatPage;
-            }''')
-            expect(page.locator('#page').get_by_role('heading',name='Imago',exact=True)).to_be_visible()
-            expect(page.get_by_text('A late failed chat load')).to_have_count(0)
-            assert page.evaluate('S.page') == 'resources'
-            assert page.evaluate('S.resourceTab') == 'projects'
-        finally:
-            browser.close()
+def test_failed_chat_load_cannot_overwrite_a_new_panel_page(stack, chat_browser_pool):
+    context = auth_context(chat_browser_pool('chromium'), stack)
+    try:
+        page = context.new_page()
+        page.goto(f'{stack.url}/#overview', wait_until='domcontentloaded')
+        expect(page.locator('.shell')).to_be_visible(timeout=15_000)
+        expect(page.locator('.skeleton')).to_have_count(0, timeout=15_000)
+        page.evaluate('''() => {
+          window.savedChatPage=chatPage;
+          chatPage=()=>new Promise((resolve,reject)=>window.failChatLoad=reject);
+          window.loadingChat=navigate('native');
+        }''')
+        page.wait_for_function('typeof failChatLoad === "function"')
+        _navigate(page, 'resources/projects')
+        page.evaluate('''async () => {
+          failChatLoad(new Error('A late failed chat load'));
+          await loadingChat;
+          chatPage=savedChatPage;
+        }''')
+        expect(page.locator('#page').get_by_role('heading',name='Imago',exact=True)).to_be_visible()
+        expect(page.get_by_text('A late failed chat load')).to_have_count(0)
+        assert page.evaluate('S.page') == 'resources'
+        assert page.evaluate('S.resourceTab') == 'projects'
+    finally:
+        context.close()

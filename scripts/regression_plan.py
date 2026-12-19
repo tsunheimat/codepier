@@ -22,10 +22,12 @@ def available_workers() -> int:
     return max(1, (getattr(os, "process_cpu_count", os.cpu_count)() or 1))
 
 
-def plan_jobs(nodeids, markers=None, *, shard_index=0, shard_count=1):
+def plan_jobs(nodeids, markers=None, *, shard_index=0, shard_count=1, weights=None, batch_unit_size=1):
     """Keep module fixtures together, except explicitly independent matrix cases."""
     if not 1 <= shard_count <= 64 or not 0 <= shard_index < shard_count:
         raise ValueError("Require 1 <= shard_count <= 64 and 0 <= shard_index < shard_count")
+    if batch_unit_size < 1:
+        raise ValueError("Require batch_unit_size >= 1")
     if len(set(nodeids)) != len(nodeids):
         raise ValueError("Collection contains duplicate node IDs")
     markers = markers or {}
@@ -38,10 +40,8 @@ def plan_jobs(nodeids, markers=None, *, shard_index=0, shard_count=1):
         by_module.setdefault(module, []).append(nodeid)
         key = nodeid if "isolated_case" in markers.get(nodeid, []) else module
         grouped.setdefault(key, []).append(nodeid)
-    jobs = []
-    for ordinal, (key, selected) in enumerate(sorted(grouped.items())):
-        if ordinal % shard_count != shard_index:
-            continue
+
+    def build_job(key: str, selected: list[str]) -> dict[str, object]:
         module = selected[0].split("::", 1)[0]
         name = Path(module).with_suffix("").as_posix().removeprefix("tests/").replace("/", "__")
         if key != module:
@@ -53,9 +53,69 @@ def plan_jobs(nodeids, markers=None, *, shard_index=0, shard_count=1):
         marker_names = {marker for nodeid in selected for marker in markers.get(nodeid, [])}
         exclusive = "serial_regression" in marker_names
         limited = not exclusive and bool(marker_names & {"browser", "integration"})
-        jobs.append({"name": name, "module": module, "nodeids": selected, "selectors": selectors,
-                     "exclusive": exclusive, "limited": limited})
-    return jobs
+        return {"name": name, "module": module, "nodeids": selected, "selectors": selectors,
+                "exclusive": exclusive, "limited": limited}
+
+    sorted_items = sorted(grouped.items())
+    if weights is None:
+        jobs = [
+            build_job(key, selected)
+            for ordinal, (key, selected) in enumerate(sorted_items)
+            if ordinal % shard_count == shard_index
+        ]
+    else:
+        all_jobs = [(key, build_job(key, selected)) for key, selected in sorted_items]
+
+        def job_weight(item: tuple[str, dict[str, object]]) -> float:
+            _, job = item
+            name = str(job["name"])
+            module = str(job["module"])
+            if name in weights:
+                return max(0.1, float(weights[name]))
+            if module in weights:
+                return max(0.1, float(weights[module]))
+            if job["exclusive"]:
+                return 25.0
+            if job["limited"]:
+                return 12.0
+            return 2.0
+
+        loads = [0.0] * shard_count
+        buckets: list[list[dict[str, object]]] = [[] for _ in range(shard_count)]
+        for item in sorted(all_jobs, key=lambda pair: (-job_weight(pair), pair[0])):
+            target = min(range(shard_count), key=lambda idx: (loads[idx], idx))
+            buckets[target].append(item[1])
+            loads[target] += job_weight(item)
+        jobs = sorted(buckets[shard_index], key=lambda job: str(job["name"]))
+
+    if batch_unit_size == 1:
+        return jobs
+
+    unit_jobs: list[dict[str, object]] = []
+    other_jobs: list[dict[str, object]] = []
+    for job in jobs:
+        selectors = job["selectors"]
+        if (not job["exclusive"] and not job["limited"]
+                and isinstance(selectors, list) and selectors == [job["module"]]):
+            unit_jobs.append(job)
+        else:
+            other_jobs.append(job)
+
+    batched: list[dict[str, object]] = []
+    for batch_idx in range(0, len(unit_jobs), batch_unit_size):
+        chunk = unit_jobs[batch_idx:batch_idx + batch_unit_size]
+        if len(chunk) == 1:
+            batched.append(chunk[0])
+            continue
+        batched.append({
+            "name": f"unit-batch-{batch_idx // batch_unit_size:03d}",
+            "module": str(chunk[0]["module"]),
+            "nodeids": [nodeid for item in chunk for nodeid in item["nodeids"]],  # type: ignore[attr-defined]
+            "selectors": [sel for item in chunk for sel in item["selectors"]],  # type: ignore[attr-defined]
+            "exclusive": False,
+            "limited": False,
+        })
+    return batched + other_jobs
 
 
 def pytest_command(prefix, directory, selectors, *, coverage=False):

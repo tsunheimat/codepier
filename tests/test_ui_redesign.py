@@ -5,7 +5,8 @@ import uuid
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import expect
+from tests.browser_support import auth_context, maybe_screenshot, should_save_evidence
 
 PAGES = {
     'overview':'控制总览', 'resources/devices':'资源库', 'resources/projects':'资源库',
@@ -49,18 +50,25 @@ def layout(page, label):
     return result
 
 
+def open_page(chat_browser_pool, stack, route='overview', **context_kwargs):
+    context = auth_context(chat_browser_pool('chromium'), stack, **context_kwargs)
+    page = context.new_page()
+    page.goto(stack.url + '/#' + route)
+    expect(page.locator('#page h1')).to_have_text(PAGES[route])
+    return context, page
+
+
 @pytest.mark.parametrize('width,height', [(1440,1000),(768,1024),(390,844),(320,568)])
-def test_all_pages_layout_and_screenshots(stack, width, height):
-    OUT.mkdir(parents=True, exist_ok=True)
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        page = browser.new_page(viewport={'width':width,'height':height})
+def test_all_pages_layout_and_screenshots(stack, chat_browser_pool, width, height):
+    context = chat_browser_pool('chromium').new_context(viewport={'width':width,'height':height})
+    try:
+        page = context.new_page()
         errors=[]
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.goto(stack.url)
         expect(page.locator('#login-form')).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
-        page.screenshot(path=str(OUT/f'{width}-login.png'),full_page=True,animations='disabled')
+        maybe_screenshot(page, OUT/f'{width}-login.png', full_page=True, animations='disabled')
         page.fill('#username', 'admin');page.fill('#password', stack.password)
         page.click('#login-form button')
         # Fresh login opens the workspace inventory, not a mutable active Space.
@@ -79,17 +87,18 @@ def test_all_pages_layout_and_screenshots(stack, width, height):
                 expect(page.locator('.mobile-work-tabs')).to_be_hidden()
             assert 'undefined' not in page.locator('#page').inner_text()
             measurements[name]=layout(page,name)
-            page.screenshot(path=str(OUT/f'{width}-{name.replace(chr(47),chr(45))}.png'),full_page=True,animations='disabled')
-        (OUT/f'{width}-layout.json').write_text(json.dumps(measurements,ensure_ascii=False,indent=2))
+            maybe_screenshot(page, OUT/f'{width}-{name.replace(chr(47),chr(45))}.png', full_page=True, animations='disabled')
+        if should_save_evidence():
+            OUT.mkdir(parents=True, exist_ok=True)
+            (OUT/f'{width}-layout.json').write_text(json.dumps(measurements,ensure_ascii=False,indent=2))
         assert not errors,errors
-        browser.close()
+    finally:
+        context.close()
 
 
-def test_command_palette_filter_focus_and_navigation(stack):
-    with sync_playwright() as pw:
-        browser=pw.chromium.launch()
-        page=browser.new_page(viewport={'width':1440,'height':1000})
-        login(page,stack)
+def test_command_palette_filter_focus_and_navigation(stack, chat_browser_pool):
+    context, page = open_page(chat_browser_pool, stack, viewport={'width':1440,'height':1000})
+    try:
         page.locator('[data-ui="command"]').focus()
         page.keyboard.press('Control+k')
         expect(page.locator('#command-query')).to_be_focused()
@@ -112,14 +121,13 @@ def test_command_palette_filter_focus_and_navigation(stack):
         page.keyboard.press('Escape')
         expect(page.locator('[data-ui="command"]')).to_be_focused()
         assert not page.locator('#app').evaluate('(el)=>el.inert')
-        browser.close()
+    finally:
+        context.close()
 
 
-def test_mobile_drawer_accessibility_and_editor_panes(stack):
-    with sync_playwright() as pw:
-        browser=pw.chromium.launch()
-        page=browser.new_page(viewport={'width':390,'height':844})
-        login(page,stack)
+def test_mobile_drawer_accessibility_and_editor_panes(stack, chat_browser_pool):
+    context, page = open_page(chat_browser_pool, stack, viewport={'width':390,'height':844})
+    try:
         assert page.locator('.sidebar').evaluate('(el)=>el.inert')
         page.click('.mobile-menu')
         expect(page.locator('.mobile-menu')).to_have_attribute('aria-expanded','true')
@@ -145,15 +153,14 @@ def test_mobile_drawer_accessibility_and_editor_panes(stack):
         expect(page.locator('#code-editor')).to_be_visible()
         # matchMedia change is dispatched asynchronously after set_viewport_size.
         expect(page.locator('.sidebar')).to_have_js_property('inert', False)
-        browser.close()
+    finally:
+        context.close()
 
 
-def test_project_search_disclosure_tools_and_modal_focus(stack):
-    with sync_playwright() as pw:
-        browser=pw.chromium.launch()
-        page=browser.new_page(viewport={'width':390,'height':844})
+def test_project_search_disclosure_tools_and_modal_focus(stack, chat_browser_pool):
+    context, page = open_page(chat_browser_pool, stack, 'resources/projects', viewport={'width':390,'height':844})
+    try:
         errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
-        login(page,stack,'resources/projects')
         page.fill('#project-query','Nexus')
         expect(page.locator('[data-project-row]:visible')).to_have_count(1)
         page.fill('#project-query','missing-name')
@@ -188,14 +195,13 @@ def test_project_search_disclosure_tools_and_modal_focus(stack):
         expect(page.locator('#local-skills-results')).not_to_contain_text('读取技能目录…')
         layout(page,'skills-dialog')
         assert not errors,errors
-        browser.close()
+    finally:
+        context.close()
 
 
-def test_reduced_motion_and_dirty_navigation_guard(stack):
-    with sync_playwright() as pw:
-        browser=pw.chromium.launch()
-        page=browser.new_page(viewport={'width':1440,'height':1000},reduced_motion='reduce')
-        login(page,stack)
+def test_reduced_motion_and_dirty_navigation_guard(stack, chat_browser_pool):
+    context, page = open_page(chat_browser_pool, stack, viewport={'width':1440,'height':1000}, reduced_motion='reduce')
+    try:
         page.wait_for_function("() => {const el=document.querySelector('.overview-summary'); return el && getComputedStyle(el).animationName==='none';}")
         navigate(page,'workbench')
         page.click('[data-action="read-file"][data-path="src/main.py"]')
@@ -208,14 +214,13 @@ def test_reduced_motion_and_dirty_navigation_guard(stack):
         expect(page.locator('#page h1')).to_have_text('远程工作台')
         expect(page.locator('#code-editor')).to_have_value('unsaved source\n')
         assert page.url.endswith('#workbench')
-        browser.close()
+    finally:
+        context.close()
 
 
-def test_live_refresh_preserves_filter_focus_and_disclosure(stack):
-    with sync_playwright() as pw:
-        browser=pw.chromium.launch()
-        page=browser.new_page(viewport={'width':1440,'height':1000})
-        login(page,stack,'resources/projects')
+def test_live_refresh_preserves_filter_focus_and_disclosure(stack, chat_browser_pool):
+    context, page = open_page(chat_browser_pool, stack, 'resources/projects', viewport={'width':1440,'height':1000})
+    try:
         page.locator('.page-help summary').click()
         page.fill('#project-query','Nex')
         page.evaluate("renderPage(false)")
@@ -223,4 +228,5 @@ def test_live_refresh_preserves_filter_focus_and_disclosure(stack):
         expect(page.locator('#project-query')).to_be_focused()
         expect(page.locator('.page-help')).to_have_attribute('open','')
         expect(page.locator('[data-project-row]:visible')).to_have_count(1)
-        browser.close()
+    finally:
+        context.close()
