@@ -1,10 +1,9 @@
-"""One file-privacy policy across reads, scans, artifacts and saved search hits."""
+"""One file-privacy policy across reads, scans, checkpoints and saved search hits."""
 import json
 import zipfile
 
 import pytest
 
-from agent.artifacts import Artifacts
 from agent.filesystem import FileEngine, protected
 from agent.journal import Journal
 from agent.searches import Searches
@@ -47,9 +46,6 @@ def test_private_runtime_paths_are_not_regular_workspace_files(workspace, path):
         engine.read(project, {"path": path})
     assert caught.value.code == "PROTECTED_PATH"
     assert protected(path)
-    with pytest.raises(DevError):
-        Artifacts(engine).register("1" * 32, project, {"path": path, "name": ""})
-    assert not list((engine.journal.directory / "artifacts").glob("*.bin"))
 
 
 def test_tree_search_checkpoint_share_private_path_exclusions(workspace):
@@ -97,22 +93,3 @@ def test_source_examples_and_skill_definitions_remain_readable(workspace, path):
     target.write_text("SAFE_EXAMPLE")
     assert not protected(path)
     assert engine.read(project, {"path": path})["content"] == "SAFE_EXAMPLE"
-
-
-def test_registered_private_snapshot_cannot_be_downloaded_after_policy_upgrade(workspace):
-    import hashlib
-    import time
-    engine, project, root = workspace
-    artifacts = Artifacts(engine)
-    identifier = "3" * 32
-    binary = b"SYNTHETIC_PRIVATE_SENTINEL"
-    sha = hashlib.sha256(binary).hexdigest()
-    (artifacts.directory / (identifier + ".bin")).write_bytes(binary)
-    with engine.journal.lock, engine.journal.db:
-        engine.journal.db.execute("INSERT INTO artifact_snapshots VALUES (?,?,?,?,?,?,?,?,?)",
-            (identifier, str(root), ".codex/auth.json", "private.json", len(binary), sha,
-             json.dumps([sha]), time.time(), time.time() + 60))
-    with pytest.raises(DevError) as caught:
-        artifacts.chunk(project, identifier, 0)
-    assert caught.value.code == "PROTECTED_PATH"
-    assert (artifacts.directory / (identifier + ".bin")).read_bytes() == binary

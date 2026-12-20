@@ -176,10 +176,7 @@ class BuiltinAgent:
                                   "allowed_roots": identity["roots"], "tasks": {}, "shell": {"enabled": False},
                                   "builtin_root_policy": {"protected_paths": [str(self.store.directory.resolve())],
                                                           "roots": [root["path"] for root in identity["roots"]]},
-                                  "builtin_revision": identity["revision"],
-                                  "skills": {"codex_enabled": False, "extra_roots": []},
-                                  "computer": {"enabled": False}, "integrations": {
-                                      "language_servers": {}, "browser": {"enabled": False}, "local_control": False}},
+                                  "builtin_revision": identity["revision"]},
                                  self.config_path)
         atomic_json(self.config_path, config)
 

@@ -128,10 +128,10 @@ async def test_stop_during_local_handshake_closes_transport_and_lock(local_agent
 async def test_local_startup_failure_still_closes_transport_and_lock(local_agent, monkeypatch):
     socket = Socket(local_agent)
 
-    async def fail():
+    def fail():
         raise RuntimeError("startup failed")
 
-    monkeypatch.setattr(local_agent.integrations, "start", fail)
+    monkeypatch.setattr(local_agent, "output_sender", fail)
     with pytest.raises(RuntimeError, match="startup failed"):
         await local_agent.run(local_transport=socket)
     assert socket.closed and local_agent.instance_lock.file.closed

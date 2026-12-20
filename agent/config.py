@@ -8,10 +8,7 @@ import copy
 from pathlib import Path
 from shared.util import DevError, normalize_url, valid_json_value
 from agent.shell import validate_shell
-from agent.skills import validate_skills
-from agent.computer import validate_computer
 from shared.execution_policy import validate_policy
-from agent.integration_config import validate_integrations
 
 
 def validate_config(value: object, config_path: Path) -> dict:
@@ -119,7 +116,4 @@ def validate_config(value: object, config_path: Path) -> dict:
     if "builtin_root_policy" in c and (c["tasks"] or c["shell"]["enabled"]):
         raise ValueError("内置根目录不授予 Shell 或任务执行权限")
     c["mcp_policy"] = validate_policy(c.get("mcp_policy", {}))
-    c["skills"] = validate_skills(c.get("skills", {}))
-    c["computer"] = validate_computer(c.get("computer", {}))
-    c["integrations"] = validate_integrations(c.get("integrations", {}))
     return c

@@ -339,14 +339,7 @@ class LifecycleManager:
             "message": "卸载已准备，将在面板确认结果后移除服务、运行时、配置、状态和日志；面板节点记录会保留。",
         }
 
-    def check_native_sessions(self):
-        live = getattr(self, 'native_live', lambda: [])()
-        if live:
-            raise DevError('CLI_BUSY', '请先显式停止原生 CLI 会话再管理 Agent', 409,
-                           sessions=[{'id': r['id'], 'project_id': r['project_id']} for r in live])
-
     def check_activity(self, operation_id):
-        self.check_native_sessions()
         getattr(self, 'activity_check', lambda _id: None)(operation_id)
 
     async def prepare(self, operation_id: str, action: str, args: dict, phase=lambda *a, **k: None) -> dict:

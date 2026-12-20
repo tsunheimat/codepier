@@ -9,10 +9,8 @@ import uuid
 from pathlib import Path
 
 import pytest
-from agent.artifacts import CHUNK
 from agent.searches import Searches
 from agent.symbols import analyze
-from hub.artifacts import byte_range
 from shared.build_info import BuildIdentity,source_identity
 from shared.contracts import TOOLS
 from shared.util import DevError, VERSION
@@ -40,56 +38,6 @@ def test_build_identity_separates_loaded_code_from_disk(tmp_path,monkeypatch):
     changed=build.describe()
     assert changed['restart_required'] and changed['runtime']==first['runtime']
     assert changed['disk']['source_sha256']!=first['disk']['source_sha256']
-
-
-@pytest.mark.parametrize('range_header,size,expected',[(None,0,(0,-1,False)),(None,10,(0,9,False)),('bytes=2-4',10,(2,4,True)),('bytes=-4',10,(6,9,True)),('bytes=5-',10,(5,9,True)),('bytes=0-999',10,(0,9,True))])
-def test_ranges(range_header,size,expected):assert byte_range(range_header,size)==expected
-
-
-@pytest.mark.parametrize('value,size',[('bytes=-0',10),('bytes=10-',10),('bytes=4-2',10),('bytes=0-1,3-4',10),('bytes=0-0',0),('items=0-1',10),('bytes=-',10)])
-def test_bad_ranges(value,size):
-    with pytest.raises(DevError) as exc:byte_range(value,size)
-    assert exc.value.status==416
-
-
-def test_artifact_snapshot_is_immutable_chunked_and_integrity_checked(local_agent):
-    agent,root=local_agent;content=bytes(range(256))*(CHUNK//256*2+7)
-    source=root/'archive.zip';source.write_bytes(content)
-    identifier=uuid.uuid4().hex;request=args('artifacts_register',path='archive.zip',idempotency_key=uuid.uuid4().hex)
-    artifact=agent.artifacts.register(identifier,project(root),request)
-    assert artifact['bytes']==len(content) and artifact['sha256']==hashlib.sha256(content).hexdigest()
-    source.write_bytes(b'changed original')
-    retrieved=b''.join(base64.b64decode(agent.artifacts.chunk(project(root),identifier,i)['data']) for i in range(0,len(content),CHUNK))
-    assert retrieved==content
-    assert agent.artifacts.register(identifier,project(root),request)==artifact
-    path=agent.artifacts.directory/(identifier+'.bin')
-    with path.open('r+b') as stream:stream.write(b'corrupted!')
-    with pytest.raises(DevError) as exc:agent.artifacts.chunk(project(root),identifier,0)
-    assert exc.value.code=='ARTIFACT_CORRUPT'
-
-
-def test_artifact_short_reads_keep_fixed_chunk_boundaries(local_agent,monkeypatch):
-    import agent.artifacts as module
-    agent,root=local_agent;content=b'x'*(CHUNK+22);(root/'out.bin').write_bytes(content)
-    original=module.os.read
-    monkeypatch.setattr(module.os,'read',lambda fd,n:original(fd,min(n,10001)))
-    identifier=uuid.uuid4().hex
-    agent.artifacts.register(identifier,project(root),args('artifacts_register',path='out.bin',idempotency_key=uuid.uuid4().hex))
-    assert len(base64.b64decode(agent.artifacts.chunk(project(root),identifier,0)['data']))==CHUNK
-    assert len(base64.b64decode(agent.artifacts.chunk(project(root),identifier,CHUNK)['data']))==22
-
-
-@pytest.mark.parametrize('kind',['secret','symlink','hardlink','directory','readonly','name'])
-def test_artifact_respects_existing_file_boundaries(local_agent,kind,tmp_path):
-    agent,root=local_agent;source=root/'out.zip';source.write_bytes(b'content')
-    request=args('artifacts_register',path='out.zip',idempotency_key=uuid.uuid4().hex);p=project(root)
-    if kind=='secret':request['path']='.env';(root/'.env').write_text('private')
-    if kind=='symlink':source.unlink();source.symlink_to(tmp_path/'outside')
-    if kind=='hardlink':os.link(source,root/'second')
-    if kind=='directory':request['path']='.'
-    if kind=='readonly':p['mode']='read'
-    if kind=='name':request['name']='bad\nname'
-    with pytest.raises((DevError,OSError)):agent.artifacts.register(uuid.uuid4().hex,p,request)
 
 
 @pytest.mark.parametrize('path,source,names',[
@@ -163,25 +111,6 @@ def test_trace_duplicate_events_and_untrusted_stage_input(env):
     runtime.diagnostics.ingest(identifier,[event,event,{'stage':[], 'seq':2},{'stage':'executing','seq':True,'elapsed_ms':2}])
     trace=call(env,'operations_trace',operation_id=identifier)
     assert len(trace['events'])==1
-
-
-@pytest.mark.asyncio
-async def test_artifact_channel_fences_old_connections_and_cleans_cancelled_requests(env,monkeypatch):
-    runtime,_=env
-    class Peer:
-        async def send(self,data):self.last=data
-    peer=Peer();runtime.connections['d']=peer;monkeypatch.setattr(runtime,'online',lambda _:True)
-    data=b'fixture';sha=hashlib.sha256(data).hexdigest()
-    row={'id':uuid.uuid4().hex,'device_id':'d','bytes':len(data),'sha256':sha}
-    p={'id':'p','alias':'P','root':'/tmp/project','mode':'write','allow_tasks':True}
-    task=asyncio.create_task(runtime.artifacts.chunk(row,p,0));await asyncio.sleep(0)
-    response={'request_id':peer.last['request_id'],'result':{'ok':True,'data':{'artifact_id':row['id'],'offset':0,'sha256':sha,'chunk_sha256':sha,'data':base64.b64encode(data).decode()}}}
-    runtime.artifacts.receive(Peer(),response);await asyncio.sleep(0);assert not task.done()
-    runtime.artifacts.receive(peer,response);assert await task==data
-    assert not runtime.artifacts.pending
-    task=asyncio.create_task(runtime.artifacts.chunk(row,p,0));await asyncio.sleep(0);task.cancel()
-    await asyncio.gather(task,return_exceptions=True)
-    assert not runtime.artifacts.pending
 
 
 def test_search_manifest_has_explicit_quota_and_expiration(local_agent,monkeypatch):

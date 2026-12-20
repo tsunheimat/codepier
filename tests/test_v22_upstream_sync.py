@@ -22,7 +22,6 @@ from agent.journal import Journal
 from agent.memory_relief import MemoryRelief, MemorySample, configure, sample_memory
 from agent.resource_queue import Claim, ResourceQueue
 from agent.send_priority import PrioritySendLock, is_bulk
-from agent.ssh_terminal_tmux import TmuxReference, parse_tmux_probe, trim_utf8_scrollback
 from agent.vps_artifact_stage import StageArtifact, stage_artifact
 from hub import keyring
 from shared.crypto import digest
@@ -289,23 +288,26 @@ def test_track2_resource_queue_strict_short_read_bypass_and_write_safety():
 
 def test_track2_smb_atomic_publish_and_git_freshness_timeout(tmp_path, monkeypatch):
     import errno
+    import tempfile
 
-    staging = tmp_path / ".stage-1"
-    staging.write_bytes(b"atomic-nas-content")
-    dest = tmp_path / "published.txt"
+    with tempfile.TemporaryDirectory(prefix="codepier-publish-") as local_dir:
+        local_root = Path(local_dir)
+        staging = local_root / ".stage-1"
+        staging.write_bytes(b"atomic-nas-content")
+        dest = local_root / "published.txt"
 
-    # Simulate SMB/CIFS share rejecting hardlinks with EOPNOTSUPP
-    monkeypatch.setattr(os, "link", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EOPNOTSUPP, "no hardlinks")))
-    pub = publish_new_file(staging, dest)
-    assert dest.read_bytes() == b"atomic-nas-content"
-    assert pub.source_retained is False
+        # Simulate SMB/CIFS share rejecting hardlinks with EOPNOTSUPP
+        monkeypatch.setattr(os, "link", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EOPNOTSUPP, "no hardlinks")))
+        pub = publish_new_file(staging, dest)
+        assert dest.read_bytes() == b"atomic-nas-content"
+        assert pub.source_retained is False
 
-    # Exclusive publication MUST refuse to clobber an existing file
-    staging2 = tmp_path / ".stage-2"
-    staging2.write_bytes(b"clobber-attempt")
-    with pytest.raises(FileExistsError):
-        publish_new_file(staging2, dest)
-    assert dest.read_bytes() == b"atomic-nas-content"
+        # Exclusive publication MUST refuse to clobber an existing file
+        staging2 = local_root / ".stage-2"
+        staging2.write_bytes(b"clobber-attempt")
+        with pytest.raises(FileExistsError):
+            publish_new_file(staging2, dest)
+        assert dest.read_bytes() == b"atomic-nas-content"
 
     # Git freshness separates `.git` metadata from a slow NAS worktree status timeout
     import subprocess as sp
@@ -523,26 +525,7 @@ def test_track3_unified_catalog_token_savings_and_end_to_end_features(shared_v22
 # ---------------------------------------------------------------------------
 
 
-def test_track4_sftp_stage_state_machine_and_tmux_probe_parsers():
-    # UTF-8 scrollback boundary safety
-    sample = ("你好世界-tmux-scrollback\n" * 8).encode("utf-8")
-    trimmed = trim_utf8_scrollback(sample, 25)
-    assert len(trimmed) <= 25
-    trimmed.decode("utf-8")  # Never splits multi-byte UTF-8 sequences!
-
-    # Trusted tmux probe parsing
-    ok = parse_tmux_probe(0, b"/usr/bin/tmux\ntmux 3.4\n")
-    assert ok == {"available": True, "binary": "/usr/bin/tmux", "version": "3.4", "reason": None}
-    missing = parse_tmux_probe(127, b"")
-    assert missing["available"] is False and missing["reason"] == "TMUX_NOT_INSTALLED"
-    untrusted = parse_tmux_probe(78, b"")
-    assert untrusted["available"] is False and untrusted["reason"] == "TMUX_LOCATION_UNSUPPORTED"
-    with pytest.raises( Exception ):
-        parse_tmux_probe(0, b"/tmp/evil/tmux\ntmux 3.4\n")
-
-    ref = TmuxReference.for_session("a" * 32)
-    assert ref.socket == "codepier_" + "a" * 32 and ref.session == "cp_" + "a" * 32
-
+def test_track4_sftp_stage_state_machine():
     # In-memory SFTP StageSession verification & rollback on digest mismatch
     @dataclass
     class FakeAttrs:
@@ -626,17 +609,15 @@ def test_track4_sftp_stage_state_machine_and_tmux_probe_parsers():
     assert bad_sftp.files == {}  # Incomplete upload was cleaned up before commit!
 
 
-def test_track4_end_to_end_runner_openssh_sftp_staging_and_tmux_terminal(shared_v22_stack, tmp_path):
+def test_track4_end_to_end_runner_openssh_sftp_staging(shared_v22_stack, tmp_path):
     if True:
         server = shared_v22_stack
         vps_id = "a" * 32
         target = f"vps:{vps_id}"
         remote_fs = tmp_path / "fake-remote-vps"
         remote_fs.mkdir()
-        tmux_state_dir = remote_fs / "tmux-sockets"
-        tmux_state_dir.mkdir()
 
-        # Install deterministic local fake `sftp` and fake `ssh` (with tmux support) in `server.bin`
+        # Install deterministic local fake `sftp` in `server.bin`
         fake_sftp = server.bin / "sftp"
         fake_sftp.write_text(
             "#!" + sys.executable + "\n"
@@ -686,64 +667,10 @@ def test_track4_end_to_end_runner_openssh_sftp_staging_and_tmux_terminal(shared_
         )
         fake_sftp.chmod(0o700)
 
-        # Fake `ssh` handles `_PROBE_SCRIPT`, `tmux -u -L <sock> ...` session persistence, and normal shell commands!
-        fake_ssh = server.bin / "ssh"
-        fake_ssh.write_text(
-            "#!" + sys.executable + "\n"
-            "import os, re, shlex, sys\n"
-            "from pathlib import Path\n"
-            f"TMUX_DIR = Path({str(tmux_state_dir)!r})\n"
-            "if '--' not in sys.argv or sys.argv[sys.argv.index('--') + 1] != 'fixture':\n"
-            "    raise SystemExit(255)\n"
-            "cmd = sys.argv[-1]\n"
-            "inner = shlex.split(cmd)[-1] if cmd.startswith(('sh -c ', 'bash -c ')) else cmd\n"
-            "if 'command -v tmux' in inner and 'exit 127' in inner:\n"
-            "    sys.stdout.write('/usr/bin/tmux\\ntmux 3.4\\n')\n"
-            "    raise SystemExit(0)\n"
-            "m = re.search(r'-L\\s+([^\\s]+)\\s+-f\\s+/dev/null\\s+(.*)', inner)\n"
-            "if m:\n"
-            "    sock = m.group(1).strip(\"'\")\n"
-            "    rest = m.group(2)\n"
-            "    sfile = TMUX_DIR / (sock + '.log')\n"
-            "    if rest.startswith('has-session'):\n"
-            "        if sfile.exists():\n"
-            "            raise SystemExit(0)\n"
-            "        sys.stderr.write(\"can't find session\\n\")\n"
-            "        raise SystemExit(1)\n"
-            "    if 'new-session -d -s' in rest:\n"
-            "        sfile.write_text('TMUX-RESTORED-SCROLLBACK\\n', encoding='utf-8')\n"
-            "        raise SystemExit(0)\n"
-            "    if rest.startswith('capture-pane'):\n"
-            "        sys.stdout.write(sfile.read_text(encoding='utf-8') if sfile.exists() else '')\n"
-            "        raise SystemExit(0)\n"
-            "    if rest.startswith('kill-session'):\n"
-            "        sfile.unlink(missing_ok=True)\n"
-            "        raise SystemExit(0)\n"
-            "    if rest.startswith('attach-session'):\n"
-            "        os.execv('/bin/sh', ['sh', '-i'])\n"
-            "os.execv('/bin/sh', ['sh', '-c', cmd])\n",
-            encoding="utf-8",
-        )
-        fake_ssh.chmod(0o700)
-
-        # 1. Register an immutable release artifact in project `codepier`, then stage it to `vps:a*32` over OpenSSH SFTP!
-        release_bytes = b"codepier-v2.2.0-release-bundle\n" * 64
+        # Stage a release file from project `codepier` directly to `vps:a*32` over OpenSSH SFTP!
+        release_bytes = b"codepier-v3.0.0-release-bundle\n" * 64
         expected_sha = hashlib.sha256(release_bytes).hexdigest()
         (server.project_root / "release.bundle").write_bytes(release_bytes)
-
-        reg = server.mcp(
-            "act",
-            {
-                "action": "artifact",
-                "project": "codepier",
-                "path": "release.bundle",
-                "idempotency_key": uuid.uuid4().hex,
-            },
-        )
-        if reg.get("pending"):
-            reg = server.finish(reg)
-        artifact_id = reg["artifact_id"]
-        assert reg["sha256"] == expected_sha
 
         # Verify a connection WITHOUT whole-VPS `execute` permission cannot stage to the VPS!
         no_vps_profile = server.must(
@@ -769,25 +696,13 @@ def test_track4_end_to_end_runner_openssh_sftp_staging_and_tmux_terminal(shared_
                 },
             )
         )
-        no_vps_reg = server.mcp(
-            "act",
-            {
-                "action": "artifact",
-                "project": "codepier",
-                "path": "release.bundle",
-                "idempotency_key": uuid.uuid4().hex,
-            },
-            token=no_vps_conn["token"],
-        )
-        if no_vps_reg.get("pending"):
-            no_vps_reg = server.finish(no_vps_reg)
         denied = server.mcp(
             "act",
             {
                 "action": "vps_stage",
                 "project": "codepier",
                 "target": target,
-                "args": {"artifact_id": no_vps_reg["artifact_id"]},
+                "args": {"path": "release.bundle"},
                 "idempotency_key": uuid.uuid4().hex,
             },
             token=no_vps_conn["token"],
@@ -795,14 +710,14 @@ def test_track4_end_to_end_runner_openssh_sftp_staging_and_tmux_terminal(shared_
         )
         assert denied["error"]["code"] == "VPS_NOT_FOUND"
 
-        # Authorized connection stages artifact over Runner OpenSSH SFTP with readback SHA-256 verification!
+        # Authorized connection stages file over Runner OpenSSH SFTP with readback SHA-256 verification!
         staged = server.mcp(
             "act",
             {
                 "action": "vps_stage",
                 "project": "codepier",
                 "target": target,
-                "args": {"artifact_id": artifact_id},
+                "args": {"path": "release.bundle"},
                 "idempotency_key": uuid.uuid4().hex,
             },
         )
@@ -814,58 +729,3 @@ def test_track4_end_to_end_runner_openssh_sftp_staging_and_tmux_terminal(shared_
         assert landed.read_bytes() == release_bytes
         assert stat.S_IMODE(landed.stat().st_mode) == 0o600
         assert stat.S_IMODE(landed.parent.stat().st_mode) == 0o700
-
-        # 2. Panel & MCP Web SSH `tmux` capability probe and persistent `tmux` PTY session lifecycle!
-        checked = server.must(
-            server.client.post(f"/api/spaces/alice/vps/{vps_id}/terminal/check", json={})
-        )
-        assert checked["tmux"]["available"] is True
-        assert checked["tmux"]["binary"] == "/usr/bin/tmux"
-        assert checked["tmux"]["version"] == "3.4"
-
-        opened = server.must(
-            server.client.post(
-                f"/api/spaces/alice/vps/{vps_id}/terminal/sessions",
-                json={"persistence": "tmux", "rows": 30, "cols": 100, "idempotency_key": uuid.uuid4().hex},
-            )
-        )
-        sid = opened["session_id"]
-        assert opened["persistence"] == "tmux"
-        tmux_meta = opened["tmux"]
-        assert tmux_meta["socket"] == f"codepier_{sid}"
-        sock_file = tmux_state_dir / f"codepier_{sid}.log"
-        assert sock_file.exists()
-
-        # Reattach to the existing remote `tmux` session using `tmux_session_id` and confirm scrollback recovery!
-        recovered = server.must(
-            server.client.post(
-                f"/api/spaces/alice/vps/{vps_id}/terminal/sessions",
-                json={
-                    "persistence": "tmux",
-                    "tmux_session_id": sid,
-                    "rows": 30,
-                    "cols": 100,
-                    "idempotency_key": uuid.uuid4().hex,
-                },
-            )
-        )
-        rec_sid = recovered["session_id"]
-        read_back = server.must(
-            server.client.post(
-                "/api/tools/call",
-                json={"tool": "session", "arguments": {"operation": "read", "session_id": rec_sid, "cursor": 0}},
-            )
-        )
-        if read_back.get("pending"):
-            read_back = server.finish(read_back)
-        elif isinstance(read_back.get("result"), dict):
-            read_back = read_back["result"].get("data") or read_back
-        assert "TMUX-RESTORED-SCROLLBACK" in read_back["data"]
-
-        # Explicit terminal close terminates the remote `tmux` session cleanly!
-        closed = server.must(
-            server.client.post(f"/api/vps-terminal/sessions/{rec_sid}/close", json={})
-        )
-        assert closed["state"] == "closed"
-        assert not sock_file.exists()
-        server.client.post(f"/api/vps-terminal/sessions/{sid}/close", json={})

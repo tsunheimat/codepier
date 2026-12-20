@@ -20,7 +20,7 @@ REQUIRED = {
     'Dockerfile', 'RELEASE.json', 'requirements.txt', 'requirements-agent.txt',
     'hub/app.py', 'hub/panel_update.py', 'hub/agent_install.py',
     'shared/util.py', 'shared/panel_maintenance.py', 'agent/__main__.py',
-    'web/index.html', 'web/panel-update.js', 'web/panel-update.css', 'scripts/install_agent.py',
+    'web/index.html', 'web/theme-init.js', 'web/app.css', 'web/core/bundle.js', 'scripts/install_agent.py',
     'scripts/agent_lifecycle.py', 'deploy/install-from-hub.sh',
     'deploy/install-from-hub.ps1', 'LICENSE',
 }

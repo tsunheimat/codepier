@@ -96,33 +96,6 @@ def test_credentials_are_detected_without_printing_values():
     assert not guard.CREDENTIAL_PATTERNS['github-token'].search('ghp_example')
 
 
-def test_worker_database_initialization_failure_releases_ownership(monkeypatch):
-    from agent import chat_worker
-    from types import SimpleNamespace
-    closed = []
-    monkeypatch.setattr(chat_worker, 'WorkerLock', lambda *args: SimpleNamespace(close=lambda: closed.append('lock')))
-    def fail(*args):
-        raise OSError('database cannot be opened')
-    monkeypatch.setattr(chat_worker, 'database', fail)
-    with pytest.raises(OSError):
-        chat_worker.run('/fixture', 'c' * 32)
-    assert closed == ['lock']
-
-
-def test_import_cleanup_does_not_replace_primary_exception(monkeypatch):
-    from agent import incoming_artifacts as module
-    destination = module.AnchoredDestination(None, Path('/fixture'), 'file.txt')
-    destination.fd, destination.fds = 20, [21]
-    closed = []
-    monkeypatch.setattr(module.os, 'close', closed.append)
-    def fail(*args, **kwargs):
-        raise PermissionError('cleanup denied')
-    monkeypatch.setattr(module.os, 'unlink', fail)
-    primary = ValueError('download checksum mismatch')
-    destination.__exit__(type(primary), primary, None)
-    assert closed == [20, 21] and primary.__notes__
-
-
 def test_k3s_release_manifest_tracks_latest_with_always_pull(tmp_path):
     manifest = tmp_path / 'deploy/k3s/deployment.yaml'
     manifest.parent.mkdir(parents=True)

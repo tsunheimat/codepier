@@ -348,19 +348,4 @@ def make_iam_router(auth, runtime):
             store.db.execute('DELETE FROM sessions WHERE id_hash=? AND user_id=?', (identifier, session['user_id']))
             store.audit('panel:'+session['username'], 'session.revoked', commit=False)
         return {'ok': True}
-
-    @router.put('/api/spaces/{space_id}/share/{kind}/{identifier}')
-    @database_endpoint(store)
-    def share(kind: str, identifier: str, request: Request, body: ShareEdit):
-        if kind != 'artifact':
-            raise DevError('INVALID_RESOURCE', 'Only artifacts can be shared; interactive sessions remain private')
-        with store.transaction():
-            principal = auth.panel(request, True)
-            row = store.one('SELECT * FROM artifacts WHERE id=? AND space_id=?', (identifier, principal.space_id))
-            if not row or row['owner_user_id'] != principal.user_id:
-                raise DevError('RESOURCE_NOT_FOUND', 'Only the artifact owner can change its visibility', 404)
-            runtime.project(row['project_id'], principal)
-            store.db.execute('UPDATE artifacts SET visibility=? WHERE id=?', (body.visibility, identifier))
-            wake(principal, 'record.shared', identifier, {'visibility': body.visibility})
-        return {'id': identifier, 'visibility': body.visibility}
     return router

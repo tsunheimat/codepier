@@ -16,24 +16,18 @@ from shared.execution_hooks import plan_hooks
 from shared.routing_contracts import SpaceExecutionSettings, RoutedExecution
 from shared.util import DevError
 
-GIT_TOOLS=frozenset({'git_status','git_diff','git_log','worktrees_create','worktrees_list','worktrees_remove'})
+GIT_TOOLS=frozenset({'git_status','git_diff','git_log'})
 
 
 def family_for(tool,args):
     if tool=='routed_job_control':
         return 'test'
-    if tool in {'exec','routed_exec','session','vps_artifact_stage','vps_tmux_probe'}:
+    if tool in {'exec','routed_exec','session','vps_artifact_stage'}:
         return 'ssh' if args.get('target','agent')!='agent' else args.get('action','shell')
     if tool in GIT_TOOLS:
         return 'git'
-    if tool in {'shell_exec','tasks_run','tasks_list','execution_info','validation_run'}:
+    if tool in {'shell_exec','tasks_run','tasks_list','execution_info'}:
         return 'shell'
-    if tool.startswith('browser_'):
-        return 'browser'
-    if tool.startswith('computer_'):
-        return 'computer'
-    if tool=='native':
-        return 'native'
     return 'files'
 
 
@@ -51,38 +45,16 @@ class ProjectRouting:
     def __init__(self,runtime):
         self.runtime,self.store=runtime,runtime.store
 
-    def _worktree_device(self,project,args,principal):
-        identifier=args.get('workspace_id') or args.get('target_workspace_id')
-        if not identifier:
-            return None
-        original=self.runtime.operation_row(identifier,principal)
-        if (original['tool']!='worktrees_create' or original['project_id']!=project['id']
-                or original['grant_id']!=principal.grant_id or original['owner_user_id']!=principal.user_id):
-            raise DevError('WORKTREE_ORIGINAL_SCOPE','A worktree belongs to its original project, device and connection',403)
-        result=json.loads(original.get('result') or '{}')
-        if not result.get('ok') or result.get('data',{}).get('state')!='ready':
-            raise DevError('WORKTREE_NOT_READY','Observe the original worktree creation receipt before using it',409,
-                           operation_id=identifier)
-        context=json.loads(original['route_context'])
-        source=source_views(self.store,project)
-        view=source['views'].get(original['device_id'])
-        if not view or target_fingerprint(view)!=context['view_hash']:
-            raise DevError('WORKTREE_SOURCE_CHANGED','The worktree belongs to its original source view; it was not moved or replicated',409)
-        return original['device_id']
-
     def select(self,project,tool,args,principal,*,family=None,pinned_device=None):
         principal=iam.live_principal(self.store,principal)
         if project['space_id']!=principal.space_id:
             raise DevError('PROJECT_NOT_FOUND','Project is not provided by this connection',404)
         family=family or family_for(tool,args)
         require_access(self.store,principal,'read',project_id=project['id'])
-        worktree_device=self._worktree_device(project,args,principal)
         requested=args.get('execution_device_id') or None
-        if worktree_device and requested and requested!=worktree_device:
-            raise DevError('WORKTREE_DEVICE_FIXED','Node-local worktrees cannot be redirected to another device',409)
-        selected=worktree_device or pinned_device or requested
+        selected=pinned_device or requested
         if family=='files' and selected:
-            if requested and not worktree_device and not pinned_device:
+            if requested and not pinned_device:
                 raise DevError('INVALID_DEVICE_SELECTION','File tools use the workspace files mapping')
             source=source_views(self.store,project)
             view=source['views'].get(selected)
@@ -149,12 +121,14 @@ class ProjectRouting:
             self.runtime.execution_sessions.validate(caller,project)
             return project,name,args
         if args.get('target','agent')!='agent':
-            vps_args = {**args, 'project': ''} if name in {'vps_artifact_stage', 'vps_tmux_probe'} else args
+            vps_args = {**args, 'project': ''} if name == 'vps_artifact_stage' else args
             selected=self.runtime.vps.execution_project(vps_args,caller)
             if project.get('_session_context'):
                 selected['_session_context']=project['_session_context']
-            if project.get('_stage_artifact'):
-                selected['_stage_artifact']=project['_stage_artifact']
+            if name == 'vps_artifact_stage' and project.get('root'):
+                selected['root'] = project['root']
+                selected['mode'] = project.get('mode', 'read')
+                selected['allow_tasks'] = project.get('allow_tasks', False)
             return selected,name,args
         if not project.get('id'):
             return project,name,args
@@ -198,12 +172,7 @@ class ProjectRouting:
             # its command holds a source claim. They never select a new target.
             return None
         context=json.loads(op['route_context'])
-        if not context.get('source_key') or context.get('family') in {'computer','browser'}:
-            # Desktop/browser commands address a private UI lease, not source
-            # bytes. Their provider/observation/session gates coordinate input.
-            # Applying a source hold here can prevent closing the very lease
-            # needed to recover an uncertain UI action. These families are
-            # selected by the Hub from the tool, never by a caller route label.
+        if not context.get('source_key'):
             return None
         # Shared bytes can be bound by multiple workspaces. Coordinate by source
         # identity, not workspace ownership; never disclose the other private receipt.
@@ -217,8 +186,6 @@ class ProjectRouting:
             if row['tool']=='routed_job_control' or (row['tool']=='session' and json.loads(row.get('args_summary') or '{}').get('operation') in {'read','status','close','signal'}):
                 continue
             other=json.loads(row['route_context'])
-            if other.get('family') in {'computer','browser'}:
-                continue
             if context['source_key']!=other.get('source_key'):
                 continue
             path_type=PureWindowsPath if ':' in context['subpath'] or context['subpath'].startswith('\\\\') else PurePosixPath
@@ -226,11 +193,9 @@ class ProjectRouting:
             overlaps=a==b or a in b.parents or b in a.parents
             whole_source=(context['source_key'].startswith('pool:')
                           or context.get('family')=='test' or other.get('family')=='test')
-            # A direct Folder has one Runner, whose explicit path/service claims
-            # already coordinate concurrent commands. Routing every new Project
-            # must not accidentally serialize its entire shell and file surface.
-            # Shared-pool writers and test plans keep the mandatory source hold;
-            # uncertain outcomes hold overlapping bytes for either source kind.
+            # A 1-mapping StoragePool has one Runner, whose explicit path/service claims
+            # already coordinate concurrent commands. Multi-mapping pools and test plans
+            # keep the mandatory source hold; uncertain outcomes hold overlapping bytes.
             if overlaps and (row['state']=='needs_review' or whole_source and (
                     op['tool'] in MUTATING|PROCESS_TOOLS or row['tool'] in MUTATING|PROCESS_TOOLS)):
                 return row['id']

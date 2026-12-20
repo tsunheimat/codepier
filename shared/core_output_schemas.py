@@ -55,7 +55,7 @@ IMAGE = obj({'mimeType': {'enum': ['image/png', 'image/jpeg']},
              'width': INT, 'height': INT, 'bytes': INT, 'sha256': STR},
             ('mimeType', 'width', 'height', 'bytes', 'sha256'))
 MEDIA = {'text': STR, 'images': array(IMAGE), 'native_is_error': BOOL,
-         'content_truncated': BOOL, 'computer_expires_at': NUM,
+         'content_truncated': BOOL, 'media_expires_at': NUM,
          'media_expired': BOOL}
 PROJECT = obj({'id': STR, 'alias': STR, 'device_id': STR, 'root': STR,
                'description': STR, 'mode': STR, 'allow_tasks': BOOL,
@@ -206,9 +206,8 @@ def build_core_output_schemas(legacy, *, include_queries=False):
         'role_access': array(STR)}, ('id', 'alias', 'root', 'device_id'))
     workspace = [project_list, help_index, help_detail, devices, project_created,
         *variants('projects_resolve', 'open_workspace', 'project_context',
-                  'skills_list', 'skills_read', 'tasks_list', 'execution_info',
-                  'fs_tree', 'workspace_status', 'worktrees_create',
-                  'worktrees_list', 'worktrees_remove', 'lsp_status',
+                  'tasks_list', 'execution_info',
+                  'fs_tree',
                   'project_knowledge_query', 'project_knowledge_build')]
 
     # Core text reads use offset/next_offset, unlike the private fs_read tool.
@@ -220,14 +219,10 @@ def build_core_output_schemas(legacy, *, include_queries=False):
                      'offset', 'end_line', 'total_lines', 'truncated', 'next_offset'))
     image_file = obj({**file_meta, **MEDIA},
                      ('operation_id', 'path', 'sha256', 'bytes', 'images',
-                      'native_is_error', 'truncated', 'next_offset'))
+                      'truncated', 'next_offset'))
     read = [text_file, image_file, *variants('fs_read_many', 'project_knowledge_query',
-            'show_changes', 'artifacts_get',
-            'artifacts_list', 'history_list', 'code_symbols', 'lsp_query')]
-    # Import.created is a boolean; registered artifact.created is a timestamp.
-    # Both must be declared before factoring shared fields across the facade.
-    write = [*variants('fs_write', 'download_artifact', 'vps_artifact_stage'),
-             copy('artifacts_register', fields={'created': NUM, 'expires': NUM})]
+            'show_changes', 'history_list', 'code_symbols')]
+    write = [*variants('fs_write', 'vps_artifact_stage')]
     patch = copy('apply_patch', fields={
         'files': array(FILE_DIFF), 'patch_id': STR, 'added_lines': INT,
         'removed_lines': INT, 'attempted': array(STR), 'restored': array(STR),
@@ -247,42 +242,9 @@ def build_core_output_schemas(legacy, *, include_queries=False):
 
     process = [obj({'operations': array(OPERATION),
         'next_before_created': nullable(NUM), 'media_truncated': BOOL}, ('operations',)),
-        *variants('diagnostics_get', 'agent_diagnostics', 'activity_list',
-                  'searches_start', 'searches_cancel',
-                  'validation_run', 'validations_get', 'validations_list'),
+        *variants('diagnostics_get', 'agent_diagnostics',
+                  'searches_start', 'searches_cancel'),
         copy('searches_get', fields={'error': nullable(STR)})]
-
-    option = obj({'label': STR, 'value': STR, 'disabled': BOOL, 'selected': BOOL},
-                 ('label', 'value', 'disabled', 'selected'))
-    element = obj({'id': STR, 'tag': STR, 'role': STR, 'label': STR, 'type': STR,
-        'value': STR, 'disabled': BOOL, 'options': array(option),
-        'options_truncated': BOOL}, ('id',))
-    browser_status = copy('browser_status', fields={
-        'pool': obj({'pool_size': nullable(INT), 'available': nullable(INT),
-                     'leased': nullable(INT)}),
-        'active_leases': array(obj({'lease_id': STR, 'state': STR,
-            'expires_at': NUM}, ('lease_id', 'state', 'expires_at')))})
-    browser_snapshot = copy('browser_snapshot', fields={
-        'elements': array(element), 'media_expired': BOOL})
-    expired_snapshot = copy('browser_snapshot', fields={'media_expired': {'const': True}},
-        required=('lease_id', 'observation_id', 'expires_at', 'document_id', 'media_expired'))
-    browser = [browser_status, copy('browser_open', fields={'next': CALL}),
-        browser_snapshot, expired_snapshot,
-        copy('browser_action', fields={'next': CALL, 'input_dispatched': BOOL,
-             'trusted_os_input': BOOL, 'business_outcome_verified': BOOL,
-             'expires_at': NUM}),
-        copy('browser_close')]
-
-    computer = []
-    for name in ('computer_status', 'computer_apps', 'computer_session_open',
-                 'computer_observe', 'computer_action', 'computer_session_close'):
-        fields = {**MEDIA, 'session_expires_at': NUM, 'observation_error': STR,
-            'session_closed': BOOL, 'next': STR, 'native_tools': array(STR),
-            'missing_actions': array(STR), 'action_type': STR,
-            'active_session': nullable(obj({'session_id': STR, 'app': STR,
-                'expires_at': NUM, 'remaining_seconds': INT},
-                ('session_id', 'app', 'expires_at', 'remaining_seconds')))}
-        computer.append(copy(name, fields=fields))
 
     vps = obj({
         **{key: STR for key in ('id', 'name', 'host_alias', 'description', 'target')},
@@ -295,16 +257,14 @@ def build_core_output_schemas(legacy, *, include_queries=False):
         'workspace': union(workspace),
         'read': union(read), 'write': union(write), 'edit': union(edit),
         'exec': union([execution]), 'process': union(process),
-        'browser': union(browser), 'computer': union(computer),
         'vps': union([obj({'vps': array(vps), 'total': INT,
                           'next_offset': nullable(INT)}, ('vps', 'total', 'next_offset'))],
                      pending=False),
     }
     if include_queries:
         result['project_query'] = union([project_list, help_index, help_detail, *variants(
-            'fs_tree', 'skills_list', 'skills_read',
+            'fs_tree',
             'open_workspace', 'tasks_list', 'execution_info',
-            'workspace_status', 'project_knowledge_query')])
-        result['task_query'] = union([process[0], *variants(
-            'diagnostics_get', 'activity_list')])
+            'project_knowledge_query')])
+        result['task_query'] = union([process[0], *variants('diagnostics_get')])
     return {name: factor(schema) for name, schema in result.items()}

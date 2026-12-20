@@ -176,15 +176,12 @@ def panel_access_snapshot(store, principal):
         # default or selected mapping must invalidate an open panel even when
         # its workspace binding and action names have not changed.
         for row in store.all('''
-            SELECT 'folder:'||f.id AS resource,f.version FROM space_sources s
-                JOIN folders f ON f.id=s.folder_resource_id WHERE s.space_id=?
-            UNION
-            SELECT 'pool:'||p.id,p.version FROM space_sources s
+            SELECT 'pool:'||p.id AS resource,p.version FROM space_sources s
                 JOIN storage_pools p ON p.id=s.pool_id WHERE s.space_id=?
             UNION
             SELECT 'mapping:'||m.id,m.version FROM space_source_mappings sm
                 JOIN storage_mappings m ON m.id=sm.mapping_id WHERE sm.space_id=?
-            ''', (scoped.space_id,scoped.space_id,scoped.space_id)):
+            ''', (scoped.space_id,scoped.space_id)):
             result.add((scoped.space_id,row['resource'],str(row['version'])))
     result.add(('@', 'instance_admin', str(bool(principal.instance_admin))))
     return frozenset(result)
@@ -364,10 +361,6 @@ def event_visible(runtime, principal, item):
             ref = ('operations', data.get('id') or data.get('operation_id'))
         elif kind == 'vps':
             ref = ('space_vps', data.get('id')) if data.get('id') else ('projects', data.get('project_id'))
-        elif kind == 'computer_approval':
-            audience = item.get('_audience') or {}
-            return audience.get('user_id') == principal.user_id and any(
-                p.space_id == audience.get('space_id') for p in panel_workspaces(runtime.store, principal))
         if not ref or not ref[1]:
             return False
         try:
@@ -393,12 +386,6 @@ def event_visible(runtime, principal, item):
             else:return False
             return True
         except DevError:return False
-    if kind == 'computer_approval':
-        # An invalidation has no native content. Requiring a currently nonempty
-        # inbox would suppress the last item's removal and leave stale controls.
-        audience = item.get('_audience') or {}
-        return (audience.get('space_id') == principal.space_id
-                and (audience.get('user_id') == principal.user_id or principal.instance_admin))
     # Unknown/global notifications are not broadcast to arbitrary members.
     return False
 

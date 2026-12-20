@@ -8,9 +8,8 @@ from dataclasses import dataclass
 from hub import iam
 from hub.principal import refresh_principal
 from hub.unified_tools import apply_schema_mode, catalog_definitions
-from shared.contracts import tool_definitions
+from shared.contracts import ADMIN_TOOLS, tool_definitions
 from shared.core_contracts import REPLACED_MCP_TOOLS
-from shared.integration_contracts import ADMIN_TOOLS
 from shared.unified_contracts import UNIFIED_TOOLS
 from shared.util import DevError
 

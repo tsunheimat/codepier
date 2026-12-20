@@ -19,7 +19,6 @@ from typing import Any
 from pydantic import Field, ValidationError
 
 from shared.coding_contracts import CodingArgs
-from shared.integration_contracts import NativeFile
 from shared.util import DevError
 
 UNIFIED_TOOLS = frozenset({"query", "act"})
@@ -32,8 +31,6 @@ NO_WAIT_ACTIONS = frozenset({"job", "cancel", "help", "whoami", "vps", "sources"
 ALLOWED_ARGS_ACTION: dict[tuple[str, str], frozenset[str] | None] = {
     ("act", "exec"): None,  # Exec.action: 'shell' | 'git' | 'test'
     ("act", "rch_job"): None,  # RCHJobControl.action: 'observe' | 'recover' | 'cancel'
-    ("act", "lsp"): None,  # LSPQuery.action: 'definition' | 'references' | 'hover' | 'symbols'
-    ("act", "gui"): frozenset({"action", "app_action"}),
     ("query", "execution_options"): None,  # get_execution_options.action: 'shell' | 'git' | 'test'
     ("query", "help"): None,  # help filter: args.action
 }
@@ -46,10 +43,8 @@ UNIFIED_ACTIONS: dict[str, dict[str, dict[str, tuple[str, str | None]]]] = {
             "tests": ("project_query", "tests"),
             "routes": ("project_query", "routes"),
             "status": ("project_query", "status"),
-            "dashboard": ("project_query", "dashboard"),
             "resolve": ("workspace", "resolve"),
             "context": ("workspace", "context"),
-            "lsp_status": ("workspace", "lsp_status"),
         },
         "file": {
             "file": ("read", "file"),
@@ -70,10 +65,6 @@ UNIFIED_ACTIONS: dict[str, dict[str, dict[str, tuple[str, str | None]]]] = {
         "symbols": {
             "symbols": ("read", "symbols"),
         },
-        "artifacts": {
-            "list": ("read", "artifacts"),
-            "get": ("read", "artifact"),
-        },
         "search": {
             "start": ("process", "search_start"),
             "get": ("process", "search_get"),
@@ -84,20 +75,10 @@ UNIFIED_ACTIONS: dict[str, dict[str, dict[str, tuple[str, str | None]]]] = {
             "wait": ("task_query", "wait"),
             "trace": ("task_query", "trace"),
             "diagnostics": ("task_query", "diagnostics"),
-            "activity": ("task_query", "activity"),
             "agent": ("process", "agent"),
-            "validation_get": ("process", "validation_get"),
-            "validation_list": ("process", "validation_list"),
-        },
-        "skills": {
-            "list": ("project_query", "skills"),
-            "read": ("project_query", "skill"),
         },
         "tasks": {
             "list": ("project_query", "tasks"),
-        },
-        "worktrees": {
-            "list": ("workspace", "worktree_list"),
         },
         "sources": {
             "list": ("sources_list", None),
@@ -137,9 +118,6 @@ UNIFIED_ACTIONS: dict[str, dict[str, dict[str, tuple[str, str | None]]]] = {
             "status": ("session", "status"),
             "close": ("session", "close"),
         },
-        "vps_tmux_probe": {
-            "probe": ("vps_tmux_probe", None),
-        },
         "vps_stage": {
             "stage": ("vps_artifact_stage", None),
         },
@@ -152,12 +130,6 @@ UNIFIED_ACTIONS: dict[str, dict[str, dict[str, tuple[str, str | None]]]] = {
         },
         "checkpoint": {
             "checkpoint": ("edit", "checkpoint"),
-        },
-        "import": {
-            "import": ("write", "import"),
-        },
-        "artifact": {
-            "register": ("write", "artifact"),
         },
         "knowledge": {
             "build": ("project_knowledge_build", None),
@@ -172,37 +144,14 @@ UNIFIED_ACTIONS: dict[str, dict[str, dict[str, tuple[str, str | None]]]] = {
         "rch_job": {
             "control": ("process", "rch_job"),
         },
-        "validate": {
-            "run": ("process", "validate"),
-        },
-        "lsp": {
-            "query": ("read", "lsp"),
-        },
         "project_create": {
             "create": ("projects_create", None),
-        },
-        "worktree": {
-            "create": ("workspace", "worktree_create"),
-            "remove": ("workspace", "worktree_remove"),
         },
         "conversations": {
             "associate": ("conversations", "associate"),
         },
         "mcp": {
             "call": ("mcp_call", None),
-        },
-        "gui": {
-            "status": ("browser", "status"),
-            "open": ("browser", "open"),
-            "snapshot": ("browser", "snapshot"),
-            "action": ("browser", "action"),
-            "close": ("browser", "close"),
-            "app_status": ("computer", "status"),
-            "apps": ("computer", "apps"),
-            "app_open": ("computer", "open"),
-            "observe": ("computer", "observe"),
-            "app_action": ("computer", "action"),
-            "app_close": ("computer", "close"),
         },
     },
 }
@@ -212,46 +161,24 @@ _LEAF_TOOLS: dict[tuple[str, str | None], str] = {
     ("project_query", "list"): "projects_list",
     ("project_query", "open"): "open_workspace",
     ("project_query", "tree"): "fs_tree",
-    ("project_query", "skills"): "skills_list",
-    ("project_query", "skill"): "skills_read",
     ("project_query", "tasks"): "tasks_list",
     ("project_query", "status"): "execution_info",
-    ("project_query", "dashboard"): "workspace_status",
     ("project_query", "routes"): "project_routes_get",
     ("project_query", "tests"): "project_tests_list",
     ("workspace", "open"): "open_workspace",
     ("workspace", "resolve"): "projects_resolve",
     ("workspace", "context"): "project_context",
-    ("workspace", "lsp_status"): "lsp_status",
-    ("workspace", "worktree_list"): "worktrees_list",
-    ("workspace", "worktree_create"): "worktrees_create",
-    ("workspace", "worktree_remove"): "worktrees_remove",
     ("task_query", "list"): "operations_list",
     ("task_query", "get"): "operations_get",
     ("task_query", "wait"): "operations_wait",
     ("task_query", "trace"): "operations_trace",
     ("task_query", "diagnostics"): "diagnostics_get",
-    ("task_query", "activity"): "activity_list",
     ("process", "cancel"): "operations_cancel",
     ("process", "agent"): "agent_diagnostics",
     ("process", "search_start"): "searches_start",
     ("process", "search_get"): "searches_get",
     ("process", "search_cancel"): "searches_cancel",
-    ("process", "validate"): "validation_run",
-    ("process", "validation_get"): "validations_get",
-    ("process", "validation_list"): "validations_list",
     ("process", "rch_job"): "routed_job_control",
-    ("browser", "status"): "browser_status",
-    ("browser", "open"): "browser_open",
-    ("browser", "snapshot"): "browser_snapshot",
-    ("browser", "action"): "browser_action",
-    ("browser", "close"): "browser_close",
-    ("computer", "status"): "computer_status",
-    ("computer", "apps"): "computer_apps",
-    ("computer", "open"): "computer_session_open",
-    ("computer", "observe"): "computer_observe",
-    ("computer", "action"): "computer_action",
-    ("computer", "close"): "computer_session_close",
 }
 
 
@@ -259,7 +186,6 @@ class UnifiedQuery(CodingArgs):
     action: str = Field(min_length=1, max_length=64)
     view: str = Field(default="", max_length=64)
     project: str = Field(default="", max_length=100)
-    workspace_id: str = Field(default="", pattern=r"^(|[a-f0-9]{32})$")
     path: str = Field(default="", max_length=1024)
     offset: int | None = Field(default=None, ge=0, le=1048576)
     limit: int | None = Field(default=None, ge=1, le=2000)
@@ -273,7 +199,6 @@ class UnifiedAct(CodingArgs):
     action: str = Field(min_length=1, max_length=64)
     view: str = Field(default="", max_length=64)
     project: str = Field(default="", max_length=100)
-    workspace_id: str = Field(default="", pattern=r"^(|[a-f0-9]{32})$")
     path: str = Field(default="", max_length=1024)
     offset: int | None = Field(default=None, ge=0, le=1048576)
     limit: int | None = Field(default=None, ge=1, le=65536)
@@ -285,7 +210,6 @@ class UnifiedAct(CodingArgs):
     target: str = Field(default="", pattern=r"^(|agent|vps:[a-f0-9]{32})$")
     timeout_seconds: int | None = Field(default=None, ge=1, le=86400)
     ids: list[str] = Field(default_factory=list, max_length=16)
-    file: NativeFile | None = None
     wait: int | None = Field(default=None, ge=0, le=MAX_WAIT_SECONDS)
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
     args: dict[str, Any] = Field(default_factory=dict)
@@ -327,10 +251,6 @@ def _auto_view(name: str, action: str, flat: dict[str, Any]) -> str:
             return "get" if flat.get("ids") else "list"
         if action == "file":
             return "batch" if ("items" in flat or "paths" in flat) else "file"
-        if action == "artifacts":
-            return "get" if "artifact_id" in flat else "list"
-        if action == "skills":
-            return "read" if "skill_id" in flat else "list"
         if action == "conversations":
             return "get" if "conversation_id" in flat else "list"
     elif name == "act":
@@ -369,9 +289,7 @@ def _build_legacy_payload(
         payload["operation"] = target_op
 
     if advanced_backend:
-        outer = {"project", "workspace_id", "idempotency_key"}
-        if target_tool == "write" and target_op == "import":
-            outer.add("file")
+        outer = {"project", "idempotency_key"}
         backend_fields = set(TOOLS[advanced_backend].model.model_fields)
         unknown = set(rest) - (outer | backend_fields)
         if unknown:
@@ -390,11 +308,9 @@ def _build_legacy_payload(
         try:
             TOOLS[target_tool].model.model_validate(payload)
             inner_check = dict(rest)
-            for key in ("project", "workspace_id", "idempotency_key"):
+            for key in ("project", "idempotency_key"):
                 if key in backend_fields and payload.get(key):
                     inner_check[key] = payload[key]
-            if target_tool == "write" and target_op == "import" and payload.get("file") is not None:
-                inner_check["file"] = payload["file"]
             TOOLS[advanced_backend].model.model_validate(inner_check)
         except ValidationError as exc:
             raise _validation_error(exc) from None
@@ -505,12 +421,6 @@ def translate(name: str, raw: dict[str, Any]) -> UnifiedPlan:
             "Supply operation identifiers via top-level ids=[...], not args.operation_id(s) or args.ids.",
             422,
         )
-    if "file" in model.args:
-        raise DevError(
-            "INVALID_ARGUMENTS",
-            "Supply file attachment at top-level (file=...), not inside args.",
-            422,
-        )
     if name == "query" and ({"capture_baseline", "baseline_paths"} & model.args.keys()):
         raise DevError(
             "INVALID_ARGUMENTS",
@@ -534,10 +444,7 @@ def translate(name: str, raw: dict[str, Any]) -> UnifiedPlan:
 
     flat: dict[str, Any] = {}
     for key in supplied_top:
-        val = getattr(model, key)
-        if isinstance(val, NativeFile):
-            val = val.model_dump(exclude_unset=True)
-        flat[key] = val
+        flat[key] = getattr(model, key)
     flat.update(copy.deepcopy(model.args))
 
     chosen_view = model.view or _auto_view(name, model.action, flat) or next(iter(action_map))
@@ -565,7 +472,7 @@ def translate(name: str, raw: dict[str, Any]) -> UnifiedPlan:
             )
 
     if name == "query" and model.action == "help":
-        allowed_help = {"project", "workspace_id", "tool", "action", "view", "detail"}
+        allowed_help = {"project", "tool", "action", "view", "detail"}
         extra_help = set(flat) - allowed_help
         if extra_help or any(not isinstance(v, str) for v in flat.values()):
             raise DevError(
@@ -713,9 +620,9 @@ def build_act_description(actions: list[str], *, on_demand_mcp_aliases: list[str
         parts.append(
             "session manages persistent shells and PTYs (views: open, exec, read, write, resize, signal, status, close)."
         )
-    if "vps_tmux_probe" in actions or "vps_stage" in actions:
+    if "vps_stage" in actions:
         parts.append(
-            "vps_tmux_probe checks remote tmux capability; vps_stage uploads SHA-256-verified artifacts over Runner OpenSSH SFTP."
+            "vps_stage uploads a SHA-256-verified project file over Runner OpenSSH SFTP."
         )
     if "edit" in actions:
         parts.append("baseline captures pre-edit snapshots; edit applies SHA-checked replacements or writes.")
@@ -750,7 +657,6 @@ def compact_unified_definitions(
                 "action": {"type": "string", "enum": query_actions},
                 "view": str_s,
                 "project": str_s,
-                "workspace_id": {"type": "string", "pattern": "^(|[a-f0-9]{32})$"},
                 "path": str_s,
                 "offset": int_s,
                 "limit": {"type": "integer", "minimum": 1},
@@ -807,9 +713,6 @@ def compact_unified_definitions(
             "securitySchemes": schemes,
             "codepier/authorizationMode": "workspace",
         }
-        if "import" in act_actions:
-            act_props["file"] = NativeFile.model_json_schema()
-            act_meta["openai/fileParams"] = ["file"]
         if "exec" in act_actions:
             act_props["args"]["description"] = (
                 "For exec tests use args.action='test' with exactly one of argv or task."

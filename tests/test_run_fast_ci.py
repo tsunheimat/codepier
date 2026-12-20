@@ -26,8 +26,8 @@ def test_mixed_module_splits_by_resolved_markers_without_omissions_or_duplicates
         'tests/test_mixed.py::test_with_browser',
         'tests/test_only_unit.py::test_fast',
         'tests/test_smoke.py::test_golden_path',
-        'tests/test_ui_conversation_tokens.py::test_tokens',
-        'tests/test_ui_conversation_tokens.py::test_tokens_webkit[webkit]',
+        'tests/test_webui_v3_browser.py::test_v3',
+        'tests/test_webui_v3_browser.py::test_v3_webkit[webkit]',
     ]
     markers = {
         'tests/test_mixed.py::test_pure_unit': [],
@@ -35,8 +35,8 @@ def test_mixed_module_splits_by_resolved_markers_without_omissions_or_duplicates
         'tests/test_mixed.py::test_with_browser': ['browser'],
         'tests/test_only_unit.py::test_fast': [],
         'tests/test_smoke.py::test_golden_path': ['smoke', 'integration', 'slow'],
-        'tests/test_ui_conversation_tokens.py::test_tokens': ['browser'],
-        'tests/test_ui_conversation_tokens.py::test_tokens_webkit[webkit]': ['browser'],
+        'tests/test_webui_v3_browser.py::test_v3': ['browser'],
+        'tests/test_webui_v3_browser.py::test_v3_webkit[webkit]': ['browser'],
     }
 
     unit_groups = plan_tier_groups(nodeids, markers, 'unit')
@@ -49,7 +49,7 @@ def test_mixed_module_splits_by_resolved_markers_without_omissions_or_duplicates
 
     assert unit_nodes == {'tests/test_mixed.py::test_pure_unit', 'tests/test_only_unit.py::test_fast'}
     assert integ_nodes == {'tests/test_mixed.py::test_with_stack', 'tests/test_smoke.py::test_golden_path'}
-    assert browser_nodes == {'tests/test_ui_conversation_tokens.py::test_tokens'}
+    assert browser_nodes == {'tests/test_webui_v3_browser.py::test_v3'}
     assert not (unit_nodes & integ_nodes)
 
     # Whole-module selector used only when every test in the module belongs to the tier.
@@ -94,10 +94,10 @@ def test_real_collection_routes_all_fixture_backed_tests_without_silent_omission
     unit_modules = {str(g['module']) for g in unit_groups}
     assert 'tests/test_mcp_presentation.py' in unit_modules
 
-    # Browser-backed CSS token tests must not be silently dropped.
+    # Browser-backed WebUI v3 smoke tests must not be silently dropped.
     browser_modules = {str(g['module']) for g in browser_groups}
-    assert 'tests/test_ui_conversation_tokens.py' in browser_modules
-    assert not any(n.startswith('tests/test_ui_conversation_tokens.py::') for n in unit_nodes)
+    assert 'tests/test_webui_v3_browser.py' in browser_modules
+    assert not any(n.startswith('tests/test_webui_v3_browser.py::') for n in unit_nodes)
 
     # Sharding integration across 2 shards covers every integration test exactly once.
     shards = build_batches(integ_groups, 2, {}, max_per_batch=len(integ_groups))

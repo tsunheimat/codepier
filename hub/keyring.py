@@ -217,7 +217,8 @@ def rotate_key(directory: str | Path, *, resume: bool = False) -> dict:
                 if column not in {row[1] for row in store.db.execute(f"PRAGMA table_info({table})").fetchall()}:
                     continue
                 primary = {"oidc_transactions": "state_hash",
-                           "oauth_refresh_receipts": "predecessor_hash"}.get(table, "id")
+                           "oauth_refresh_receipts": "predecessor_hash",
+                           "admin_oauth_refresh_receipts": "predecessor_hash"}.get(table, "id")
                 cursor = store.db.execute(f"SELECT {primary} AS id,{column} FROM {table} WHERE {column} IS NOT NULL AND {column} != ''")
                 while rows := cursor.fetchmany(128):
                     for row in rows:

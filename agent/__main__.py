@@ -73,17 +73,6 @@ def main():
     config.add_argument("--hub")
     config.add_argument("--allow", action="append", help="替换授权目录列表")
     config.add_argument("--shell", choices=("full", "disabled"), help="本机开启/关闭当前用户完整 Shell 权限；full 授权所有允许执行的项目")
-    config.add_argument("--codex-skills", choices=("enabled", "disabled"), help="本机授权只读接入 Codex 技能，不授予脚本执行权限")
-    config.add_argument("--skill-project", action="append", help="替换 Codex 技能可见项目 ID/别名列表；可重复，* 表示所有已授权项目")
-    config.add_argument("--codex-home", help="可选 Codex 主目录；仅读取 skills/ 与技能禁用设置")
-    config.add_argument("--skill-root", action="append", help="增加本机技能集合或单技能目录，需指定 --skill-project")
-    config.add_argument("--computer", choices=("enabled", "disabled"), help="本机开启/关闭桌面控制，独立于 Shell 和 Skills")
-    config.add_argument("--computer-project", action="append", help="替换桌面控制允许的项目 ID/别名，可重复")
-    config.add_argument("--computer-app", action="append", help="替换允许的应用名称/Bundle ID；* 代表明确授权全部应用")
-    config.add_argument("--computer-plugin-root", help="可选，本机安装的 Computer Use 插件绝对路径")
-    config.add_argument("--computer-codex-home", help="可选，Computer Use 使用的本机 CODEX_HOME")
-    sub.add_parser("computer-stop", help="本机停止桌面控制，不停止开发 Agent")
-    sub.add_parser("computer-resume", help="本机解除桌面紧急停止，仍需配置和原生权限")
     sub.add_parser("show", help="显示配置摘要，不显示密钥")
     args = parser.parse_args()
     if args.command == "run" and args.local_stdio and not args.supervised:
@@ -142,25 +131,13 @@ def main():
         print(f"已保存：{path}\n连接地址：{c['hub_url']}\n启动：python -m agent --config \"{path}\" run\n配对文件含设备密钥，请妥善保管或删除。")
         if os.name == "nt":
             print("Windows 请通过文件属性/NTFS ACL 限制配置目录权限，仅允许当前用户读取。")
-    elif args.command in {"computer-stop", "computer-resume"}:
-        try:
-            c = validate_config(json.loads(path.read_text(encoding="utf-8")), path)
-            stop = Path(c["state_dir"]) / "computer-use.stopped"
-            if args.command == "computer-stop":
-                atomic_json(stop, {"stopped": True})
-                print("本机桌面控制已禁用；Agent 会停止 CodePier 后续输入。不撤销已发生的动作。")
-            else:
-                stop.unlink(missing_ok=True)
-                print("已解除本机紧急停止；新会话仍需本机配置、computer 授权与原生权限。")
-        except (OSError, ValueError) as exc:
-            parser.error(str(exc))
     elif args.command in {"configure", "show"}:
         try:
             c = validate_config(json.loads(path.read_text(encoding="utf-8")), path)
         except (OSError, ValueError, RecursionError) as exc:
             parser.error(f"无法读取有效配置：{exc}")
         if args.command == "configure":
-            c["hub_url"] = args.hub or (c["hub_url"] if args.shell or args.allow is not None or args.codex_skills or args.skill_project is not None or args.codex_home or args.skill_root or args.computer or args.computer_project is not None or args.computer_app is not None or args.computer_plugin_root or args.computer_codex_home else input(f"面板地址/IP:端口 [{c['hub_url']}]：").strip() or c["hub_url"])
+            c["hub_url"] = args.hub or (c["hub_url"] if args.shell or args.allow is not None else input(f"面板地址/IP:端口 [{c['hub_url']}]：").strip() or c["hub_url"])
             if args.allow is not None:
                 if not all(Path(x).expanduser().is_dir() for x in args.allow):
                     parser.error("授权目录必须存在")
@@ -172,34 +149,6 @@ def main():
                     for root in c["allowed_roots"]:
                         if root.get("writable", True):
                             root["allow_tasks"] = True
-            if args.computer:
-                c["computer"]["enabled"] = args.computer == "enabled"
-            if args.computer_project is not None:
-                c["computer"]["projects"] = args.computer_project
-            if args.computer_app is not None:
-                c["computer"]["allowed_apps"] = args.computer_app
-            if args.computer_plugin_root:
-                c["computer"]["plugin_root"] = args.computer_plugin_root
-            if args.computer_codex_home:
-                c["computer"]["codex_home"] = args.computer_codex_home
-            if args.codex_skills:
-                c["skills"]["codex_enabled"] = args.codex_skills == "enabled"
-            if args.skill_project is not None:
-                c["skills"]["codex_projects"] = args.skill_project
-            if args.codex_home:
-                c["skills"]["codex_home"] = args.codex_home
-            if args.skill_root:
-                selected = args.skill_project or c["skills"]["codex_projects"]
-                if not selected:
-                    parser.error("增加 --skill-root 必须通过 --skill-project 显式选择项目")
-                for supplied in args.skill_root:
-                    directory = Path(supplied).expanduser()
-                    if not directory.is_absolute() or not directory.is_dir():
-                        parser.error("--skill-root 必须是已存在的绝对目录")
-                    item = {"path": str(directory.resolve()), "projects": list(selected)}
-                    c["skills"]["extra_roots"] = [r for r in c["skills"]["extra_roots"] if r["path"] != item["path"]] + [item]
-            if c["skills"]["codex_enabled"] and not c["skills"]["codex_projects"]:
-                parser.error("启用 Codex 技能时请通过 --skill-project 显式选择可见项目")
             try:
                 c = validate_config(c, path)
             except (ValueError, OSError) as exc:

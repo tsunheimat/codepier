@@ -14,12 +14,11 @@ SETTINGS_PROTOCOL = 1
 MASK = '<unchanged-private-value>'
 OWNER_FIELDS = (
     'name', 'hub_url', 'state_dir', 'allowed_roots', 'tasks', 'shell', 'ssh',
-    'sessions', 'rch', 'mcp_policy', 'skills', 'computer', 'integrations',
+    'sessions', 'rch', 'mcp_policy',
     'checkpoint_max_mib', 'settings_management',
 )
 LOCAL_ONLY = frozenset({'hub_url', 'state_dir', 'settings_management'})
-# These components establish long-lived native services at startup.
-RESTART_FIELDS = frozenset({'state_dir', 'computer', 'integrations'})
+RESTART_FIELDS = frozenset({'state_dir'})
 
 
 def validate_management(value):

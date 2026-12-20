@@ -35,15 +35,13 @@ def test_pending_read_and_nested_wait_keep_original_receipt():
     assert pending == original
 
 
-@pytest.mark.parametrize('operation', ['help', 'tree', 'skills', 'skill'])
+@pytest.mark.parametrize('operation', ['help', 'tree'])
 def test_readonly_project_discovery_is_reachable(operation):
     TOOLS['project_query'].model.model_validate({'operation': operation, 'project': 'Visible'})
 
 
 @pytest.mark.parametrize('backend,arguments', [
     ('fs_tree', {'project': 'Visible'}),
-    ('skills_list', {'project': 'Visible'}),
-    ('skills_read', {'project': 'Visible', 'skill_id': 'a' * 64}),
     ('open_workspace', {'project': 'Visible', 'capture_baseline': False}),
 ])
 def test_readonly_project_hints_use_query(backend, arguments):
@@ -75,9 +73,8 @@ def test_readonly_discovery_and_recovery_over_real_http(tmp_path):
             Draft202012Validator(catalog[name]['outputSchema']).validate(value)
             return value
 
-        for operation, extra in [('help', {}), ('help', {'tool': 'read', 'action': 'lsp'}),
+        for operation, extra in [('help', {}), ('help', {'tool': 'read', 'action': 'symbols'}),
                                  ('tree', {'project': 'Imago'}),
-                                 ('skills', {'project': 'Imago'}),
                                  ('open', {'project': 'Imago'})]:
             value = call('project_query', {'operation': operation, **extra})
             if value.get('operation_id'):

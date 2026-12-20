@@ -180,6 +180,6 @@ def test_distribution_contains_call_log_and_agent_redaction_dependency():
     root=Path(__file__).resolve().parents[1]
     with zipfile.ZipFile(io.BytesIO(AgentPackage(root).build().content)) as archive:
         assert 'shared/audit_redaction.py' in archive.namelist()
-    required={'hub/call_log.py','shared/audit_redaction.py','web/call-log.js','web/call-log.css'}
+    required={'hub/call_log.py','shared/audit_redaction.py','web/core/bundle.js','web/app.css'}
     assert required <= REQUIRED_FILES
     assert all(include(Path(name),public=True) for name in required | {'docs/CALL_LOG.md'})

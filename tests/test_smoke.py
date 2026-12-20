@@ -81,9 +81,18 @@ def test_write_is_idempotent_and_audited(stack):
 def test_project_creation_keeps_explicit_read_boundary(stack):
     directory = stack.root / ('Smoke-' + uuid.uuid4().hex)
     directory.mkdir()
-    folder = stack.create_folder({'name':'Read-only smoke',
-        'device_id':stack.device,'device_path':str(directory),'mode':'read','allow_tasks':False})
-    source = stack.create_source({'name':'Read-only smoke','source_kind':'folder','folder_resource_id':folder['id']})
+    pool = stack.create_storage_pool({
+        'name':'Read-only smoke',
+        'abstract_base':'/smoke/' + uuid.uuid4().hex[:8],
+        'default_fs_device_id':stack.device,
+        'default_shell_device_id':None,
+        'shell_allowed_device_ids':[],
+        'confirmed_same_storage':True,
+        'mappings':[{'device_id':stack.device,'path':str(directory),'enabled':True}],
+    })
+    pool_mappings = stack.must(stack.client.get(f"/api/storage-pools/{pool['id']}/mappings"))['mappings']
+    source = stack.create_source({'name':'Read-only smoke','pool_id':pool['id'],
+        'mapping_ids':[m['id'] for m in pool_mappings],'mode':'read','allow_tasks':False})
     project = stack.create_project({'alias':directory.name,'source_id':source['id'],'subpath':'.'})
     view = stack.must(stack.client.get('/api/projects/'+project['id']))
     assert view['mode'] == 'read' and not view['allow_tasks']

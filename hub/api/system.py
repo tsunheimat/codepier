@@ -11,7 +11,7 @@ from shared.core_contracts import CORE_TOOLS
 from shared.contracts import tool_definitions
 from hub import iam
 from shared.util import VERSION, DevError
-from hub.api.models import ComputerDecision, ToolCall
+from hub.api.models import ToolCall
 from hub.api.devices import device_rows
 from hub.api.activity import operation_rows, audit_rows, operation_filter
 
@@ -60,8 +60,7 @@ def make_system_router(context: HubContext):
         if not ready:
             return JSONResponse({"status": "unavailable", "version": VERSION}, status_code=503)
         return {"status": "ok", "version": VERSION, "panel_update": maintenance.status(),
-                "diagnostics": {"write_errors": runtime.diagnostics.errors,
-                                "activity_write_errors": runtime.integrations.write_errors}}
+                "diagnostics": {"write_errors": runtime.diagnostics.errors}}
 
     @router.get("/api/overview")
     @database_endpoint(store)
@@ -111,16 +110,6 @@ def make_system_router(context: HubContext):
             finally:
                 current_activity.reset(context)
                 current_conversation.reset(conversation_context)
-
-    @router.get("/api/computer/approvals")
-    async def computer_approvals(request: Request):
-        principal = await store.run(auth.panel, request)
-        return {"approvals": await store.run(runtime.computer_approvals.list, principal)}
-
-    @router.post("/api/computer/approvals/{identifier}")
-    async def computer_decision(identifier: str, request: Request, body: ComputerDecision):
-        principal = await store.run(auth.panel, request, True)
-        return await runtime.computer_approvals.decide(identifier, body.action, principal)
 
     @router.websocket("/agent/ws/{device_id}")
     async def agent_ws(websocket: WebSocket, device_id: str):

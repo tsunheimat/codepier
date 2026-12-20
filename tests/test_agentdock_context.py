@@ -46,19 +46,6 @@ def test_bootstrap_is_bounded_and_does_not_execute_documents(workspace):
     assert "NOT a full repository scan" in result["scope"]
 
 
-def test_skills_index_discloses_summaries_not_entire_documents(workspace):
-    _, _, root = workspace
-    for directory in ("skills/review", ".agents/skills/release", ".claude/skills/test"):
-        path = root / directory
-        path.mkdir(parents=True)
-        (path / "SKILL.md").write_text("---\nname: test\ndescription: Useful skill\n---\nINTERNAL_FULL_BODY\n")
-    result = context(workspace)
-    assert len(result["skills"]) == 3
-    assert all(s["description"] == "Useful skill" and len(s["sha256"]) == 64 for s in result["skills"])
-    assert "INTERNAL_FULL_BODY" not in json.dumps(result)
-    assert context(workspace, include_skills=False)["skills"] == []
-
-
 def test_context_preserves_symlink_and_secret_exclusions(workspace, tmp_path):
     _, _, root = workspace
     secret = tmp_path / "outside.txt"
@@ -85,4 +72,4 @@ def test_context_marks_index_limits_and_lists_omitted_documents(workspace):
         (path / "SKILL.md").write_text("description: skill")
     result = context(workspace, max_files=1)
     assert len(result["documents"]) == 1 and result["remaining_documents"] and result["truncated"]
-    assert len(result["skills"]) == 20
+    assert "skills" not in result

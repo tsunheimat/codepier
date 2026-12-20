@@ -24,22 +24,17 @@ from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from hub.store import Store
-from hub.computer_approvals import ComputerApprovals
-from shared.computer_diagnostics import safe_detail
 from hub.diagnostics import Diagnostics
 from hub.call_log import operation_summary
-from hub.artifacts import ArtifactService
-from hub.native_cli import NativeService
 from shared.agent_lifecycle import DEVICE_ACTIONS, public_management
 from shared.runner_settings import SETTINGS_TOOL
 from hub.runner_settings import require_settings_access
 from shared.contracts import TOOLS, PROCESS_TOOLS, MUTATING, OPERATION_WAIT_SECONDS, OPERATION_OUTPUT_LIMIT
-from shared.computer_contracts import COMPUTER_TOOLS
-from shared.computer_media import scrub_expired, purge_database
+from shared.mcp_media import safe_detail, scrub_expired, purge_database
 from shared.crypto import SecureChannel, digest, token
 from shared.util import DevError, safe_summary
 from shared.tool_protocol import advertisement, catalog_digest, negotiate, require_compatible, validate_call_epoch, wire_version
-from shared.execution_policy import POLICY_VERSION, DENIAL_MESSAGE, InvocationInspector, hub_blocks_codex, computer_denial
+from shared.execution_policy import POLICY_VERSION, DENIAL_MESSAGE, InvocationInspector, hub_blocks_codex
 
 ACTIVE = {"queued", "running", "reconnecting", "cancelling"}
 TERMINAL = {"succeeded", "failed", "cancelled", "needs_review", "interrupted"}
@@ -57,8 +52,6 @@ def remote_codex_denial(name: str, args: dict, principal: Principal) -> str | No
         return None
     if name in {"shell_exec", "exec"} and InvocationInspector(env=args.get("env")).shell(args.get("command", "")):
         return DENIAL_MESSAGE
-    if computer_denial(name, args):
-        return "MCP 不允许启动 Codex Computer Use；probe=false 静态状态和关闭现有会话仍可使用"
     return None
 
 
@@ -73,9 +66,6 @@ class Connection:
         self.unusable = False
         self.device_secret = None
         self.local_revision = None
-        self.native_protocol = 0
-        self.native_chat_protocol = 0
-        self.native_security_protocol = 0
         self.tool_protocol = None
         self.project_routing_protocol = 0
         self.workspace_protocol = 0
@@ -115,8 +105,6 @@ class Runtime:
             self._loop = asyncio.get_running_loop()
         except RuntimeError:
             pass
-        from hub.integrations import HubIntegrations
-        self.integrations = HubIntegrations(self)
         from hub.vps import VPSService
         self.vps = VPSService(self)
         from hub.conversations import ConversationRegistry
@@ -124,8 +112,6 @@ class Runtime:
         from hub.session_activity import SessionActivity
         self.session_activity = SessionActivity(self)
         self.diagnostics = Diagnostics(self)
-        self.artifacts = ArtifactService(self)
-        self.native = NativeService(self)
         self.connections: dict[str, Connection] = {}
         self.futures: dict[str, asyncio.Future] = {}
         # Read waiters never own/cancel execution or retain a command's result.
@@ -136,8 +122,7 @@ class Runtime:
         self.stopping = False
         self.wake = asyncio.Event()
         self.worker = None
-        self.computer_cleanup_at = 0.0
-        self.computer_approvals = ComputerApprovals(self)
+        self.media_cleanup_at = 0.0
         config = RuntimeConfig.from_env()
         self.queue_seconds = config.queue_seconds
         self.wait_seconds = config.wait_seconds
@@ -221,7 +206,6 @@ class Runtime:
         return True
 
     def _record_disconnect(self, device_id, connection):
-        self.computer_approvals.drop(connection)
         with contextlib.suppress(Exception):
             self.store.execute("UPDATE operations SET state='reconnecting',transport_error='Agent disconnected; durable recovery pending',next_attempt=0 WHERE device_id=? AND state IN ('running','cancelling')", (device_id,))
         self.publish("device", {"id": device_id, "online": False})
@@ -374,7 +358,6 @@ class Runtime:
         denied=self.permission_error(op,principal=principal,status_only=True)
         if denied:
             raise DevError('ACCESS_DENIED',denied,403,operation_id=identifier)
-        self.integrations.disclosure_guard(op,principal)
         self.routing.require_receipt(op,principal)
         return op
 
@@ -434,7 +417,7 @@ class Runtime:
             result["result"] = json.loads(row["result"]) if row["result"] else None
             if isinstance(result["result"], dict):
                 result["result"].pop("trace", None)
-                if (row["tool"] in COMPUTER_TOOLS or row["tool"] in {"browser_open", "browser_snapshot", "browser_action", "browser_close"}):
+                if row["tool"] == "read":
                     scrub_expired(result["result"])
             data = (result["result"] or {}).get("data")
             if isinstance(data, dict) and row.get("tool") == "open_workspace" and row.get("project_id"):
@@ -568,7 +551,6 @@ class Runtime:
             raise DevError(code, f"This connection lacks  {tool.scope} 权限", 403, required_scope=tool.scope)
         try:
             args = tool.model.model_validate(raw).model_dump()
-            if args.get('workspace_id') == '': args.pop('workspace_id', None)
         except ValidationError as exc:
             issues = [{"field": ".".join(map(str, x["loc"])), "message": x["msg"]} for x in exc.errors()]
             raise DevError("INVALID_ARGUMENTS", json.dumps(issues, ensure_ascii=False)[:1500]) from exc
@@ -583,44 +565,33 @@ class Runtime:
             require_access(self.store, principal, 'projects.create', source_id=args['source_id'])
             return DeferredCall("project_create", args, None)
         elif name == 'sources_list':
-            folders=[]
-            for folder in self.store.all('SELECT id,name FROM space_sources WHERE space_id=? AND enabled=1 ORDER BY name,id',(principal.space_id,)):
+            sources = []
+            for source_row in self.store.all('SELECT id,name FROM space_sources WHERE space_id=? AND enabled=1 ORDER BY name,id', (principal.space_id,)):
                 try:
-                    require_access(self.store,principal,'read',source_id=folder['id'])
+                    require_access(self.store, principal, 'read', source_id=source_row['id'])
                 except DevError:
                     continue
-                folders.append(folder)
-            return {'sources':folders}
-        elif name in {'artifacts_list','diagnostics_get'} and principal.space_id is None and not principal.grant_id:
-            # A logged-in panel overview has no ambient workspace. These two
-            # read-only aggregators enumerate live memberships and recheck each
-            # returned resource and its exact Folder mapping themselves.
-            # MCP Connections still follow the bound-workspace gate below.
+                sources.append(source_row)
+            return {'sources': sources}
+        elif name == 'diagnostics_get' and principal.space_id is None and not principal.grant_id:
             pass
         else:
-            self.authorize(principal,'read')
-            if args.get('project') and not (name in {'exec','session','vps_artifact_stage','vps_tmux_probe'} and args.get('target','agent')!='agent'):
-                scoped_project=self.project(args['project'],principal)
-                self.authorize(principal,tool.scope,project_id=scoped_project['id'])
-        from shared.integration_contracts import ADMIN_TOOLS, REMOTE_TOOLS as INTEGRATION_REMOTE_TOOLS
-        if name in ADMIN_TOOLS and not principal.admin:
-            raise DevError('OWNER_REQUIRED', '此操作只允许面板主理人执行', 403)
-        if name == 'readiness_get' and principal.grant_id:
-            raise DevError('UNKNOWN_TOOL', 'readiness_get 仅用于管理面板，不对 MCP 连接开放', 404)
-        if name == 'activity_list':
-            return self.integrations.activity(args, principal)
+            self.authorize(principal, 'read')
+            if args.get('project') and not (name in {'exec', 'session', 'vps_artifact_stage'} and args.get('target', 'agent') != 'agent'):
+                scoped_project = self.project(args['project'], principal)
+                self.authorize(principal, tool.scope, project_id=scoped_project['id'])
         if name == "get_profile":
             result = current_profile(self.store, principal)[0]
         elif name == "get_access_context":
             result = access_context(self.store, principal)
             from hub.client_connections import effective_access
             result['resource_permissions'] = effective_access(self, principal)
-        elif name in {'get_execution_options','project_tests_list'}:
-            project=self.project(args['project'],principal)
-            result=self.routing.options(project,principal,args.get('action','shell')) if name=='get_execution_options' else self.routing.tests(project,principal)
-        elif name=='session':
-            project=self.execution_sessions.prepare(args,principal)
-            return DeferredCall('dispatch',args,project)
+        elif name in {'get_execution_options', 'project_tests_list'}:
+            project = self.project(args['project'], principal)
+            result = self.routing.options(project, principal, args.get('action', 'shell')) if name == 'get_execution_options' else self.routing.tests(project, principal)
+        elif name == 'session':
+            project = self.execution_sessions.prepare(args, principal)
+            return DeferredCall('dispatch', args, project)
         elif name == "projects_list":
             result = {"projects": self.list_projects(principal)}
         elif name == "vps":
@@ -629,17 +600,10 @@ class Runtime:
             result = self.conversations.invoke(args, principal)
         elif name == "projects_resolve":
             result = self.project_public(self.project(args["project"], principal))
-        elif name == 'workspace_status':
-            from hub.workspace_status import workspace_status
-            result = workspace_status(self, args, principal)
         elif name == "diagnostics_get":
             result = self.diagnostics.get(args, principal)
         elif name == "operations_trace":
             result = self.diagnostics.trace(args, principal)
-        elif name == "artifacts_get":
-            result = self.artifacts.get(args, principal)
-        elif name == "artifacts_list":
-            result = self.artifacts.list(args, principal)
         elif name == "operations_list":
             result = self.list_operations(args, principal)
         elif name in {"operations_get", "operations_wait"}:
@@ -650,51 +614,40 @@ class Runtime:
             return DeferredCall("cancel", args)
         else:
             if name == 'vps_artifact_stage':
-                artifact_row, _ = self.artifacts.row(args['artifact_id'], principal)
+                scoped_project = self.project(args['project'], principal)
+                self.authorize(principal, 'read', project_id=scoped_project['id'])
+                project_view = self.routing.select(scoped_project, 'read', args, principal)
                 project = self.vps.execution_project({**args, 'project': ''}, principal)
-                if artifact_row['device_id'] != project['device_id']:
-                    raise DevError('VPS_STAGE_CROSS_RUNNER', 'Artifact snapshot resides on a different Runner than the saved VPS connection', 409)
-                project['_stage_artifact'] = {
-                    'artifact_id': artifact_row['id'],
-                    'sha256': artifact_row['sha256'],
-                    'bytes': artifact_row['bytes'],
-                    'name': artifact_row['name'],
-                    'root': artifact_row['root'],
-                }
-            elif name in {'exec', 'vps_tmux_probe'} and args.get('target','agent')!='agent':
-                project=self.vps.execution_project({**args, 'project': ''} if name == 'vps_tmux_probe' else args,principal)
+                if project_view['device_id'] != project['device_id']:
+                    raise DevError('VPS_STAGE_CROSS_RUNNER', 'Project files reside on a different Runner than the saved VPS connection', 409)
+                project['id'] = scoped_project['id']
+                project['alias'] = scoped_project['alias']
+                project['root'] = project_view['root']
+            elif name == 'exec' and args.get('target', 'agent') != 'agent':
+                project = self.vps.execution_project(args, principal)
             else:
-                pinned=None
-                if name=='routed_job_control':
-                    pinned=self.operation_row(args['original_operation_id'],principal)['device_id']
-                project=self.routing.select(self.project(args['project'],principal),name,args,principal,pinned_device=pinned)
+                pinned = None
+                if name == 'routed_job_control':
+                    pinned = self.operation_row(args['original_operation_id'], principal)['device_id']
+                project = self.routing.select(self.project(args['project'], principal), name, args, principal, pinned_device=pinned)
             if name == "routed_job_control":
                 self.routing.authorize_job_control(project, args, principal)
-            if name in MUTATING and name != "computer_session_close" and project["mode"] != "write":
+            if name in MUTATING and project["mode"] != "write":
                 raise DevError("READ_ONLY", "面板中的这个项目设为只读", 403)
             if name in PROCESS_TOOLS and not project["allow_tasks"]:
                 raise DevError("TASKS_DISABLED", "面板中的这个项目没有允许执行任务", 403)
-            if name in (COMPUTER_TOOLS | INTEGRATION_REMOTE_TOOLS | {"open_workspace", "show_changes", "apply_patch", "skills_list", "skills_read", "agent_diagnostics", "artifacts_register", "searches_start", "searches_get", "searches_cancel", "code_symbols"}) and self.online(project["device_id"]):
-                device=self.store.one("SELECT info FROM devices WHERE id=?",(project["device_id"],))
-                capabilities=json.loads(device["info"]).get("capabilities") if device else None
-                if isinstance(capabilities,list) and name not in capabilities:
-                    raise DevError("AGENT_UPGRADE_REQUIRED","在线 Agent 未报告此工具能力；先用 diagnostics_get 核对版本，不要重复提交命令",409)
+            if name in {"open_workspace", "show_changes", "apply_patch", "agent_diagnostics", "searches_start", "searches_get", "searches_cancel", "code_symbols"} and self.online(project["device_id"]):
+                device = self.store.one("SELECT info FROM devices WHERE id=?", (project["device_id"],))
+                capabilities = json.loads(device["info"]).get("capabilities") if device else None
+                if isinstance(capabilities, list) and name not in capabilities:
+                    raise DevError("AGENT_UPGRADE_REQUIRED", "在线 Agent 未报告此工具能力；先用 diagnostics_get 核对版本，不要重复提交命令", 409)
             if name in {"searches_get", "searches_cancel"}:
-                source=self.operation(args["search_id"],principal,{"include_output":False})
-                data=(source.get("result") or {}).get("data") or {}
-                if source["tool"]!="searches_start" or source["project_id"]!=project["id"] or source["device_id"]!=project["device_id"]:
-                    raise DevError("SEARCH_NOT_FOUND","搜索不属于当前项目和授权",404)
-                source_workspace=(source.get('args_summary') or {}).get('workspace_id','')
-                if source_workspace != args.get('workspace_id',''):
-                    raise DevError('SEARCH_MAPPING_CHANGED','搜索属于另一工作目录，请使用原 workspace_id',409)
-                if not source_workspace and data.get("project_root")!=project["root"]:
-                    raise DevError("SEARCH_MAPPING_CHANGED","搜索尚未就绪或项目路径已变化，先核对原操作",409)
-            if name == "artifacts_register" and args["source_operation_id"]:
-                source=self.operation(args["source_operation_id"],principal,{"include_output":False,"include_result":False})
-                if source["project_id"]!=project["id"] or source["device_id"]!=project["device_id"] or source["state"]!="succeeded":
-                    raise DevError("ARTIFACT_SOURCE_INVALID","来源操作必须是同项目、同设备的真实成功操作",409)
-            if name == "computer_session_close" and args.get("force") and not principal.instance_admin:
-                raise DevError("COMPUTER_FORCE_DENIED", "只有面板管理员可以强制停止其他会话", 403)
+                source = self.operation(args["search_id"], principal, {"include_output": False})
+                data = (source.get("result") or {}).get("data") or {}
+                if source["tool"] != "searches_start" or source["project_id"] != project["id"] or source["device_id"] != project["device_id"]:
+                    raise DevError("SEARCH_NOT_FOUND", "搜索不属于当前项目和授权", 404)
+                if data.get("project_root") != project["root"]:
+                    raise DevError("SEARCH_MAPPING_CHANGED", "搜索尚未就绪或项目路径已变化，先核对原操作", 409)
             return DeferredCall("dispatch", args, project)
         self.store.audit(principal.actor, name, args.get("project", args.get("operation_id", "")))
         return result
@@ -712,7 +665,7 @@ class Runtime:
             return {"operation_id": id, "state": op["state"], "cancel_requested": False}
         if op["tool"] in DEVICE_ACTIONS:
             raise DevError("NOT_CANCELLABLE", "Agent 生命周期操作不能在准备或交接过程中取消；请等待结果后再处理", 409)
-        cancellable_reads = {'read', 'fs_tree', 'fs_read', 'fs_read_many', 'fs_search', 'project_context', 'project_knowledge_query', 'vps_tmux_probe'}
+        cancellable_reads = {'read', 'fs_tree', 'fs_read', 'fs_read_many', 'fs_search', 'project_context', 'project_knowledge_query'}
         if op["tool"] not in PROCESS_TOOLS | cancellable_reads | {'vps_artifact_stage'} and op["attempts"]:
             raise DevError("NOT_CANCELLABLE", "已投递的文件操作不能中途撤销；可在完成后使用备份恢复")
         # The Agent atomically cancels accepted jobs still waiting for resources.
@@ -852,19 +805,16 @@ class Runtime:
             self.authorize(principal,TOOLS[name].scope,project_id=project['id'])
         else:
             raise DevError('RESOURCE_CONTEXT_REQUIRED','Operations require an explicit workspace resource or trusted inventory intent',403)
-        snapshot = {k: project[k] for k in ("id", "alias", "root", "mode", "allow_tasks", "_route_context", "_execution_plan", "_source_boundary", "_validation_context", "_source_context", "_vps_context", "_session_context", "_stage_artifact") if k in project}
+        snapshot = {k: project[k] for k in ("id", "alias", "root", "mode", "allow_tasks", "_route_context", "_execution_plan", "_source_boundary", "_validation_context", "_source_context", "_vps_context", "_session_context") if k in project}
         if (project.get('_source_boundary') or project.get('_vps_context') or project.get('_session_context')) and self.online(project['device_id']):
             self.routing.require_protocol(self.connections.get(project["device_id"]))
         if name in {"open_workspace", "show_changes", "apply_patch", "edit"}:
             snapshot["_coding_owner"] = "grant:" + principal.grant_id if principal.grant_id else principal.actor
             snapshot["_coding_device"] = project["device_id"]
             snapshot["_coding_scopes"] = sorted(project_scopes(self.store, principal, project['id']))
-        if name in COMPUTER_TOOLS:
-            snapshot["_computer_owner"] = "grant:" + principal.grant_id if principal.grant_id else principal.actor
-            snapshot["_computer_admin"] = principal.admin
         fingerprint = digest(json.dumps({"tool": name, "args": args, "project": snapshot, "device": project["device_id"]}, sort_keys=True, ensure_ascii=False))
         resources = [{'type': 'project', 'id': project['id']}] if project.get('id') else []
-        if name in {'exec', 'vps_artifact_stage', 'vps_tmux_probe'} and args.get('target', '').startswith('vps:'):
+        if name in {'exec', 'vps_artifact_stage'} and args.get('target', '').startswith('vps:'):
             resources.append({'type': 'vps', 'id': args['target'][4:]})
         with self.store.lock:
             old = self.store.one("SELECT * FROM operations WHERE space_id IS ? AND actor=? AND idem=?", (principal.space_id, principal.actor, idem)) if idem else None
@@ -893,10 +843,6 @@ class Runtime:
             else:
                 if self.online(project['device_id']):
                     require_compatible(getattr(self.connections.get(project['device_id']), 'tool_protocol', None), name)
-                if name in TOOLS:
-                    self.integrations.guard(name, args, project, principal)
-                if name in (COMPUTER_TOOLS - {"computer_session_close"}) | {"browser_open", "browser_snapshot", "browser_action"} and not self.online(project["device_id"]):
-                    raise DevError("COMPUTER_OFFLINE", "设备不在线，不排队保存延迟桌面操作；恢复后重新观察", 409, admitted=False)
                 if name in DEVICE_ACTIONS | {SETTINGS_TOOL} and not self.online(project["device_id"]):
                     raise DevError("DEVICE_OFFLINE", "设备当前离线；设置操作未排队" if name == SETTINGS_TOOL else "设备当前离线；生命周期操作未排队", 409)
                 device = self.store.one("SELECT enabled FROM devices WHERE id=?", (project["device_id"],))
@@ -905,10 +851,9 @@ class Runtime:
                 active = self.store.one("SELECT count(*) AS n FROM operations WHERE device_id=? AND state IN ('queued','running','reconnecting','cancelling')", (project["device_id"],))["n"]
                 if name in DEVICE_ACTIONS and active:
                     raise DevError("DEVICE_BUSY", "该设备还有操作未完成；为避免更新或卸载中断任务，请先等待现有操作结束", 409)
-                if active >= 64 and name != 'integration_control':
+                if active >= 64:
                     raise DevError("DEVICE_BUSY", "该设备已有 64 个待完成操作，请先查询并等待已有操作", 429, retryable=True, retry_after_seconds=3)
                 id, now = uuid.uuid4().hex, time.time()
-                self.integrations.prepare(id, name, args, project, principal)
                 request = {"tool": name, "args": args, "project": snapshot, "tool_contract_version": wire_version(name),
                            "principal_context": {"user_id": principal.user_id, "space_id": principal.space_id,
                            "user_epoch": principal.user_epoch, "identity_id": principal.identity_id}}
@@ -916,9 +861,7 @@ class Runtime:
                     request['vps_ref'] = project['_vps_context']
                 payload = self.store.encrypt(json.dumps(request, ensure_ascii=False))
                 lifecycle_ttl = 900 if name == "agent_update" else 120
-                deadline_seconds = (min(self.queue_seconds, 15) if name in {"computer_action", "browser_action"} else
-                                    min(self.queue_seconds, 60) if name in COMPUTER_TOOLS | {"browser_open", "browser_snapshot"} else
-                                    min(self.queue_seconds, lifecycle_ttl) if name in DEVICE_ACTIONS else self.queue_seconds)
+                deadline_seconds = min(self.queue_seconds, lifecycle_ttl) if name in DEVICE_ACTIONS else self.queue_seconds
                 # The source/route identity must become durable with the call.
                 # A crash between INSERT and a later UPDATE must never create a
                 # replayable routed operation without its shared-source hold.
@@ -960,10 +903,6 @@ class Runtime:
         if not result.get("ok"):
             error = result.get("error") or {}
             details = safe_detail(error)
-            if error.get('next') == 'computer_observe':
-                details['next'] = 'computer_observe'
-            if error.get('input_sent') is False:
-                details['input_sent'] = False
             raise DevError(error.get("code", "REMOTE_ERROR"), error.get("message", "远端操作失败") + f" [operation_id={id}]", 409, operation_id=id, retryable=False, **details)
         scrub_expired(result)
         return {"operation_id": id, **(result.get("data") or {})}
@@ -1032,10 +971,6 @@ class Runtime:
                 if op['tool']=='routed_job_control':
                     selected={**snapshot,'device_id':op['device_id']}
                     self.routing.authorize_job_control(selected,request['args'],caller)
-                self.integrations.before_delivery(op,request,caller)
-                if request['project'].get('_integration_control'):
-                    self.store.execute('UPDATE operations SET payload=? WHERE id=?',
-                        (self.store.encrypt(json.dumps(request,ensure_ascii=False)),op['id']))
                 if request['project'].get('_coding_owner'):
                     current=self.project(op['project_id'],caller)
                     request['project']['_coding_scopes']=sorted(project_scopes(self.store,caller,current['id']))
@@ -1051,7 +986,7 @@ class Runtime:
         except (ValueError,KeyError,TypeError):
             return 'The stored authorization context is invalid; no authority or replacement target was inferred'
 
-    def _purge_computer(self):
+    def _purge_media(self):
         with self.store.lock, self.store.db:
             purge_database(self.store.db, "operations")
 
@@ -1059,9 +994,9 @@ class Runtime:
         while not self.stopping:
             self.wake.clear()
             try:
-                if time.monotonic() - self.computer_cleanup_at > 15:
-                    await self.store.run(self._purge_computer)
-                    self.computer_cleanup_at = time.monotonic()
+                if time.monotonic() - self.media_cleanup_at > 15:
+                    await self.store.run(self._purge_media)
+                    self.media_cleanup_at = time.monotonic()
                 rows = await self.store.run(self.store.all, "SELECT id,device_id FROM operations WHERE state IN ('queued','running','reconnecting','cancelling') AND next_attempt<=? ORDER BY created LIMIT 128", (time.time(),))
                 # Group per-device to retain submission order, without one dead link
                 # delaying other home computers.
@@ -1161,11 +1096,6 @@ class Runtime:
                 request['project']['_coding_scopes'] = delivery_scopes
             request['integration_context'] = {'owner': 'grant:'+op['grant_id'] if op['grant_id'] else op['actor'],
                 'admin': delivery_admin, 'device_id': op['device_id'], 'scopes': delivery_scopes}
-            if not op['accepted_at'] and op['project_id'] and op['tool'] in TOOLS:
-                current_project = self.store.one('SELECT * FROM projects WHERE id=?', (op['project_id'],))
-                if current_project:
-                    try:self.integrations.guard(op['tool'], request['args'], {**current_project, **request['project'], 'device_id': op['device_id']}, delivery_principal)
-                    except DevError as exc:denied = denied or exc.message
             request["execution_policy"] = {"version": POLICY_VERSION,
                 "origin": "panel" if panel else "mcp",
                 "block_local_codex": not panel and hub_blocks_codex()}
@@ -1275,14 +1205,9 @@ class Runtime:
                 result = {**result, "data": {**data, "command_ok": ok}}
         from hub.runner_settings import remember as remember_settings
         remember_settings(self, op, result)
-        self.integrations.complete(op, result)
         self.execution_sessions.completed(op,result)
         if op.get('route_context') and result.get('ok'):
             result = {**result, 'data': {**(result.get('data') or {}), 'route': json.loads(op['route_context'])}}
-        if op["tool"] == "artifacts_register" and result["ok"]:
-            try:self.artifacts.register_result(op,result.get("data") or {})
-            except DevError as exc:
-                result={"ok":False,"error":{"code":exc.code,"message":exc.message}}
         self.diagnostics.ingest(op["id"], result.get("trace"))
         encoded = json.dumps(result, ensure_ascii=False)
         if op["result"] == encoded:
@@ -1290,11 +1215,11 @@ class Runtime:
         data = result.get("data") or {}
         error = result.get("error") or {}
         state = "succeeded" if result["ok"] else "failed"
-        if error.get("code") in {"INTERRUPTED", "JOURNAL_CHANGED", "RECOVERY_DATA_INVALID", "INVALID_AGENT_RESULT", "DURABILITY_UNCONFIRMED", "CONFIG_WRITE_UNCERTAIN", "COMPUTER_ACTION_UNCERTAIN", "BROWSER_ACTION_UNCERTAIN"}:
+        if error.get("code") in {"INTERRUPTED", "JOURNAL_CHANGED", "RECOVERY_DATA_INVALID", "INVALID_AGENT_RESULT", "DURABILITY_UNCONFIRMED", "CONFIG_WRITE_UNCERTAIN"}:
             state = "needs_review"
         elif error.get("code") == "CANCELLED" or data.get("cancelled"):
             state = "cancelled"
-        elif op["tool"] in {"routed_exec", "routed_job_control", "tasks_run", "shell_exec", "ssh_exec", "vps_exec", "exec", "validation_run", "git_status", "git_diff", "git_log"} and result["ok"]:
+        elif op["tool"] in {"routed_exec", "routed_job_control", "tasks_run", "shell_exec", "ssh_exec", "vps_exec", "exec", "git_status", "git_diff", "git_log"} and result["ok"]:
             if not data.get("command_ok", False):
                 state = "failed"
                 if rch_test and data.get('rch_outcome') == 'failed':
@@ -1303,9 +1228,6 @@ class Runtime:
                     error = {'message': f"RCH 退出码 {data.get('exit_code')}，请查看远程任务输出"}
                 else:
                     error = {"message": "本机任务执行超时" if data.get("timed_out") else f"本机任务退出码 {data.get('exit_code')}；请查看操作输出"}
-        if op['tool'] in COMPUTER_TOOLS and data.get('native_is_error'):
-            state = 'needs_review' if data.get('action_outcome') == 'uncertain' else 'failed'
-            error = {'message': '原生桌面工具报错；检查本机权限与界面，勿盲目重放输入'}
         if op['tool'] in {'apply_patch', 'edit'} and data.get('success') is False:
             state = 'needs_review' if data.get('outcome') == 'partial' else 'failed'
             error = data.get('error') or {'message': '批量补丁未完成，请核查备份与回滚结果'}
@@ -1477,8 +1399,6 @@ class Runtime:
             connection.journal_id = hello.get("journal_id")
             connection.protocol = hello.get("delivery_protocol", 1)
             connection.cancel_pending_protocol = 1 if type(hello.get("cancel_pending_protocol")) is int and hello["cancel_pending_protocol"] == 1 else 0
-            connection.native_protocol = 1 if hello.get("native_protocol") == 1 else 0
-            connection.native_chat_protocol = hello.get("native_chat_protocol") if type(hello.get("native_chat_protocol")) is int and hello["native_chat_protocol"] in (1, 2, 3) else 0
             if (type(connection.protocol) is not int or connection.protocol != 2 or
                     not isinstance(connection.journal_id, str) or not 1 <= len(connection.journal_id) <= 128):
                 raise ValueError("Agent must support durable delivery protocol 2 with a journal ID")
@@ -1502,10 +1422,6 @@ class Runtime:
             info["workspace_protocol"] = connection.workspace_protocol
             info["execution_sessions"] = hello.get("execution_sessions", {})
             info["cancel_pending_protocol"] = connection.cancel_pending_protocol
-            connection.native_security_protocol = 1 if hello.get("native_security_protocol") == 1 else 0
-            info["native_security_protocol"] = connection.native_security_protocol
-            info["native_protocol"] = connection.native_protocol
-            info["native_chat_protocol"] = connection.native_chat_protocol
             info["tool_protocol"] = connection.tool_protocol.public(catalog_digest())
             connection.ssh_inventory = hello.get("ssh_inventory")
             if connection.ssh_inventory is not None:
@@ -1540,15 +1456,6 @@ class Runtime:
                 if kind == "heartbeat":
                     await self.store.run(self._heartbeat, device_id, connection, info, data)
                     continue
-                if kind in {"computer_approval", "computer_approval_closed"}:
-                    await self.store.run(self.computer_approvals.receive,device_id,connection,data)
-                    continue
-                if kind in {"native_reply", "native_sync"}:
-                    await self.native.receive(device_id, connection, data)
-                    continue
-                if kind == "artifact_chunk":
-                    self.artifacts.receive(connection,data)
-                    continue
                 acknowledgement = await self.store.run(self._receive_operation_event, device_id, connection, data)
                 if acknowledgement is not None:
                     await connection.send(acknowledgement)
@@ -1570,7 +1477,6 @@ class Runtime:
         self.stopping = True
         for id in self.operation_waiters:
             self.notify_operation(id)
-        self.artifacts.close()
         self.wake_delivery()
         if self.worker:
             self.worker.cancel()

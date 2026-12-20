@@ -77,7 +77,7 @@ class RoutingFixture:
             'expected_version':0,'idempotency_key':uuid.uuid4().hex})
         self.mappings={m['device_id']:m for m in self.get('/api/storage-pools/'+self.pool['id']+'/mappings')['mappings']}
         self.folder=self.post(self.space_path+'/sources',{'pool_id':self.pool['id'],'name':'Workspace shared sources',
-            'source_kind':'storage','mapping_ids':[m['id'] for m in self.mappings.values()],
+            'mapping_ids':[m['id'] for m in self.mappings.values()],
             'subpath':'.','mode':'write','allow_tasks':True,
             'expected_version':0,'idempotency_key':uuid.uuid4().hex})
         self.execution=self.put(self.space_path+'/execution',{'expected_version':0,'idempotency_key':uuid.uuid4().hex,

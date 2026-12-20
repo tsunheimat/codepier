@@ -89,24 +89,21 @@ Task 绑定原 operation、Space、用户和确切创建 grant，每次查询/�
 | `write` | 默认 `file`；`import/artifact` |
 | `edit` | 默认 `file`；`restore/checkpoint` |
 | `exec` | 本机命令、已配置任务、保存的 VPS 命令 |
-| `process` | `list/get/wait/cancel/trace/diagnostics/agent/activity`；`search_start/search_get/search_cancel`；`validate/validation_get/validation_list` |
+| `process` | `list/get/wait/cancel/trace/diagnostics/agent`；`search_start/search_get/search_cancel`；`rch_job` |
 | `vps` | 查询授权服务器，返回供 `exec` / `session` 使用的 `target` |
 | `session` | 持久 Shell 或 PTY；原会话的 exec/read/write/resize/signal/status/close |
-| `browser` | `status/open/snapshot/action/close` |
-| `computer` | `status/apps/open/observe/action/close` |
 
-这些操作保留原有约束：改动快照不可变、备份恢复需 SHA、产物需要授权并有有效期、工作目录有所有权、验证结果检查源码版本。LSP 可能启动本机进程，仍需要执行权限。独立的管理员控制/验收行为不开放给 MCP。
+这些操作保留原有约束：改动快照不可变、备份恢复需 SHA。独立的管理员控制行为不开放给普通 `/mcp`。
 
 例：
 
 ```json
-{"name":"process","arguments":{"operation":"validate","project":"Imago","options":{"command":"python -m pytest -q","label":"回归检查"},"idempotency_key":"validation-intent-001"}}
 {"name":"read","arguments":{"operation":"changes","project":"Imago","options":{"baseline_ref":"打开工作区时取得的基线编号"}}}
 ```
 
-## 原生附件导入
+## VPS SFTP 传包
 
-`write(operation="import")` 的 `file` 必须放在顶层；`options` 只填写目标路径和可选源 SHA-256。来源校验在 Agent 执行，只更新 Hub 不会更新旧 Agent 的允许列表。配置扩展、即时失败恢复、脱敏错误以及实际往返验收要求见[文件导入指南](FILE_IMPORT.md)。
+`write(operation="stage_vps")` 通过 Runner 本机 OpenSSH SFTP 将项目文件安全传至已授权 VPS 的 `/tmp` 目录，并在发布前完成远端 SHA-256 回读校验。
 
 ## 并行与重叠操作
 

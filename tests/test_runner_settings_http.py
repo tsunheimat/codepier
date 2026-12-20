@@ -84,7 +84,7 @@ def test_real_runner_settings_default_denial_owner_opt_in_cas_and_no_session_int
         def submit(operation, **values):
             return server.must(client.post('/api/devices/a/settings', json=body(operation, **values)))
         current = snapshot()
-        assert not current['editable'] and len(current['groups']) == 15 and not current.get('stale')
+        assert not current['editable'] and len(current['groups']) == 12 and not current.get('stale')
         assert server.config['secret'] not in json.dumps(current)
         revision = current['revision']
         preview = server.finish(submit('preview', expected_revision=revision, patch={'name':'reviewed'}))

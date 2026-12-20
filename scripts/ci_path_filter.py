@@ -35,7 +35,6 @@ WEB_PATTERNS = (
     'web/**',
     '.prettierrc.json',
     'scripts/build_web_assets.py',
-    'scripts/build_integration_assets.py',
     'tests/browser_support.py',
     'tests/conftest.py',
     'tests/test_*ui*.py',

@@ -11,9 +11,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-Family = Literal['files', 'git', 'shell', 'test', 'ssh', 'browser', 'computer', 'native']
-FAMILIES = ('files', 'git', 'shell', 'test', 'ssh', 'browser', 'computer', 'native')
-EXEC_FAMILIES = frozenset({'shell', 'git', 'test', 'ssh', 'native'})
+Family = Literal['files', 'git', 'shell', 'test', 'ssh']
+FAMILIES = ('files', 'git', 'shell', 'test', 'ssh')
+EXEC_FAMILIES = frozenset({'shell', 'git', 'test', 'ssh'})
 
 
 def relative_source(value: str) -> str:
@@ -120,7 +120,6 @@ class SpaceExecutionSettings(Contract):
 class RoutedExecution(Contract):
     project: str = Field(min_length=1, max_length=100)
     idempotency_key: str = Field(min_length=8, max_length=128)
-    workspace_id: str = Field(default='', pattern=r'^(|[a-f0-9]{32})$')
     action: Literal['shell', 'git', 'test'] = 'shell'
     command: str = Field(default='', max_length=65536)
     argv: list[str] = Field(default_factory=list, max_length=128)

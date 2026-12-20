@@ -22,23 +22,6 @@
     "env": {},
     "max_timeout_seconds": 86400
   },
-  "skills": {
-    "codex_enabled": false,
-    "codex_projects": [],
-    "codex_home": "",
-    "extra_roots": []
-  },
-  "computer": {
-    "enabled": false,
-    "projects": [],
-    "allowed_apps": [],
-    "plugin_root": "",
-    "codex_home": "",
-    "max_session_seconds": 900,
-    "observation_max_age_seconds": 60,
-    "call_timeout_seconds": 45,
-    "approval_timeout_seconds": 60
-  },
   "ssh": {
     "enabled": false,
     "targets": {},

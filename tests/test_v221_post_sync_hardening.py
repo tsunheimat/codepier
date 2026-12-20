@@ -84,164 +84,8 @@ def _install_fake_ssh_with_tmux(server, tmux_state_dir: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Part 1 (1-4): Terminal WebSocket Auth, Maintenance Health/Drain, Close Exemption & SFTP Timeout Rollback
+# Part 1: SFTP Timeout Rollback
 # ---------------------------------------------------------------------------
-
-
-def test_part1_terminal_websocket_auth_origin_and_io(hardened_stack, tmp_path):
-    server = hardened_stack
-    vps_id = "a" * 32
-    tmux_dir = tmp_path / "ws-tmux"
-    tmux_dir.mkdir()
-    _install_fake_ssh_with_tmux(server, tmux_dir)
-
-    opened = server.must(
-        server.client.post(
-            f"/api/spaces/alice/vps/{vps_id}/terminal/sessions",
-            json={
-                "persistence": "tmux",
-                "rows": 24,
-                "cols": 80,
-                "idempotency_key": uuid.uuid4().hex,
-            },
-        )
-    )
-    sid = opened["session_id"]
-    cookie_val = server.client.cookies.get("rd_session")
-    assert cookie_val
-    ws_url = f"ws://127.0.0.1:{server.port}/api/vps-terminal/sessions/{sid}/ws"
-
-    async def exercise_ws():
-        # 1. Missing session cookie is rejected cleanly (never HTTP 500).
-        with pytest.raises(Exception) as unauth_exc:
-            async with websockets.connect(ws_url, origin=server.url) as ws_unauth:
-                await ws_unauth.recv()
-        status_unauth = getattr(getattr(unauth_exc.value, "response", None), "status_code", None)
-        assert status_unauth != 500
-
-        # 2. Cross-origin WebSocket attempt is rejected cleanly (CSWSH guard).
-        with pytest.raises(Exception) as origin_exc:
-            async with websockets.connect(
-                ws_url,
-                origin="https://evil.example",
-                additional_headers={"Cookie": f"rd_session={cookie_val}"},
-            ) as ws_bad_origin:
-                await ws_bad_origin.recv()
-        status_origin = getattr(getattr(origin_exc.value, "response", None), "status_code", None)
-        assert status_origin != 500
-
-        # 3. Valid panel cookie + matching Origin connects, handles ping/pong, and streams live PTY output!
-        async with websockets.connect(
-            ws_url,
-            origin=server.url,
-            additional_headers={"Cookie": f"rd_session={cookie_val}"},
-        ) as ws:
-            await ws.send(json.dumps({"type": "ping"}))
-            seen_pong = False
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "input",
-                        "data": "printf 'WS-PTY-ROUNDTRIP-OK\\n'\n",
-                        "idempotency_key": uuid.uuid4().hex,
-                    }
-                )
-            )
-            collected = ""
-            deadline = time.monotonic() + 8.0
-            while time.monotonic() < deadline and (not seen_pong or "WS-PTY-ROUNDTRIP-OK" not in collected):
-                raw = await asyncio.wait_for(ws.recv(), timeout=4.0)
-                msg = json.loads(raw)
-                if msg.get("type") == "pong":
-                    seen_pong = True
-                elif msg.get("type") == "output":
-                    collected += msg.get("data", "")
-            assert seen_pong is True
-            assert "WS-PTY-ROUNDTRIP-OK" in collected
-
-    try:
-        asyncio.run(exercise_ws())
-    finally:
-        server.client.post(f"/api/vps-terminal/sessions/{sid}/close", json={})
-
-
-def test_part1_maintenance_healthz_drainage_and_terminal_close_exemption(hardened_stack, tmp_path):
-    server = hardened_stack
-    vps_id = "a" * 32
-    marker: Path = server.maintenance_marker
-    tmux_dir = tmp_path / "maint-tmux"
-    tmux_dir.mkdir()
-    _install_fake_ssh_with_tmux(server, tmux_dir)
-
-    def _wait_healthz_drained(timeout: float = 8.0) -> dict:
-        deadline = time.monotonic() + timeout
-        last_pu: dict = {}
-        while time.monotonic() < deadline:
-            resp = server.client.get("/healthz")
-            assert resp.status_code == 200, resp.text
-            last_pu = resp.json()["panel_update"]
-            assert last_pu["maintenance"] is True
-            if last_pu["drain_ready"] is True:
-                return last_pu
-            time.sleep(0.1)
-        raise AssertionError(f"/healthz did not reach drain_ready within {timeout}s: {last_pu}")
-
-    try:
-        # 1. With NO terminals open, creating the maintenance marker keeps /healthz 200 and reports drain_ready=True!
-        marker.write_text('{"updating": true}\n', encoding="utf-8")
-        pu_idle = _wait_healthz_drained()
-        assert pu_idle["drain_ready"] is True
-        assert pu_idle["phase"] == "drain_ready"
-        assert server.client.get("/readyz").status_code == 503
-
-        # 2. Lift maintenance, open an active VPS terminal session, then enter maintenance again.
-        marker.unlink()
-        opened = server.must(
-            server.client.post(
-                f"/api/spaces/alice/vps/{vps_id}/terminal/sessions",
-                json={
-                    "persistence": "tmux",
-                    "rows": 24,
-                    "cols": 80,
-                    "idempotency_key": uuid.uuid4().hex,
-                },
-            )
-        )
-        sid = opened["session_id"]
-
-        marker.write_text('{"updating": true}\n', encoding="utf-8")
-        # While terminal session is active, /healthz returns 200 with drain_ready=False (phase='draining').
-        h_busy = server.client.get("/healthz")
-        assert h_busy.status_code == 200, h_busy.text
-        pu_busy = h_busy.json()["panel_update"]
-        assert pu_busy["maintenance"] is True
-        assert pu_busy["drain_ready"] is False
-        assert pu_busy["phase"] == "draining"
-
-        # New session opens and MCP commands are blocked with 503 PANEL_UPDATING during maintenance.
-        blocked_open = server.client.post(
-            f"/api/spaces/alice/vps/{vps_id}/terminal/sessions",
-            json={
-                "persistence": "tmux",
-                "rows": 24,
-                "cols": 80,
-                "idempotency_key": uuid.uuid4().hex,
-            },
-        )
-        assert blocked_open.status_code == 503
-        assert blocked_open.json()["error"]["code"] == "PANEL_UPDATING"
-
-        # 3. Authorized terminal close succeeds during maintenance (exempted at both middleware & admission layers)!
-        close_resp = server.client.post(f"/api/vps-terminal/sessions/{sid}/close", json={})
-        assert close_resp.status_code == 200, close_resp.text
-        assert close_resp.json()["state"] == "closed"
-
-        # Once the terminal session is closed, /healthz observes successful drainage!
-        pu_drained = _wait_healthz_drained()
-        assert pu_drained["drain_ready"] is True
-        assert pu_drained["phase"] == "drain_ready"
-    finally:
-        marker.unlink(missing_ok=True)
 
 
 def test_part1_sftp_upload_timeout_triggers_remote_rollback(hardened_stack, tmp_path):
@@ -296,17 +140,6 @@ def test_part1_sftp_upload_timeout_triggers_remote_rollback(hardened_stack, tmp_
 
     payload = b"timeout-rollback-payload\n" * 16
     (server.project_root / "timeout.bundle").write_bytes(payload)
-    reg = server.mcp(
-        "act",
-        {
-            "action": "artifact",
-            "project": "codepier",
-            "path": "timeout.bundle",
-            "idempotency_key": uuid.uuid4().hex,
-        },
-    )
-    if reg.get("pending"):
-        reg = server.finish(reg)
 
     # Trigger SFTP stage with minimum 5s timeout while `put` sleeps 12s -> times out after creating remote files!
     stage_err = server.mcp(
@@ -316,7 +149,7 @@ def test_part1_sftp_upload_timeout_triggers_remote_rollback(hardened_stack, tmp_
             "project": "codepier",
             "target": target,
             "timeout_seconds": 5,
-            "args": {"artifact_id": reg["artifact_id"]},
+            "args": {"path": "timeout.bundle"},
             "idempotency_key": uuid.uuid4().hex,
         },
         expect_error=True,
@@ -624,13 +457,13 @@ def test_part3_authorization_separation_readonly_and_vps_isolation(hardened_stac
 
     ro_vps_tools = list_unified(ro_plus_vps_conn["token"])
     ro_vps_act_enum = set(ro_vps_tools["act"]["inputSchema"]["properties"]["action"]["enum"])
-    assert {"exec", "session", "vps_tmux_probe", "vps_stage", "cancel"} <= ro_vps_act_enum
-    assert {"edit", "baseline", "worktree", "rch_job", "validate"}.isdisjoint(ro_vps_act_enum)
+    assert {"exec", "session", "vps_stage", "cancel"} <= ro_vps_act_enum
+    assert {"edit", "baseline", "rch_job"}.isdisjoint(ro_vps_act_enum)
 
     proj_only_tools = list_unified(proj_exec_no_vps_conn["token"])
     proj_only_act_enum = set(proj_only_tools["act"]["inputSchema"]["properties"]["action"]["enum"])
-    assert {"exec", "session", "edit", "baseline", "worktree", "rch_job"} <= proj_only_act_enum
-    assert {"vps_tmux_probe", "vps_stage"}.isdisjoint(proj_only_act_enum)
+    assert {"exec", "session", "edit", "baseline", "rch_job"} <= proj_only_act_enum
+    assert {"vps_stage"}.isdisjoint(proj_only_act_enum)
 
     # `query(action='help')` filters its catalog and rejects help on actions unavailable to the connection!
     ro_help = server.mcp("query", {"action": "help"}, token=ro_conn["token"])
@@ -840,19 +673,7 @@ def test_part3_test_workflow_rch_hooks_no_rerun_and_defaults_and_sessions(harden
         job_list = server.mcp("query", {"action": "job"})
         assert isinstance(job_list.get("operations"), list) and len(job_list["operations"]) >= 2
 
-        # 7. SSH `tmux` probe under `act(action="vps_tmux_probe")` and full `act(action="session")` lifecycle!
-        probe = server.mcp(
-            "act",
-            {
-                "action": "vps_tmux_probe",
-                "target": target,
-                "idempotency_key": uuid.uuid4().hex,
-            },
-        )
-        if probe.get("pending"):
-            probe = server.finish(probe)
-        assert probe["available"] is True and probe["version"] == "3.4"
-
+        # 7. Full `act(action="session")` lifecycle!
         sess_open = server.finish(
             server.mcp(
                 "act",
@@ -930,7 +751,6 @@ def test_part3_test_workflow_rch_hooks_no_rerun_and_defaults_and_sessions(harden
         ).json()["result"]["instructions"]
         assert "query(action='project'" in init_unified
         assert "act(action='session'" in init_unified
-        assert "act(action='vps_tmux_probe'" in init_unified
 
         init_default = server.client.post(
             "/mcp",
@@ -969,136 +789,33 @@ def test_part3_test_workflow_rch_hooks_no_rerun_and_defaults_and_sessions(harden
 # ---------------------------------------------------------------------------
 
 
-def test_review1_object_next_followups_on_validation_worktree_browser_and_saved_results(hardened_stack):
+def test_review1_object_next_followups_rewrite_to_unified(hardened_stack):
     from hub.unified_tools import rewrite_unified_receipt
     from shared.unified_contracts import translate
 
-    server = hardened_stack
-
-    # 1. Live validation returning a dict `next` (`validations_get`) completes with HTTP 200 (never 500)
-    #    and rewrites `next` into an executable unified `query(action="job", view="validation_get")` call!
-    val_live = server.mcp(
-        "act",
-        {
-            "action": "validate",
-            "project": "codepier",
-            "command": "printf 'REVIEW-VALIDATE-OK\\n'",
-            "args": {"label": "review-live-validation"},
-            "idempotency_key": uuid.uuid4().hex,
-        },
-    )
-    if val_live.get("pending"):
-        val_live = server.finish(val_live)
-    assert "REVIEW-VALIDATE-OK" in val_live["output"]
-    assert isinstance(val_live.get("next"), dict)
-    assert val_live["next"]["tool"] == "query"
-    assert val_live["next"]["arguments"]["action"] == "job"
-    assert val_live["next"]["arguments"]["view"] == "validation_get"
-    assert val_live["next"]["arguments"]["args"]["validation_id"] == val_live["validation_id"]
-
-    # Execute the rewritten `next` call directly through MCP to prove end-to-end validity!
-    fetched_val = server.mcp(val_live["next"]["tool"], val_live["next"]["arguments"])
-    assert fetched_val["validation_id"] == val_live["validation_id"]
-
-    # 2. Rewriting a SAVED validation result via `query(action="job", ids=[...])` also succeeds without 500!
-    val_async = server.mcp(
-        "act",
-        {
-            "action": "validate",
-            "project": "codepier",
-            "command": "printf 'REVIEW-VALIDATE-SAVED\\n'",
-            "wait": 0,
-            "args": {"label": "review-saved-validation"},
-            "idempotency_key": uuid.uuid4().hex,
-        },
-    )
-    val_op_id = val_async["operation_id"]
-    server.finish(val_async)
-    saved_job = server.mcp("query", {"action": "job", "ids": [val_op_id]})
-    saved_next = saved_job["operations"][0]["result"]["data"]["next"]
-    assert isinstance(saved_next, dict) and saved_next["tool"] == "query"
-    assert saved_next["arguments"]["action"] == "job"
-    assert saved_next["arguments"]["view"] == "validation_get"
-
-    # 3. Worktree creation returning a dict `next` (`open_workspace`) + saved job lookup!
-    #    (Initialize a minimal git repo in server.project_root if not yet initialized.)
-    if not (server.project_root / ".git").exists():
-        init_git = server.mcp(
-            "act",
-            {
-                "action": "exec",
-                "project": "codepier",
-                "command": "git init -q && git config user.email t@example.com && git config user.name t && git add . && git commit -qm init",
-                "idempotency_key": uuid.uuid4().hex,
-            },
-        )
-        if init_git.get("pending"):
-            server.finish(init_git)
-
-    wt_created = server.mcp(
-        "act",
-        {
-            "action": "worktree",
-            "view": "create",
-            "project": "codepier",
-            "args": {"label": "review-wt"},
-            "idempotency_key": uuid.uuid4().hex,
-        },
-    )
-    if wt_created.get("pending"):
-        wt_created = server.finish(wt_created)
-    wt_id = wt_created["workspace_id"]
-    try:
-        assert isinstance(wt_created.get("next"), dict)
-        assert wt_created["next"]["tool"] == "query"
-        assert wt_created["next"]["arguments"]["action"] == "project"
-        assert wt_created["next"]["arguments"]["workspace_id"] == wt_id
-        opened_wt = server.mcp(wt_created["next"]["tool"], wt_created["next"]["arguments"])
-        assert opened_wt["workspace"]["project"] == "codepier"
-    finally:
-        rm_wt = server.mcp(
-            "act",
-            {
-                "action": "worktree",
-                "view": "remove",
-                "project": "codepier",
-                "args": {"target_workspace_id": wt_id, "confirm": wt_id},
-                "idempotency_key": uuid.uuid4().hex,
-            },
-        )
-        if rm_wt.get("pending"):
-            server.finish(rm_wt)
-
-    # 4. Browser dict `next` (`browser_snapshot` / `browser.snapshot`) rewrites cleanly and translates without error!
-    browser_rendered = {
+    # Verify dict `next` (`open_workspace` / `operations_wait`) rewrites cleanly and translates without error!
+    rendered = {
         "content": [{"type": "text", "text": "{}"}],
         "structuredContent": {
-            "lease_id": "b" * 32,
-            "opened": True,
+            "operation_id": "a" * 32,
+            "pending": True,
+            "state": "running",
             "next": {
-                "tool": "browser",
+                "tool": "process",
                 "arguments": {
-                    "operation": "snapshot",
-                    "project": "codepier",
-                    "workspace_id": "",
-                    "lease_id": "b" * 32,
+                    "operation": "wait",
+                    "operation_ids": ["a" * 32],
                 },
             },
         },
         "isError": False,
     }
-    rewritten_browser = rewrite_unified_receipt(browser_rendered)["structuredContent"]
-    assert rewritten_browser["next"] == {
-        "tool": "act",
-        "arguments": {
-            "action": "gui",
-            "view": "snapshot",
-            "project": "codepier",
-            "args": {"lease_id": "b" * 32},
-        },
-    }
-    plan = translate(rewritten_browser["next"]["tool"], rewritten_browser["next"]["arguments"])
-    assert plan.tool == "browser" and plan.args["operation"] == "snapshot"
+    rewritten = rewrite_unified_receipt(rendered)["structuredContent"]
+    assert rewritten["next"]["tool"] == "query"
+    assert rewritten["next"]["arguments"]["action"] == "job"
+    assert rewritten["next"]["arguments"]["view"] == "wait"
+    plan = translate(rewritten["next"]["tool"], rewritten["next"]["arguments"])
+    assert plan.tool == "task_query" and plan.args["operation"] == "wait"
 
 
 def test_review2_key_rotation_preserves_legacy_v22_sealed_outputs_as_plaintext(tmp_path):
@@ -1181,8 +898,13 @@ def test_review3_help_schemas_match_translator_across_all_unified_views(hardened
     assert "ids" in input_schema["properties"] and "ids" in input_schema["required"]
 
     # Construct a `query(action='job', view='get')` call strictly following the advertised schema and execute it!
-    existing_ops = server.mcp("query", {"action": "job", "limit": 1})["operations"]
-    sample_op_id = existing_ops[0]["id"]
+    probe_op = server.mcp(
+        "act",
+        {"action": "exec", "project": "codepier", "command": "printf schema-ok", "idempotency_key": uuid.uuid4().hex},
+    )
+    sample_op_id = probe_op["operation_id"]
+    if probe_op.get("pending"):
+        server.finish(probe_op)
     schema_guided_call = {
         "action": "job",
         "view": "get",
@@ -1233,94 +955,5 @@ def test_review3_help_schemas_match_translator_across_all_unified_views(hardened
                     translate(utool, ex)
 
 
-def test_review4_lsp_discovery_matches_execute_permission(hardened_stack):
-    from shared.unified_contracts import translate
 
-    server = hardened_stack
-
-    def make_conn(label: str, actions: list[str]) -> dict:
-        prof = server.must(
-            server.client.post(
-                "/api/spaces/alice/profiles",
-                json={
-                    "label": label,
-                    "builtin_tools": "compact",
-                    "policy": {"project_rules": [{"projects": ["project"], "actions": actions}]},
-                    "idempotency_key": uuid.uuid4().hex,
-                },
-            )
-        )
-        return server.must(
-            server.client.post(
-                "/api/spaces/alice/connections",
-                json={
-                    "name": label + " conn",
-                    "profile_id": prof["id"],
-                    "profile_version": prof["version"],
-                    "idempotency_key": uuid.uuid4().hex,
-                },
-            )
-        )
-
-    read_exec_conn = make_conn("ReadPlusExecuteNoWrite", ["read", "execute"])
-    read_write_conn = make_conn("ReadPlusWriteNoExecute", ["read", "write"])
-
-    def list_unified_act_enum(tok: str) -> set[str]:
-        resp = server.client.post(
-            "/mcp",
-            headers={
-                "Authorization": f"Bearer {tok}",
-                "Accept": "application/json, text/event-stream",
-            },
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-        )
-        assert resp.status_code == 200
-        tools = {t["name"]: t for t in resp.json()["result"]["tools"]}
-        return set(tools["act"]["inputSchema"]["properties"]["action"]["enum"])
-
-    # 1. `read + execute` connection discovers `lsp` (and `query(action='help')` documents it), while write-only actions remain hidden!
-    rx_acts = list_unified_act_enum(read_exec_conn["token"])
-    assert "lsp" in rx_acts
-    assert {"edit", "restore", "checkpoint", "import", "artifact", "knowledge", "baseline"}.isdisjoint(rx_acts)
-    lsp_help = server.mcp(
-        "query",
-        {"action": "help", "args": {"tool": "act", "action": "lsp", "detail": "schema"}},
-        token=read_exec_conn["token"],
-    )
-    assert lsp_help["views"]["query"]["scope"] == "execute"
-    lsp_plan = translate(
-        "act",
-        {
-            "action": "lsp",
-            "project": "codepier",
-            "path": "README.md",
-            "args": {"action": "symbols"},
-            "idempotency_key": uuid.uuid4().hex,
-        },
-    )
-    assert lsp_plan.tool == "read" and lsp_plan.args["operation"] == "lsp"
-
-    # 2. `read + write` (no `execute`) connection does NOT see `lsp` in discovery/help, and runtime rejects it with WORKSPACE_POLICY_DENIED!
-    rw_acts = list_unified_act_enum(read_write_conn["token"])
-    assert "lsp" not in rw_acts
-    assert {"edit", "restore", "checkpoint", "baseline"} <= rw_acts
-    server.mcp(
-        "query",
-        {"action": "help", "args": {"tool": "act", "action": "lsp"}},
-        token=read_write_conn["token"],
-        expect_error=True,
-    )
-    rw_lsp_denied = server.mcp(
-        "act",
-        {
-            "action": "lsp",
-            "project": "codepier",
-            "path": "README.md",
-            "args": {"action": "symbols"},
-            "idempotency_key": uuid.uuid4().hex,
-        },
-        token=read_write_conn["token"],
-        expect_error=True,
-    )
-    assert rw_lsp_denied["error"]["code"] == "WORKSPACE_POLICY_DENIED"
 

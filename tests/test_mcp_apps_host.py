@@ -12,7 +12,6 @@ import uuid
 import pytest
 from playwright.sync_api import sync_playwright,expect
 from tests.support import BASE
-from tests.test_integrations_stack import integrated_stack,resolved
 
 @pytest.fixture(scope='module')
 def host_bundle(tmp_path_factory):
@@ -25,8 +24,8 @@ def host_bundle(tmp_path_factory):
     return path
 
 @pytest.mark.parametrize('width',[1100,390])
-def test_sdk_cards_restore_pending_and_immutable_paginated_review(integrated_stack,host_bundle,width):
-    s=integrated_stack;calls=[]
+def test_sdk_cards_restore_pending_and_immutable_paginated_review(stack,host_bundle,width):
+    s=stack;calls=[]
     opened=s.mcp('workspace',{'project': 'Imago', 'capture_baseline': True, 'operation': 'open'})
     data=opened['structuredContent']
     if data.get('pending'):data=s.poll(data['operation_id'],timeout=30)['result']['data']

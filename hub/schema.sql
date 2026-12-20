@@ -27,8 +27,6 @@ CREATE TABLE login_attempts (ip TEXT NOT NULL, at REAL NOT NULL);
 
 CREATE TABLE operation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL, source TEXT NOT NULL, seq INTEGER NOT NULL, stage TEXT NOT NULL, at REAL NOT NULL, elapsed_ms INTEGER, detail TEXT NOT NULL DEFAULT '{}', UNIQUE(operation_id,source,seq));
 
-CREATE TABLE artifacts (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, device_id TEXT NOT NULL, grant_id TEXT, actor TEXT NOT NULL, root TEXT NOT NULL, name TEXT NOT NULL, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL, source_operation_id TEXT NOT NULL DEFAULT '', space_id TEXT NOT NULL REFERENCES spaces(id), owner_user_id TEXT REFERENCES users(id), visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private','space')));
-
 CREATE TABLE membership_blocks(space_id TEXT NOT NULL REFERENCES spaces(id),user_id TEXT NOT NULL REFERENCES users(id),blocked INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(space_id,user_id));
 
 CREATE TABLE iam_users (
@@ -40,16 +38,6 @@ CREATE TABLE iam_users (
 CREATE TABLE session_security (
  session_hash TEXT PRIMARY KEY REFERENCES sessions(id_hash) ON DELETE CASCADE,
  epoch INTEGER NOT NULL, authenticated_at REAL NOT NULL, identity_id TEXT, provider_sid TEXT);
-
-CREATE TABLE native_ownership (
- id TEXT PRIMARY KEY, space_id TEXT NOT NULL REFERENCES spaces(id),
- owner_user_id TEXT NOT NULL REFERENCES users(id), project_id TEXT NOT NULL,
- device_id TEXT NOT NULL, created REAL NOT NULL, visibility TEXT NOT NULL DEFAULT 'user'
- CHECK(visibility IN ('user','space')));
-
-CREATE TABLE native_upload_ownership (
- id TEXT PRIMARY KEY, space_id TEXT NOT NULL REFERENCES spaces(id),
- user_id TEXT NOT NULL REFERENCES users(id), project_id TEXT NOT NULL, created REAL NOT NULL);
 
 CREATE TABLE oidc_providers (
  id TEXT PRIMARY KEY, label TEXT NOT NULL, issuer TEXT NOT NULL UNIQUE,
@@ -257,18 +245,10 @@ space_id TEXT NOT NULL REFERENCES spaces(id), device_id TEXT NOT NULL REFERENCES
  PRIMARY KEY(space_id,device_id)
 );
 
-CREATE TABLE folders (
-id TEXT PRIMARY KEY, name TEXT NOT NULL, device_id TEXT NOT NULL REFERENCES devices(id), device_path TEXT NOT NULL,
-owner_user_id TEXT NOT NULL REFERENCES users(id), mode TEXT NOT NULL CHECK(mode IN ('read','write')),
-allow_tasks INTEGER NOT NULL CHECK(allow_tasks IN (0,1)), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
-validated_at REAL NOT NULL, version INTEGER NOT NULL DEFAULT 1 CHECK(version>0), created REAL NOT NULL, updated REAL NOT NULL,
-CHECK(allow_tasks=0 OR mode='write')
-);
-
 CREATE TABLE storage_pools (
 id TEXT PRIMARY KEY, name TEXT NOT NULL, abstract_base TEXT NOT NULL UNIQUE,
 owner_user_id TEXT NOT NULL REFERENCES users(id), enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
-default_fs_device_id TEXT NOT NULL REFERENCES devices(id), default_shell_device_id TEXT NOT NULL REFERENCES devices(id),
+default_fs_device_id TEXT NOT NULL REFERENCES devices(id), default_shell_device_id TEXT REFERENCES devices(id),
 shell_allowed_device_ids TEXT NOT NULL DEFAULT '[]',
 version INTEGER NOT NULL DEFAULT 1 CHECK(version>0), created REAL NOT NULL, updated REAL NOT NULL
 );
@@ -284,15 +264,12 @@ UNIQUE(pool_id,device_id), UNIQUE(pool_id,id,device_id)
 
 CREATE TABLE space_sources (
 id TEXT PRIMARY KEY, space_id TEXT NOT NULL REFERENCES spaces(id), name TEXT NOT NULL,
-source_kind TEXT NOT NULL CHECK(source_kind IN ('folder','storage')),
-folder_resource_id TEXT REFERENCES folders(id), pool_id TEXT REFERENCES storage_pools(id),
+pool_id TEXT NOT NULL REFERENCES storage_pools(id),
 subpath TEXT NOT NULL DEFAULT '.', mode TEXT NOT NULL CHECK(mode IN ('read','write')),
 allow_tasks INTEGER NOT NULL CHECK(allow_tasks IN (0,1)),
 files TEXT NOT NULL DEFAULT '{"mode":"inherit"}', shell TEXT NOT NULL DEFAULT '{"mode":"inherit"}',
 enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), version INTEGER NOT NULL DEFAULT 1 CHECK(version>0),
 validated_at REAL NOT NULL, UNIQUE(space_id,id), UNIQUE(space_id,name), UNIQUE(space_id,id,pool_id),
-CHECK((source_kind='folder' AND folder_resource_id IS NOT NULL AND pool_id IS NULL)
-   OR (source_kind='storage' AND folder_resource_id IS NULL AND pool_id IS NOT NULL)),
 CHECK(allow_tasks=0 OR mode='write')
 );
 
@@ -403,15 +380,11 @@ CREATE INDEX audit_recent ON audit(at DESC);
 
 CREATE INDEX operation_events_lookup ON operation_events(operation_id,id);
 
-CREATE INDEX artifacts_scope ON artifacts(grant_id,project_id,created DESC,id DESC);
-
 CREATE INDEX op_pending ON operations(state,next_attempt);
 
 CREATE INDEX identities_user ON external_identities(user_id);
 
 CREATE INDEX operations_space ON operations(space_id);
-
-CREATE INDEX artifacts_space ON artifacts(space_id);
 
 CREATE INDEX audit_space ON audit(space_id);
 
@@ -508,15 +481,6 @@ CREATE TRIGGER workspace_space_vps_scope BEFORE UPDATE OF space_id ON space_vps
 CREATE TRIGGER workspace_operations_scope BEFORE UPDATE OF space_id ON operations
  WHEN NEW.space_id IS NOT OLD.space_id BEGIN SELECT RAISE(ABORT,'workspace identity is immutable'); END;
 
-CREATE TRIGGER workspace_artifacts_scope BEFORE UPDATE OF space_id ON artifacts
- WHEN NEW.space_id IS NOT OLD.space_id BEGIN SELECT RAISE(ABORT,'workspace identity is immutable'); END;
-
-CREATE TRIGGER workspace_native_ownership_scope BEFORE UPDATE OF space_id ON native_ownership
- WHEN NEW.space_id IS NOT OLD.space_id BEGIN SELECT RAISE(ABORT,'workspace identity is immutable'); END;
-
-CREATE TRIGGER workspace_native_upload_ownership_scope BEFORE UPDATE OF space_id ON native_upload_ownership
- WHEN NEW.space_id IS NOT OLD.space_id BEGIN SELECT RAISE(ABORT,'workspace identity is immutable'); END;
-
 CREATE TRIGGER workspace_operations_project_id_insert BEFORE INSERT ON operations
  WHEN NEW.project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM projects WHERE id=NEW.project_id AND space_id=NEW.space_id)
  BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
@@ -531,38 +495,6 @@ CREATE TRIGGER workspace_operations_grant_id_insert BEFORE INSERT ON operations
 
 CREATE TRIGGER workspace_operations_grant_id_update BEFORE UPDATE ON operations
  WHEN NEW.grant_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM grants WHERE id=NEW.grant_id AND space_id=NEW.space_id)
- BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
-
-CREATE TRIGGER workspace_artifacts_project_id_insert BEFORE INSERT ON artifacts
- WHEN NEW.project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM projects WHERE id=NEW.project_id AND space_id=NEW.space_id)
- BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
-
-CREATE TRIGGER workspace_artifacts_project_id_update BEFORE UPDATE ON artifacts
- WHEN NEW.project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM projects WHERE id=NEW.project_id AND space_id=NEW.space_id)
- BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
-
-CREATE TRIGGER workspace_artifacts_grant_id_insert BEFORE INSERT ON artifacts
- WHEN NEW.grant_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM grants WHERE id=NEW.grant_id AND space_id=NEW.space_id)
- BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
-
-CREATE TRIGGER workspace_artifacts_grant_id_update BEFORE UPDATE ON artifacts
- WHEN NEW.grant_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM grants WHERE id=NEW.grant_id AND space_id=NEW.space_id)
- BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
-
-CREATE TRIGGER workspace_native_ownership_project_id_insert BEFORE INSERT ON native_ownership
- WHEN NEW.project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM projects WHERE id=NEW.project_id AND space_id=NEW.space_id)
- BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
-
-CREATE TRIGGER workspace_native_ownership_project_id_update BEFORE UPDATE ON native_ownership
- WHEN NEW.project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM projects WHERE id=NEW.project_id AND space_id=NEW.space_id)
- BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
-
-CREATE TRIGGER workspace_native_upload_ownership_project_id_insert BEFORE INSERT ON native_upload_ownership
- WHEN NEW.project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM projects WHERE id=NEW.project_id AND space_id=NEW.space_id)
- BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
-
-CREATE TRIGGER workspace_native_upload_ownership_project_id_update BEFORE UPDATE ON native_upload_ownership
- WHEN NEW.project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM projects WHERE id=NEW.project_id AND space_id=NEW.space_id)
  BEGIN SELECT RAISE(ABORT,'resource is not in this workspace'); END;
 
 CREATE TRIGGER workspace_execution_sessions_project_id_insert BEFORE INSERT ON execution_sessions

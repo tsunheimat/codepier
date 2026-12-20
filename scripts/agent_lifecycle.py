@@ -475,18 +475,8 @@ def uninstall(base: Path, pid: int) -> None:
         raw = root.get("path") if isinstance(root, dict) else root
         if isinstance(raw, str) and Path(raw).expanduser().resolve().is_relative_to(base):
             raise RuntimeError("authorized project directory is inside installation; refusing to remove files")
-    state=Path(config.get('state_dir') or base/'state').expanduser()
-    receipt=state/'browser-bridge/install-receipt.json'
-    if receipt.is_file():
-        python=base/'runtime/.venv'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
-        # Preflight receipt ownership before removing the service or credentials.
-        subprocess.run([str(python),'-m','agent.install_browser_bridge','--config',str(base/'config.json'),'--uninstall'],
-                       cwd=base/'runtime',check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=60)
     stop_service(base, remove=True)
     _wait_for_exit(pid)
-    if receipt.is_file():
-        subprocess.run([str(python),'-m','agent.install_browser_bridge','--config',str(base/'config.json'),'--uninstall','--apply'],
-                       cwd=base/'runtime',check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=60)
     if os.name == "nt":
         _schedule_windows_removal(base)
     else:

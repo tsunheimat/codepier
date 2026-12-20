@@ -235,10 +235,8 @@ async def test_private_safe_config_and_spawn_contract(store, monkeypatch):
         value = json.loads(supervisor.config_path.read_text())
         assert value["hub_url"] == "http://127.0.0.2:9321"
         assert value["allowed_roots"] == [] and value["tasks"] == {}
-        assert not value["shell"]["enabled"] and not value["computer"]["enabled"]
-        assert not value["skills"]["codex_enabled"] and not value["skills"]["extra_roots"]
-        assert not value["integrations"]["local_control"] and not value["integrations"]["browser"]["enabled"]
-        assert value["integrations"]["language_servers"] == {}
+        assert not value["shell"]["enabled"]
+        assert "computer" not in value and "skills" not in value and "integrations" not in value
         assert supervisor.config_path.stat().st_mode & 0o777 == 0o600
         assert supervisor.directory.stat().st_mode & 0o777 == 0o700
         args, kwargs = factory.calls[0]

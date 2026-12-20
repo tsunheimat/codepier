@@ -177,20 +177,6 @@ async def test_task_and_file_tools_with_mentions_stay_available(shell_agent):
 
 
 @pytest.mark.asyncio
-async def test_computer_probe_blocked_before_provider(shell_agent, monkeypatch):
-    agent, root = shell_agent
-    agent.config['mcp_policy'] = {'block_local_codex': True}
-    req = shell_request(root)
-    req.update(tool='computer_status', execution_policy=policy())
-    req['args'] = {'project':'fixture', 'probe':True}
-    provider = AsyncMock()
-    monkeypatch.setattr(agent.computer, 'execute', provider)
-    await agent.handle(req)
-    assert agent.journal.status(req['id'])['result']['error']['code'] == 'CODEX_REMOTE_DISABLED'
-    provider.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_queue_is_rechecked_after_policy_tightens(runtime, monkeypatch):
     r, owner, _ = runtime
     p = Principal('mcp:test:ChatGPT', 'owner', {'read','write','execute'}, ['*'],space_id=owner.space_id)

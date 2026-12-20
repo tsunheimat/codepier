@@ -764,10 +764,6 @@ class FileEngine:
         if tool in {"open_workspace", "show_changes"}:
             from agent.coding_reviews import open_workspace, show_changes
             return (open_workspace if tool == "open_workspace" else show_changes)(self, project, args)
-        if tool in {"skills_list", "skills_read"}:
-            from agent.skills import Skills
-            manager = Skills(self)
-            return manager.list(project, args) if tool == "skills_list" else manager.read(project, args)
         if tool == "code_symbols":
             from agent.symbols import code_symbols
             return code_symbols(self, project, args)

@@ -364,3 +364,39 @@ class SessionActivity:
             a.correlation,a.state,a.error_code,a.created,a.updated,r.relation
             FROM audit_activity a JOIN audit_activity_receipts r ON r.activity_id=a.id
             WHERE ''' + clause + ' AND r.operation_type=? AND r.operation_id=? ORDER BY a.created DESC LIMIT 100', (*args, kind, identifier))
+
+
+class SessionActivityMiddleware:
+    """Finalize /mcp audit_activity records and reset request ContextVars."""
+
+    def __init__(self, app, runtime):
+        self.app, self.runtime = app, runtime
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http' or scope.get('path') != '/mcp':
+            return await self.app(scope, receive, send)
+        from hub.conversations import current_conversation
+        context = current_conversation.set(None)
+        activity_context = current_activity.set(None)
+
+        async def observed(message):
+            await send(message)
+            if message['type'] == 'http.response.body' and not message.get('more_body', False):
+                await self.runtime.store.run(
+                    self.runtime.session_activity.finish,
+                    scope.get('state', {}).get('codepier_activity'),
+                    delivered=True,
+                )
+
+        try:
+            await self.app(scope, receive, observed)
+        finally:
+            try:
+                await self.runtime.store.run(
+                    self.runtime.session_activity.finish,
+                    scope.get('state', {}).get('codepier_activity'),
+                    delivered=False,
+                )
+            finally:
+                current_activity.reset(activity_context)
+                current_conversation.reset(context)

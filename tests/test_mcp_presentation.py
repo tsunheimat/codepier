@@ -71,30 +71,22 @@ def test_open_masks_metadata_but_keeps_source_previews_sha_and_context_id(name):
     raw = {'operation_id': OP, 'context_id': 'b' * 64, 'context_unchanged': False,
         'workspace': {'project': 'Example', 'project_id': 'project', 'root': ROOT},
         'context': {'project_root': ROOT, 'execution': EXECUTION,
-            'documents': [{'path': 'README.md', 'content': source, 'sha256': 'c' * 64}],
-            'codex_skills': [{'skill_id': 'd' * 64, 'source': 'codex',
-                'path': '/Users/private-account/.codex/skills/check/SKILL.md'}]},
+            'documents': [{'path': 'README.md', 'content': source, 'sha256': 'c' * 64}]},
         'truncated': False, 'baseline_ref': 'e' * 32}
     value = checked(name, {'operation': 'open'}, raw)
     assert value['workspace']['root'] == value['context']['project_root'] == '.'
     assert value['context']['documents'] == raw['context']['documents']
-    assert value['context']['codex_skills'][0]['path'] == 'SKILL.md'
     assert value['context_id'] == raw['context_id'] and value['baseline_ref'] == raw['baseline_ref']
 
 
-def test_discovery_devices_worktrees_tasks_and_skill_summaries_have_no_host_paths():
+def test_discovery_devices_and_tasks_have_no_host_paths():
     raw = {'projects': [{'id': 'project', 'alias': 'Example', 'root': ROOT,
                          'device_id': 'device', 'device_name': 'Private MacBook'}],
         'devices': [{'id': 'device', 'name': 'Private MacBook', 'platform': 'Darwin',
                      'hostname': 'private-host', 'online': True}],
         'warnings': ['Private MacBook needs restart'],
-        'workspaces': [{'workspace_id': OP, 'base_commit': 'b' * 40,
-                        'path': '/Users/private-account/Worktrees/one', 'identity': [10, 20]}],
         'tasks': [{'name': 'test', 'cwd': 'src', 'command': ['/Users/private-account/bin/test'],
-                   'environment_keys': ['PRIVATE_ENV'], 'executable_available': True}],
-        'skills': [{'skill_id': 'd' * 64, 'source': 'codex', 'source_root': ROOT,
-                    'skill_dir': ROOT, 'path': ROOT + '/SKILL.md'}],
-        'sources': [{'source': 'codex', 'path': ROOT, 'scope': 'user'}]}
+                   'environment_keys': ['PRIVATE_ENV'], 'executable_available': True}]}
     original = deepcopy(raw)
     value = present('workspace', {}, raw)
     assert raw == original
@@ -102,29 +94,15 @@ def test_discovery_devices_worktrees_tasks_and_skill_summaries_have_no_host_path
     assert value['devices'][0]['name'] == value['projects'][0]['device_name'] == node_label('device')
     assert value['warnings'] == [node_label('device') + ' needs restart']
     assert value['tasks'] == [{'name': 'test', 'cwd': 'src', 'executable_available': True}]
-    assert value['workspaces'][0]['path'] == '.' and 'identity' not in value['workspaces'][0]
-    assert value['skills'][0]['skill_id'] == 'd' * 64 and value['skills'][0]['path'] == 'SKILL.md'
-
-
-def test_explicit_skill_resource_locations_survive_direct_reads_and_polling():
-    raw = {'operation_id': OP, 'skill_id': 'd' * 64, 'source': 'codex', 'sha256': 'e' * 64,
-        'content': '# Inspect this script first', 'truncated': False, 'next_offset': None,
-        'skill_dir': ROOT, 'local_path': ROOT + '/SKILL.md', 'path': ROOT + '/SKILL.md',
-        'execution': {'cwd': ROOT, 'project_root': ROOT, 'automatic': False}}
-    value = checked('workspace', {'operation': 'skill'}, raw)
-    assert value == raw
-    poll = checked('process', {'operation': 'get'}, {'operations': [
-        {'id': OP, 'tool': 'skills_read', 'state': 'succeeded', 'result': {'ok': True, 'data': raw}}]})
-    assert poll['operations'][0]['result']['data'] == raw
 
 
 @pytest.mark.parametrize('name', ['process', 'task_query'])
 def test_polled_status_is_projected_and_streams_remain_verbatim(name):
     raw = {'operations': [{'id': OP, 'tool': 'execution_info', 'state': 'succeeded',
-        'args_summary': {'cwd': ROOT, 'workspace_id': OP}, 'output': ROOT + '\n', 'output_seq': 3,
+        'args_summary': {'cwd': ROOT, 'task': 'smoke'}, 'output': ROOT + '\n', 'output_seq': 3,
         'result': {'ok': True, 'data': EXECUTION}}]}
     value = checked(name, {'operation': 'get'}, raw)['operations'][0]
-    assert value['args_summary'] == {'workspace_id': OP}
+    assert value['args_summary'] == {'task': 'smoke'}
     assert value['output'] == ROOT + '\n' and value['output_seq'] == 3
     assert 'private-account' not in json.dumps(value['result']['data'])
 
@@ -197,7 +175,7 @@ def test_file_contents_vps_identity_profile_and_call_arguments_are_preserved():
 @pytest.mark.parametrize('modern', [False, True])
 def test_http_discovery_resources_and_errors_use_one_projection(api, monkeypatch, modern):
     app, client, pat = api
-    app.state.store.execute('UPDATE folders SET device_path=?', (ROOT,))
+    app.state.store.execute('UPDATE storage_mappings SET path=?', (ROOT,))
     app.state.store.execute('UPDATE devices SET name=?', ('Private MacBook',))
     def call(method, params):
         body = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': deepcopy(params)}
@@ -215,7 +193,7 @@ def test_http_discovery_resources_and_errors_use_one_projection(api, monkeypatch
     resource = call('resources/read', {'uri': 'rd://projects'})
     assert json.loads(resource['contents'][0]['text'])[0]['root'] == '.'
     listed=client.get('/api/projects').json()['projects'][0]
-    assert listed['root']=='/folders/audit-folder'
+    assert listed['root']=='/pools/audit-folder'
     folder=client.get('/api/spaces/audit-space/sources').json()['sources'][0]
     assert folder['views'][0]['root']==ROOT
     async def failed(*args):
@@ -254,6 +232,6 @@ def test_real_agent_discovery_receipts_and_panel_keep_distinct_views(stack):
     original = stack.poll(result['operation_id'])['result']['data']
     assert original['command'] and original['output'] == result['output']
     resolved=stack.call('projects_resolve',{'project':stack.project['id']})
-    assert resolved['root']=='/folders/'+stack.folder_resource['id']+'/Imago'
+    assert resolved['root']==stack.storage_pool['abstract_base']+'/Imago'
     folders=stack.client.get('/api/spaces/'+stack.space_id+'/sources').json()['sources']
     assert next(f for f in folders if f['id']==stack.folder['id'])['views'][0]['root']==str(stack.root)

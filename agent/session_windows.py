@@ -1,17 +1,99 @@
 """Windows Session transport backed by ConPTY and retained process handles.
 
-Reuse the native CLI's retained Job primitive, not its private sessions or
-credentials. Session ConPTY owns its synchronous channels so every write has a
-real byte-count acknowledgement. No plain-pipe fallback masquerades as a PTY.
+Session ConPTY owns its synchronous channels so every write has a real
+byte-count acknowledgement. No plain-pipe fallback masquerades as a PTY.
 """
 from __future__ import annotations
 
 import asyncio
 import threading
 
-from agent.native_windows import ProcessJob
 from agent.session_conpty import capabilities, create_pty
 from shared.util import DevError
+
+
+class ProcessJob:
+    """Own process handles and a kill-on-close job; never terminate by stale PID."""
+    def __init__(self, pid):
+        import ctypes as c
+        from ctypes import wintypes as w
+        self.c = c
+        self.kernel = c.WinDLL('kernel32', use_last_error=True)
+        k = self.kernel
+        signatures = {
+            'OpenProcess': ([w.DWORD, w.BOOL, w.DWORD], w.HANDLE),
+            'CreateJobObjectW': ([c.c_void_p, w.LPCWSTR], w.HANDLE),
+            'SetInformationJobObject': ([w.HANDLE, c.c_int, c.c_void_p, w.DWORD], w.BOOL),
+            'AssignProcessToJobObject': ([w.HANDLE, w.HANDLE], w.BOOL),
+            'TerminateJobObject': ([w.HANDLE, w.UINT], w.BOOL),
+            'TerminateProcess': ([w.HANDLE, w.UINT], w.BOOL),
+            'WaitForSingleObject': ([w.HANDLE, w.DWORD], w.DWORD),
+            'GetExitCodeProcess': ([w.HANDLE, c.POINTER(w.DWORD)], w.BOOL),
+            'CloseHandle': ([w.HANDLE], w.BOOL),
+        }
+        for name, (args, result) in signatures.items():
+            fn = getattr(k, name)
+            fn.argtypes = args
+            fn.restype = result
+
+        class Basic(c.Structure):
+            _fields_ = [('process_time', c.c_longlong), ('job_time', c.c_longlong),
+                        ('flags', w.DWORD), ('minimum', c.c_size_t), ('maximum', c.c_size_t),
+                        ('active', w.DWORD), ('affinity', c.c_size_t), ('priority', w.DWORD), ('scheduling', w.DWORD)]
+
+        class Counters(c.Structure):
+            _fields_ = [(name, c.c_ulonglong) for name in ('read_ops', 'write_ops', 'other_ops', 'read_bytes', 'write_bytes', 'other_bytes')]
+
+        class Limits(c.Structure):
+            _fields_ = [('basic', Basic), ('io', Counters), ('process_memory', c.c_size_t),
+                        ('job_memory', c.c_size_t), ('peak_process', c.c_size_t), ('peak_job', c.c_size_t)]
+
+        self.process = k.OpenProcess(0x00100000 | 0x0400 | 0x0100 | 0x0001, False, int(pid))
+        self.job = None
+        if not self.process:
+            raise c.WinError(c.get_last_error())
+        try:
+            self.job = k.CreateJobObjectW(None, None)
+            if not self.job:
+                raise c.WinError(c.get_last_error())
+            limits = Limits()
+            limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k.SetInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits)):
+                raise c.WinError(c.get_last_error())
+            if not k.AssignProcessToJobObject(self.job, self.process):
+                raise c.WinError(c.get_last_error())
+        except BaseException:
+            k.TerminateProcess(self.process, 1)
+            k.WaitForSingleObject(self.process, 3000)
+            self.close()
+            raise
+
+    def alive(self):
+        result = self.kernel.WaitForSingleObject(self.process, 0)
+        if result == 0xFFFFFFFF:
+            raise self.c.WinError(self.c.get_last_error())
+        return result == 0x102
+
+    def exit_code(self):
+        if self.alive():
+            return None
+        from ctypes import wintypes
+        code = wintypes.DWORD()
+        if not self.kernel.GetExitCodeProcess(self.process, self.c.byref(code)):
+            raise self.c.WinError(self.c.get_last_error())
+        return int(code.value)
+
+    def terminate(self):
+        if self.job and not self.kernel.TerminateJobObject(self.job, 1):
+            raise self.c.WinError(self.c.get_last_error())
+
+    def close(self):
+        if self.job:
+            self.kernel.CloseHandle(self.job)
+            self.job = None
+        if self.process:
+            self.kernel.CloseHandle(self.process)
+            self.process = None
 
 
 async def native_call(function, *args):

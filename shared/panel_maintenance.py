@@ -38,10 +38,7 @@ class PanelMaintenance:
             if active
             else 0
         )
-        native = len(getattr(getattr(self.runtime, 'native', None), 'pending', {}))
-        terminals = getattr(self.runtime, 'vps_terminal', None)
-        terminal_busy = bool(active and terminals is not None and terminals.maintenance_busy())
-        drain_ready = active and not (self.inflight or operations or native or terminal_busy)
+        drain_ready = active and not (self.inflight or operations)
         return {
             'drain_ready': drain_ready,
             'ready_semantics': 'maintenance_drain_only',
@@ -76,12 +73,7 @@ class PanelMaintenanceMiddleware:
                 or path.startswith('/static/')
             )
         )
-        drain_close = (
-            scope['type'] == 'http'
-            and scope.get('method') == 'POST'
-            and re.fullmatch(r'/api/vps-terminal/sessions/[0-9a-f]{32}/close', path) is not None
-        )
-        if not safe and not drain_close and self.gate.active():
+        if not safe and self.gate.active():
             if scope['type'] == 'websocket':
                 return await send({'type': 'websocket.close', 'code': 1013})
             return await JSONResponse(

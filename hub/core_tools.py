@@ -7,14 +7,12 @@ import json
 from pydantic import ValidationError
 from shared.contracts import TOOLS
 from shared.core_contracts import CORE_TOOLS, CORE_ACTIONS
-from shared.computer_media import mcp_result
+from shared.mcp_media import mcp_result
 from shared.mcp_presentation import present
 from shared.util import DevError
 
-WORKSPACE = {'list': 'projects_list', 'open': 'open_workspace', 'skills': 'skills_list',
-             'skill': 'skills_read', 'tasks': 'tasks_list', 'status': 'execution_info', 'tree': 'fs_tree'}
-COMPUTER = {'status': 'computer_status', 'apps': 'computer_apps', 'open': 'computer_session_open',
-            'observe': 'computer_observe', 'action': 'computer_action', 'close': 'computer_session_close'}
+WORKSPACE = {'list': 'projects_list', 'open': 'open_workspace',
+             'tasks': 'tasks_list', 'status': 'execution_info', 'tree': 'fs_tree'}
 
 
 def validate(name, raw):
@@ -34,9 +32,7 @@ def help_result(tool='', action=''):
         'workspace': {**CORE_ACTIONS['workspace'], **WORKSPACE},
         'process': {**CORE_ACTIONS['process'], **{operation: 'operations_' + operation
             for operation in ('list', 'get', 'wait', 'cancel', 'trace')},
-            'diagnostics': 'diagnostics_get', 'activity': 'activity_list'},
-        'browser': {op: 'browser_' + op for op in ('status', 'open', 'snapshot', 'action', 'close')},
-        'computer': COMPUTER}
+            'diagnostics': 'diagnostics_get'}}
     if not tool or not action:
         return {'tools': {name: {'operations': sorted(actions),
             'help': {'tool': 'project_query', 'arguments': {'operation': 'help', 'tool': name, 'action': '<operation>'}}}
@@ -49,7 +45,7 @@ def help_result(tool='', action=''):
     schema = _compact_input_schema(TOOLS[target].model.model_json_schema())
     advanced = action in CORE_ACTIONS.get(tool, {})
     if advanced:
-        for field in ('project', 'workspace_id', 'idempotency_key'):
+        for field in ('project', 'idempotency_key'):
             schema.get('properties', {}).pop(field, None)
             if field in schema.get('required', []): schema['required'].remove(field)
     elif tool != target:
@@ -77,22 +73,6 @@ def help_result(tool='', action=''):
                 schema['properties']['options']['required'] = required_extra
                 required.add('options')
         schema['required'] = sorted(required | {'operation'})
-    if tool == 'write' and action == 'import':
-        # openai/fileParams resolves ONLY top-level fields. A nested file in
-        # options is retained for legacy callers, never recommended/generated.
-        options_schema = copy.deepcopy(schema)
-        definitions = options_schema.pop('$defs', {})
-        native = options_schema['properties'].pop('file')
-        options_schema['required'].remove('file')
-        schema = {'type': 'object', 'additionalProperties': False, '$defs': definitions,
-            'properties': {
-                'operation': {'type': 'string', 'const': 'import'},
-                'project': {'type': 'string', 'minLength': 1, 'maxLength': 100},
-                'workspace_id': {'type': 'string', 'pattern': r'^(|[a-f0-9]{32})$'},
-                'idempotency_key': {'type': 'string', 'minLength': 8, 'maxLength': 128},
-                'file': native, 'options': options_schema},
-            'required': ['operation', 'project', 'idempotency_key', 'file', 'options']}
-        advanced = False
     return {'tool': tool, 'operation': action, 'scope': TOOLS[target].scope,
             'arguments_location': 'options' if advanced else 'top-level',
             'requires_project': any('project' in TOOLS[n].model.model_fields and TOOLS[n].model.model_fields['project'].is_required() for n in (target, tool)),
@@ -121,27 +101,20 @@ def _public_call(target, arguments):
         for operation, backend in actions.items():
             if target == backend:
                 args = dict(arguments)
-                outer = {key: args.pop(key) for key in ('project', 'workspace_id', 'idempotency_key') if key in args}
-                if name == 'write' and operation == 'import' and 'file' in args:
-                    outer['file'] = args.pop('file')
+                outer = {key: args.pop(key) for key in ('project', 'idempotency_key') if key in args}
                 return name, {**outer, 'operation': operation, 'options': args}
     for operation, backend in WORKSPACE.items():
         if target == backend:
             outer = {k: v for k, v in arguments.items() if k in TOOLS['workspace'].model.model_fields}
             options = {k: v for k, v in arguments.items() if k not in outer}
             return 'workspace', {**outer, 'operation': operation, **({'options': options} if options else {})}
-    for operation, backend in COMPUTER.items():
-        if target == backend:
-            return 'computer', {**arguments, 'operation': operation}
-    if target.startswith('browser_'):
-        return 'browser', {**arguments, 'operation': target.removeprefix('browser_')}
     if target in {'operations_get', 'operations_wait', 'operations_cancel', 'operations_trace'}:
         args = dict(arguments)
         args['operation_ids'] = [args.pop('operation_id')]
         args['operation'] = target.removeprefix('operations_')
         return 'process', args
-    if target in {'operations_list', 'diagnostics_get', 'activity_list'}:
-        action = {'operations_list': 'list', 'diagnostics_get': 'diagnostics', 'activity_list': 'activity'}[target]
+    if target in {'operations_list', 'diagnostics_get'}:
+        action = {'operations_list': 'list', 'diagnostics_get': 'diagnostics'}[target]
         outer = {k: v for k, v in arguments.items() if k in TOOLS['process'].model.model_fields}
         options = {k: v for k, v in arguments.items() if k not in outer}
         return 'process', {**outer, 'operation': action, **({'options': options} if options else {})}
@@ -176,30 +149,24 @@ async def invoke(runtime, name, raw, principal):
     target = CORE_ACTIONS.get(name, {}).get(action)
     if target:
         fields = TOOLS[target].model.model_fields
-        outer = {'operation', 'options', 'project', 'workspace_id', 'idempotency_key'}
-        if name == 'write' and action == 'import':
-            outer.add('file')
+        outer = {'operation', 'options', 'project', 'idempotency_key'}
         if set(model.model_fields_set) - outer:
             raise DevError('INVALID_ARGUMENTS', '专项操作参数必须放在 options 中')
         options = dict(args['options'])
-        if name == 'write' and action == 'import' and args.get('file') is not None:
-            if 'file' in options:
-                raise DevError('INVALID_ARGUMENTS', 'file 不能在顶层和 options 中重复提供')
-            options['file'] = args['file']
-        if {'project', 'workspace_id', 'idempotency_key'} & options.keys():
-            raise DevError('INVALID_ARGUMENTS', 'project、workspace_id、idempotency_key 必须放在顶层')
-        for field in ('project', 'workspace_id', 'idempotency_key'):
+        if {'project', 'idempotency_key'} & options.keys():
+            raise DevError('INVALID_ARGUMENTS', 'project、idempotency_key 必须放在顶层')
+        for field in ('project', 'idempotency_key'):
             if field in fields and args.get(field):
                 options[field] = args[field]
         return await runtime.invoke(target, options, principal)
     if name == 'process':
         options = dict(args['options'])
-        if {'project', 'workspace_id', 'idempotency_key', 'operation_id', 'operation_ids'} & options.keys():
+        if {'project', 'idempotency_key', 'operation_id', 'operation_ids'} & options.keys():
             raise DevError('INVALID_ARGUMENTS', '标识和授权范围参数必须放在顶层')
         if TOOLS[name].model.model_fields.keys() & options.keys():
             raise DevError('INVALID_ARGUMENTS', 'options 中不能重复顶层参数')
-        if action in {'diagnostics', 'activity'}:
-            target = 'diagnostics_get' if action == 'diagnostics' else 'activity_list'
+        if action == 'diagnostics':
+            target = 'diagnostics_get'
             call = {k: v for k, v in model.model_dump(exclude_unset=True).items() if k in TOOLS[target].model.model_fields}
             return await runtime.invoke(target, {**call, **options}, principal)
         if action == 'list':
@@ -225,13 +192,12 @@ async def invoke(runtime, name, raw, principal):
             except DevError as exc:
                 return {'operation_id': identifier, 'error': {'code': exc.code, 'message': exc.message}}
         return {'operations': await asyncio.gather(*(one(identifier) for identifier in args['operation_ids']))}
-    target = (WORKSPACE[action] if name == 'workspace' else
-              COMPUTER[action] if name == 'computer' else 'browser_' + action)
+    target = WORKSPACE[action]
     fields = TOOLS[target].model.model_fields
     supplied = model.model_dump(exclude_unset=True)
     supplied.pop('operation', None)
     options = supplied.pop('options', {})
-    if {'project', 'workspace_id', 'idempotency_key'} & options.keys() or supplied.keys() & options.keys():
+    if {'project', 'idempotency_key'} & options.keys() or supplied.keys() & options.keys():
         raise DevError('INVALID_ARGUMENTS', 'options 不能覆盖顶层参数或授权范围')
     supplied.update(options)
     # Do not silently ignore an action parameter belonging to another operation.
@@ -271,9 +237,6 @@ def result(name, arguments, value):
     name = {'project_query': 'workspace', 'task_query': 'process'}.get(name, name)
     if name in CORE_TOOLS:
         value = compact_receipt(copy.deepcopy(value))
-    if name in {'browser', 'computer'}:
-        action = arguments.get('operation', 'status')
-        return mcp_result(COMPUTER[action] if name == 'computer' else 'browser_' + action, value)
     backend = CORE_ACTIONS.get(name, {}).get(arguments.get('operation'))
     if backend:
         rendered = mcp_result(backend, value)

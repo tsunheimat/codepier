@@ -7,12 +7,11 @@ from shared.build_info import BuildIdentity
 from shared.contracts import TOOLS, tool_definitions
 from shared.core_contracts import CORE_TOOLS
 from shared.util import DevError
-from shared.computer_diagnostics import COMPUTER_STAGES, safe_detail
+from shared.mcp_media import safe_detail
 
 LABELS = {'hub_received':'Hub 已接收', 'dispatched':'已投递设备', 'accepted':'Agent 已接收',
           'waiting_resource':'等待共享文件或服务', 'waiting_project':'等待项目读写锁', 'waiting_worker':'等待本机执行槽', 'executing':'本机正在执行',
           'persisting':'结果正在落盘', 'result_ready':'结果已在本机保存', 'hub_completed':'Hub 已保存最终结果'}
-LABELS.update(COMPUTER_STAGES)
 AGENT_STAGES = set(LABELS)-{'hub_received','dispatched','hub_completed'}
 
 class Diagnostics:

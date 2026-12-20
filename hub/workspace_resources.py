@@ -13,7 +13,7 @@ from hub.permissions import require_access
 from hub.workspace_mutations import label_key, mutate
 from hub.workspace_sources import (fingerprint, source_views, resolve_shell, shell_settings,
     validate_project_shell, configured_source, inventory_device, pool_defaults)
-from shared.workspace_contracts import (StoragePoolInput, StorageMappingInput, FolderInput,
+from shared.workspace_contracts import (StoragePoolInput, StorageMappingInput,
     SourceInput, ProjectInput, absolute_path, mapped_path)
 from shared.util import DevError
 
@@ -24,7 +24,7 @@ def checked_version(row, expected):
 
 
 def owned_resource(store, principal, table, identifier):
-    if table not in {'devices', 'folders', 'storage_pools', 'vps_connections', 'gateway_connectors'}:
+    if table not in {'devices', 'storage_pools', 'vps_connections', 'gateway_connectors'}:
         raise ValueError('Unknown inventory resource type')
     principal = iam.live_principal(store, principal)
     row = store.one('SELECT * FROM '+table+' WHERE id=?', (identifier,))
@@ -50,7 +50,7 @@ class WorkspaceResources:
         self.runtime.wake_delivery()
 
     def inventory(self, principal, table):
-        if table not in {'folders','storage_pools', 'vps_connections'}:
+        if table not in {'storage_pools', 'vps_connections'}:
             raise ValueError('Unknown inventory')
         principal = iam.live_principal(self.store, principal)
         if principal.grant_id:
@@ -118,10 +118,10 @@ class WorkspaceResources:
         return mutate(self.store,principal,'device.bind:'+device_id,body.idempotency_key,body.model_dump(),save,
                       authorize_replay=authorize_replay)
 
-    def validate_affected(self, space_id=None, *, source_id=None, pool_id=None, folder_resource_id=None):
+    def validate_affected(self, space_id=None, *, source_id=None, pool_id=None):
         sql='SELECT * FROM space_sources WHERE enabled=1'
         args=[]
-        for key,value in [('space_id',space_id),('id',source_id),('pool_id',pool_id),('folder_resource_id',folder_resource_id)]:
+        for key,value in [('space_id',space_id),('id',source_id),('pool_id',pool_id)]:
             if value is not None:
                 sql+=' AND '+key+'=?';args.append(value)
         conflicts=[]
@@ -161,7 +161,10 @@ class WorkspaceResources:
             devices=[owned_resource(self.store,principal,'devices',m.device_id) for m in mappings]
             for device in devices:
                 inventory_device(self.store,device['id'])
-            if not {fields.default_fs_device_id,fields.default_shell_device_id,*fields.shell_allowed_device_ids}<={m.device_id for m in mappings}:
+            required_devices={fields.default_fs_device_id,*fields.shell_allowed_device_ids}
+            if fields.default_shell_device_id is not None:
+                required_devices.add(fields.default_shell_device_id)
+            if not required_devices<={m.device_id for m in mappings}:
                 raise DevError('DEVICE_NOT_IN_SOURCE','Pool defaults must select the supplied mappings',403)
             return {'devices':[{k:d[k] for k in ('id','owner_user_id','enabled','info')} for d in devices],'views':[self._validation_view(m.device_id,m.path) for m in mappings]}
         if kind=='mapping':
@@ -176,15 +179,6 @@ class WorkspaceResources:
             if old and old['device_id']!=fields.device_id:
                 raise DevError('MAPPING_IDENTITY_IMMUTABLE','Create another mapping to change its device',409)
             return {'before':old,'pool':pool,'device':{k:device[k] for k in ('id','owner_user_id','enabled','info')},'views':[self._validation_view(fields.device_id,fields.path)]}
-        if kind=='folder':
-            fields=FolderInput.model_validate({k:payload[k] for k in FolderInput.model_fields})
-            old=owned_resource(self.store,principal,'folders',identifier) if identifier else None
-            checked_version(old,payload['expected_version'])
-            device=owned_resource(self.store,principal,'devices',fields.device_id)
-            inventory_device(self.store,device['id'])
-            if old and old['device_id']!=fields.device_id:
-                raise DevError('FOLDER_IDENTITY_IMMUTABLE','Create another Folder to change its device',409)
-            return {'before':old,'device':{k:device[k] for k in ('id','owner_user_id','enabled','info')},'views':[self._validation_view(fields.device_id,fields.device_path,fields.mode,fields.allow_tasks)]}
         if kind=='source':
             iam.require_space_capability(self.store,principal,'resources')
             fields=SourceInput.model_validate({k:payload[k] for k in SourceInput.model_fields if k in payload})
@@ -192,34 +186,16 @@ class WorkspaceResources:
             if identifier and not old:
                 raise DevError('SOURCE_NOT_FOUND','Workspace source not found',404)
             checked_version(old,payload['expected_version'])
-            if fields.source_kind=='folder' and fields.folder_resource_id is None:
-                if old:
-                    existing_folder=self.store.one('SELECT * FROM folders WHERE id=?',(old['folder_resource_id'],)) if old.get('folder_resource_id') else None
-                    if (old['source_kind']!='folder' or not existing_folder
-                            or existing_folder['device_id']!=fields.device_id
-                            or existing_folder['device_path']!=fields.device_path):
-                        raise DevError('SOURCE_IDENTITY_IMMUTABLE','Create another source to change its inventory resource',409)
-                device=owned_resource(self.store,replace(principal,space_id=None),'devices',fields.device_id)
-                inventory_device(self.store,device['id'])
-                if fields.allow_tasks and fields.shell.mode!='disabled' and json.loads(device['info']).get('shell_enabled') is False:
-                    raise DevError('DEFAULT_DEVICE_UNAVAILABLE','Choose a shell default within this source',409)
-                views=[self._validation_view(device['id'],fields.device_path,fields.mode,fields.allow_tasks)]
-                if fields.subpath!='.':
-                    views.append(self._validation_view(device['id'],fields.device_path,fields.mode,fields.allow_tasks,subpath=fields.subpath))
-                return {'before':old,'direct_folder':{'device_id':device['id'],'device_path':fields.device_path},'mappings':[],'views':views}
-            if old and any(old[k]!=getattr(fields,k) for k in ('source_kind','folder_resource_id','pool_id')):
+            if old and old['pool_id']!=fields.pool_id:
                 raise DevError('SOURCE_IDENTITY_IMMUTABLE','Create another source to change its inventory resource',409)
-            table,resource_id=('folders',fields.folder_resource_id) if fields.source_kind=='folder' else ('storage_pools',fields.pool_id)
-            owned_resource(self.store,replace(principal,space_id=None),table,resource_id)
-            mappings=[]
-            if fields.source_kind=='storage':
-                rows=self.store.all('SELECT * FROM storage_mappings WHERE pool_id=? ORDER BY id',(fields.pool_id,))
-                if fields.mapping_ids:
-                    mappings=[m for m in rows if m['id'] in fields.mapping_ids]
-                    if len(mappings)!=len(fields.mapping_ids):
-                        raise DevError('DEVICE_NOT_IN_SOURCE','Select only mappings from this Pool',403)
-                else:
-                    mappings=[m for m in rows if m['enabled']]
+            owned_resource(self.store,replace(principal,space_id=None),'storage_pools',fields.pool_id)
+            rows=self.store.all('SELECT * FROM storage_mappings WHERE pool_id=? ORDER BY id',(fields.pool_id,))
+            if fields.mapping_ids:
+                mappings=[m for m in rows if m['id'] in fields.mapping_ids]
+                if len(mappings)!=len(fields.mapping_ids):
+                    raise DevError('DEVICE_NOT_IN_SOURCE','Select only mappings from this Pool',403)
+            else:
+                mappings=[m for m in rows if m['enabled']]
             candidate={**fields.model_dump(),'id':identifier or '', 'space_id':principal.space_id,
                        'files':fields.files.model_dump_json(),'shell':fields.shell.model_dump_json()}
             resolved=configured_source(self.store,candidate,mappings)
@@ -264,8 +240,8 @@ class WorkspaceResources:
         raise DevError('INVALID_VALIDATION','Unsupported workspace validation intent')
 
     def _authorize_save_replay(self, kind, principal, payload, receipt, pool_id):
-        if kind in {'pool','folder'}:
-            owned_resource(self.store,principal,'storage_pools' if kind=='pool' else 'folders',receipt['id'])
+        if kind=='pool':
+            owned_resource(self.store,principal,'storage_pools',receipt['id'])
         elif kind=='mapping':
             owned_resource(self.store,principal,'storage_pools',pool_id)
         elif kind=='project' and principal.grant_id:
@@ -384,7 +360,7 @@ class WorkspaceResources:
         if not observe:
             if self._prepare_validation(intent['kind'],principal,intent['payload'],intent['identifier'])!=intent['selected']:
                 raise DevError('VALIDATION_CHANGED','The original validation configuration changed',409)
-        elif intent['kind'] in {'mapping','pool','folder'}:
+        elif intent['kind'] in {'mapping','pool'}:
             if principal.grant_id:
                 raise DevError('PANEL_REQUIRED','Inventory validation requires a panel account',403)
             if intent['kind']=='mapping':
@@ -426,34 +402,10 @@ class WorkspaceResources:
             self._pool_state(payload['pool_id'])
             self.validate_affected(pool_id=payload['pool_id'])
             return self.store.one('SELECT * FROM storage_mappings WHERE id=?',(selected,))
-        if kind=='folder':
-            fields=FolderInput.model_validate({k:payload[k] for k in FolderInput.model_fields})
-            selected=identifier or 'fld_'+uuid.uuid4().hex
-            name,_=label_key(fields.name)
-            values=(name,fields.device_path,fields.mode,int(fields.allow_tasks),int(fields.enabled),now,now)
-            if identifier:
-                self.store.db.execute('UPDATE folders SET name=?,device_path=?,mode=?,allow_tasks=?,enabled=?,validated_at=?,updated=?,version=version+1 WHERE id=?',(*values,selected))
-            else:
-                self.store.db.execute('''INSERT INTO folders(name,device_path,mode,allow_tasks,enabled,validated_at,updated,id,device_id,owner_user_id,created)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(*values,selected,fields.device_id,principal.user_id,now))
-            if fields.enabled:
-                self.validate_affected(folder_resource_id=selected)
-            return self.store.one('SELECT * FROM folders WHERE id=?',(selected,))
         if kind=='source':
             fields=SourceInput.model_validate({k:payload[k] for k in SourceInput.model_fields if k in payload})
             selected=identifier or 'src_'+uuid.uuid4().hex
             name,_=label_key(fields.name)
-            folder_id=fields.folder_resource_id
-            if fields.source_kind=='folder' and not folder_id:
-                if identifier:
-                    existing_source=self.store.one('SELECT folder_resource_id FROM space_sources WHERE id=? AND space_id=?',(identifier,principal.space_id))
-                    folder_id=existing_source['folder_resource_id']
-                    self.store.db.execute('UPDATE folders SET mode=?,allow_tasks=?,validated_at=?,updated=?,version=version+1 WHERE id=?',
-                        (fields.mode,int(fields.allow_tasks),now,now,folder_id))
-                else:
-                    folder_id='fld_'+uuid.uuid4().hex
-                    self.store.db.execute('''INSERT INTO folders(name,device_path,mode,allow_tasks,enabled,validated_at,updated,id,device_id,owner_user_id,created)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(name,fields.device_path,fields.mode,int(fields.allow_tasks),1,now,now,folder_id,fields.device_id,principal.user_id,now))
             values=(name,fields.subpath,fields.mode,int(fields.allow_tasks),fields.files.model_dump_json(),
                     fields.shell.model_dump_json(),int(fields.enabled),now)
             try:
@@ -461,14 +413,13 @@ class WorkspaceResources:
                     self.store.db.execute('UPDATE space_sources SET name=?,subpath=?,mode=?,allow_tasks=?,files=?,shell=?,enabled=?,validated_at=?,version=version+1 WHERE id=?',(*values,selected))
                     self.store.db.execute('DELETE FROM space_source_mappings WHERE source_id=?',(selected,))
                 else:
-                    self.store.db.execute('''INSERT INTO space_sources(name,subpath,mode,allow_tasks,files,shell,enabled,validated_at,id,space_id,source_kind,folder_resource_id,pool_id)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',(*values,selected,principal.space_id,fields.source_kind,folder_id,fields.pool_id))
-                if fields.source_kind=='storage':
-                    mappings=self.store.all('SELECT * FROM storage_mappings WHERE pool_id=? AND enabled=1 ORDER BY id',(fields.pool_id,))
-                    for mapping in mappings:
-                        if not fields.mapping_ids or mapping['id'] in fields.mapping_ids:
-                            self.store.db.execute('INSERT INTO space_source_mappings VALUES(?,?,?,?,?)',
-                                (principal.space_id,selected,fields.pool_id,mapping['id'],mapping['device_id']))
+                    self.store.db.execute('''INSERT INTO space_sources(name,subpath,mode,allow_tasks,files,shell,enabled,validated_at,id,space_id,pool_id)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(*values,selected,principal.space_id,fields.pool_id))
+                mappings=self.store.all('SELECT * FROM storage_mappings WHERE pool_id=? AND enabled=1 ORDER BY id',(fields.pool_id,))
+                for mapping in mappings:
+                    if not fields.mapping_ids or mapping['id'] in fields.mapping_ids:
+                        self.store.db.execute('INSERT INTO space_source_mappings VALUES(?,?,?,?,?)',
+                            (principal.space_id,selected,fields.pool_id,mapping['id'],mapping['device_id']))
             except sqlite3.IntegrityError as exc:
                 raise DevError('SOURCE_CONFLICT','The source name exists or its resource mappings changed',409) from exc
             if fields.enabled:
@@ -512,10 +463,6 @@ class WorkspaceResources:
 
     def source_public(self, row):
         result=public_source(row)
-        if row['source_kind']=='folder' and row.get('folder_resource_id'):
-            folder=self.store.one('SELECT device_id,device_path FROM folders WHERE id=?',(row['folder_resource_id'],))
-            if folder:
-                result.update(device_id=folder['device_id'],device_path=folder['device_path'])
         result['mappings']=self.store.all('''SELECT m.*,d.name AS device_name FROM space_source_mappings sm
             JOIN storage_mappings m ON m.id=sm.mapping_id JOIN devices d ON d.id=m.device_id
             WHERE sm.source_id=? ORDER BY d.name,m.id''',(row['id'],))

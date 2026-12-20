@@ -12,13 +12,16 @@ SCHEMA = Path(__file__).with_name('schema.sql').read_text(encoding='utf-8')
 # Changing only a schema marker must not admit a mixed old/new runtime model.
 RETIRED_TABLES = frozenset({'access_roles', 'role_assignments', 'role_grants',
     'source_roots', 'source_mounts', 'action_routes', 'space_route_defaults',
-    'project_action_routes', 'space_folders', 'space_storage', 'space_storage_mappings', 'space_shell_settings', 'workflows', 'workflow_events', 'workflow_replays'})
+    'project_action_routes', 'space_folders', 'space_storage', 'space_storage_mappings', 'space_shell_settings',
+    'workflows', 'workflow_events', 'workflow_replays',
+    'folders', 'artifacts', 'native_ownership', 'native_upload_ownership'})
 RETIRED_COLUMNS = {
     'projects': frozenset({'device_id', 'root', 'routing_managed', 'source_root_id', 'folder_id'}),
     'access_profiles': frozenset({'role_id', 'user_id', 'scopes', 'projects'}),
     'grants': frozenset({'role_id', 'authorization_mode', 'scopes', 'projects'}),
     'memberships': frozenset({'level', 'role_id'}),
     'sessions': frozenset({'space_id', 'current_space_id', 'active_space_id'}),
+    'space_sources': frozenset({'source_kind', 'folder_resource_id'}),
 }
 
 

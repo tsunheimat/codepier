@@ -2,8 +2,8 @@
   "sdk": "@modelcontextprotocol/ext-apps@2.0.3",
   "outputs": {
     "changes-v1.html": {
-      "bytes": 634837,
-      "sha256": "4395501355e67ef38cfb3c70baa7b3e3daf784bb4de20f7b1193e73e95f46107"
+      "bytes": 634850,
+      "sha256": "de113fcdd9df3e777f77cfb989bf2a50d15c1d23fca02d0acc93e01b462cfa2e"
     }
   }
 }

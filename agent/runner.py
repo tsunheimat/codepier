@@ -24,24 +24,17 @@ from agent.memory_relief import MemoryRelief
 from shared.core_contracts import CORE_REMOTE
 from agent.journal import Journal
 from agent.telemetry import AgentTelemetry
-from agent.artifacts import Artifacts
 from agent.searches import Searches
-from agent.computer import Computer
-from agent.computer_approvals import AgentApprovals
 from agent.lifecycle import LifecycleManager
-from agent.native_cli import NativeCLI
 from shared.agent_lifecycle import DEVICE_ACTIONS
-from shared.computer_diagnostics import safe_detail
-from shared.computer_contracts import COMPUTER_TOOLS
 from shared.build_info import BuildIdentity
 from agent.config import validate_config
 from agent.shell import execution_info
 from shared.contracts import TOOLS, MUTATING
 from shared.crypto import SecureChannel
 from shared.util import DevError, VERSION
-from shared.file_sources import safe_import_error_detail
 from shared.tool_protocol import advertisement, negotiate, validate_call_epoch
-from shared.execution_policy import enforce_argv, agent_blocks_codex, computer_denial, DENIAL_MESSAGE
+from shared.execution_policy import enforce_argv
 from shared.instance_lock import InstanceLock
 
 
@@ -58,14 +51,7 @@ class Agent:
             self.telemetry = AgentTelemetry(self.journal)
             self.build = BuildIdentity("agent")
             self.lifecycle = LifecycleManager(self.config_path, self.state_dir, lambda: self.config)
-            self.native = NativeCLI(self)
-            self.lifecycle.native_live = self.native.live
-            self.artifacts = Artifacts(self.engine)
             self.searches = Searches(self.engine)
-            self.computer_approvals = AgentApprovals(self.send)
-            self.computer = Computer(lambda: self.config, self.state_dir, self.journal, approvals=self.computer_approvals)
-            from agent.integrations import Integrations
-            self.integrations = Integrations(self)
             from agent.execution_sessions import SessionManager
             self.execution_sessions = SessionManager(self)
         except BaseException:
@@ -96,13 +82,9 @@ class Agent:
         self.kill_tasks: set[asyncio.Task] = set()
         self.finishing: set[str] = set()
         self.transfer_tasks = set()
-        self.integration_projects = {}
-        self.integration_tool_names = {}
         self.lifecycle.activity_check = self.check_maintenance_idle
 
     def check_maintenance_idle(self, operation_id):
-        if getattr(self.computer, 'session', None):
-            raise DevError('COMPUTER_BUSY', '请先结束桌面控制会话，再维护 Agent', 409)
         if self.execution_sessions.active():
             raise DevError('SESSIONS_BUSY', 'Close active execution Sessions before Runner maintenance', 409)
         busy = [key for key, task in self.jobs.items() if key != operation_id and not task.done()]
@@ -209,10 +191,6 @@ class Agent:
                         continue
                     # Do not pretend a hot-reloaded state_dir changed the open journal.
                     c["state_dir"] = str(self.state_dir)
-                    # Native services hold startup configuration. Defer these
-                    # complete groups instead of claiming a partial hot reload.
-                    for section in ('computer', 'integrations'):
-                        c[section] = copy.deepcopy(self.config[section])
                     if c == self.config:
                         old = current
                         continue
@@ -256,7 +234,7 @@ class Agent:
                       "execution_sessions": {"enabled": bool(config.get("sessions", {}).get("enabled")),
                           "persistent_shell": True, "pty": os.name == "posix"},
                       "management": self.lifecycle.describe(), "device_actions": self.lifecycle.actions(),
-                      "journal_id": self.journal.journal_id, "project_routing_protocol": 1, "delivery_protocol": 2, "cancel_pending_protocol": 1, "native_security_protocol": 1, "native_protocol": 1, "native_chat_protocol": 3, **advertisement(self.build.catalog_sha256)}))
+                      "journal_id": self.journal.journal_id, "project_routing_protocol": 1, "delivery_protocol": 2, "cancel_pending_protocol": 1, **advertisement(self.build.catalog_sha256)}))
         reply = channel.unpack(await asyncio.wait_for(socket.recv(), 10))
         if reply.get("type") != "ready":
             raise ValueError("面板未确认 Agent 身份")
@@ -270,7 +248,6 @@ class Agent:
         # heartbeat sends the outbox concurrently with the socket reader,
         # so result ACKs are processed during backlog recovery.
         heartbeat = asyncio.create_task(self.heartbeat())
-        native_sync = asyncio.create_task(self.native.sync())
         try:
             async for packet in socket:
                 data = channel.unpack(packet)
@@ -279,38 +256,6 @@ class Agent:
                     id = data.get("id", "")
                     if not isinstance(id, str) or not id or len(id) > 100:
                         raise ValueError("Invalid operation ID")
-                if kind == "native_ack":
-                    offsets = data.get("offsets", {})
-                    if isinstance(offsets, dict):
-                        self.native.offsets.update({k: v for k, v in offsets.items() if isinstance(k,str) and type(v) is int and v >= 0})
-                    continue
-                if kind == "native_request":
-                    if self.lifecycle.handoff_pending:
-                        await self.send({"type":"native_reply", "request_id":data.get("request_id"), "result":{"ok":False,"error":{"code":"AGENT_MAINTENANCE","message":"CodePier 正在交接更新，请稍后重试"}}})
-                    elif len(self.transfer_tasks) >= 8:
-                        await self.send({"type":"native_reply", "request_id":data.get("request_id"), "result":{"ok":False,"error":{"code":"CLI_BUSY","message":"控制通道繁忙"}}})
-                    else:
-                        task = asyncio.create_task(self.native.handle(data, socket))
-                        self.transfer_tasks.add(task)
-                        task.add_done_callback(self.transfer_done)
-                    continue
-                if kind == "computer_approval_decision":
-                    self.computer_approvals.decide(data)
-                    continue
-                if kind == "artifact_read":
-                    request_id=data.get("request_id")
-                    if self.lifecycle.handoff_pending:
-                        await self.send({"type":"artifact_chunk","request_id":request_id,"result":{"ok":False,"error":{"code":"AGENT_MAINTENANCE","message":"CodePier 正在安全切换，请稍后重试"}}})
-                        continue
-                    if not isinstance(request_id,str) or len(request_id)!=32:
-                        raise ValueError("Invalid artifact request ID")
-                    if len(self.transfer_tasks)>=4:
-                        await self.send({"type":"artifact_chunk","request_id":request_id,"result":{"ok":False,"error":{"code":"ARTIFACT_BUSY","message":"产物通道繁忙"}}})
-                    else:
-                        task=asyncio.create_task(self.send_artifact(data,socket))
-                        self.transfer_tasks.add(task)
-                        task.add_done_callback(self.transfer_done)
-                    continue
                 if kind == "call":
                     if id not in self.jobs:
                         task = asyncio.create_task(self.handle(data))
@@ -340,10 +285,6 @@ class Agent:
                 elif kind == "cancel_pending":
                     self.cancel_pending_call(id)
         finally:
-            self.computer_approvals.cancel()
-            native_sync.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await native_sync
             heartbeat.cancel()
             try:
                 with contextlib.suppress(asyncio.CancelledError):
@@ -446,7 +387,7 @@ class Agent:
                 async with asyncio.timeout(timeout) as timer:
                     # Imports publish one destination. A project-wide writer
                     # here also stalls unrelated projects under a mapped parent.
-                    if tool in CORE_REMOTE or tool in {'routed_exec', 'download_artifact'} or tool in PATH_READ_TOOLS:
+                    if tool in CORE_REMOTE or tool in {'routed_exec'} or tool in PATH_READ_TOOLS:
                         claims = claims_for(self.engine, tool, project, args, root)
                         await stack.enter_async_context(self.resources.slot(identifier, claims,
                             lambda blockers: self.phase(identifier, 'waiting_resource', blocked_by=blockers)))
@@ -547,12 +488,6 @@ class Agent:
                 project.update(_integration_owner=owner, _integration_admin=admin, _coding_owner=owner,
                     _coding_device=integration_context['device_id'], device_id=integration_context['device_id'],
                     _coding_scopes=integration_context.get('scopes', []))
-                self.integrations.remember_project(project)
-            if args.get('workspace_id'):
-                project = self.integrations.project(project, args)
-            self.integration_projects[id] = project
-            self.integration_tool_names[id] = tool
-            self.integrations.control.guard(tool, project)
             if not_after is not None and (type(not_after) not in {int, float} or not math.isfinite(not_after)):
                 raise DevError("INVALID_REQUEST", "操作期限必须是有限时间戳")
             if id in self.cancelled or self.journal.is_cancelled(id) or self.stop_event.is_set():
@@ -569,13 +504,8 @@ class Agent:
                 await self.send({'type': 'started', 'id': id})
                 result = await execute_settings(self, id, args, (execution_policy or {}).get('origin'))
             elif tool in DEVICE_ACTIONS:
-                if getattr(self.computer, 'session', None):
-                    raise DevError("COMPUTER_BUSY", "请先结束桌面控制会话，再更新、重启或卸载 Agent", 409)
                 if self.execution_sessions.active():
                     raise DevError("SESSIONS_BUSY", "Close execution Sessions before Runner maintenance", 409)
-                live_cli = self.native.live()
-                if live_cli:
-                    raise DevError("CLI_BUSY", "先显式停止原生会话，再更新、重启或卸载 Agent", 409, sessions=[{"id":r["id"],"project_id":r["project_id"]} for r in live_cli])
                 if any(job_id != id for job_id in self.jobs) or self.processes:
                     raise DevError("AGENT_BUSY", "设备仍有本机操作在执行；等待完成后再管理 Agent")
                 self.journal.mark_running(id)
@@ -591,23 +521,13 @@ class Agent:
                 self.journal.mark_running(id)
                 result = ({"build": self.build.describe(), "running_jobs": len(self.jobs), "telemetry_errors": self.telemetry.errors}
                           if tool == "agent_diagnostics" else execution_info(self.config, project, spec, root))
-            elif tool == 'session' or tool in {'exec', 'vps_artifact_stage', 'vps_tmux_probe'} and project.get('_vps_context'):
+            elif tool == 'session' or tool in {'exec', 'vps_artifact_stage'} and project.get('_vps_context'):
                 args = TOOLS[tool].model.model_validate(args).model_dump()
                 self.journal.mark_running(id)
                 await self.send({'type': 'started', 'id': id})
                 self.phase(id, 'executing')
                 result = await self.execute(id, tool, project, args)
-            elif tool in COMPUTER_TOOLS:
-                args = TOOLS[tool].model.model_validate(args).model_dump()
-                self.engine.root(project, tool in MUTATING and tool != "computer_session_close")
-                if agent_blocks_codex(self.config, project) and computer_denial(tool, args):
-                    raise DevError("CODEX_REMOTE_DISABLED", DENIAL_MESSAGE, 403)
-                self.journal.mark_running(id)
-                await self.send({"type": "started", "id": id})
-                self.phase(id, "executing")
-                result = await self.computer.execute(tool, project, args, not_after=not_after, operation_id=id,
-                    phase=lambda stage, **detail: self.phase(id, stage, **detail))
-            elif tool in {"routed_job_control", "tasks_list", "searches_get", "searches_cancel", 'readiness_get', 'lsp_status', 'browser_status', 'integration_control', 'validations_list', 'browser_close'}:
+            elif tool in {"routed_job_control", "tasks_list", "searches_get", "searches_cancel"}:
                 # Config/status queries do not read project contents. Keep them
                 # available while a shell owns the project and all workers are busy.
                 args = TOOLS[tool].model.model_validate(args).model_dump()
@@ -633,8 +553,6 @@ class Agent:
                         raise DevError("CANCELLED", "操作开始前已取消")
                     if not_after is not None and time.time() > not_after:
                         raise DevError("QUEUE_EXPIRED", "超过首次执行期限，尚未开始操作；请确认后重新提交")
-                    self.integrations.control.guard(tool, project)
-                    if args.get('workspace_id'): project = self.integrations.project(project, args)
                     current_root, _ = self.engine.root(project, tool in MUTATING)
                     if current_root != root:
                         raise DevError("ROOT_CHANGED", "排队期间项目根目录发生变化，请确认映射后重新提交")
@@ -642,8 +560,6 @@ class Agent:
                     await self.send({"type": "started", "id": id})
                     if id in self.cancelled or self.journal.is_cancelled(id) or self.stop_event.is_set():
                         raise DevError("CANCELLED", "操作开始前已取消")
-                    self.integrations.control.guard(tool, project)
-                    if args.get('workspace_id'): project = self.integrations.project(project, args)
                     current_root, _ = self.engine.root(project, tool in MUTATING)
                     if current_root != root:
                         raise DevError("ROOT_CHANGED", "项目根目录发生变化，请确认映射后重新提交")
@@ -654,14 +570,6 @@ class Agent:
             result = {"ok": False, "error": {"code": "CANCELLED" if self.journal.is_cancelled(id) else "INTERRUPTED", "message": "操作已取消" if self.journal.is_cancelled(id) else "Agent 进程被停止；检查本机结果后再决定是否重做"}}
         except DevError as exc:
             result = {"ok": False, "error": {"code": exc.code, "message": exc.message}}
-            if request.get('tool') == 'download_artifact':
-                result['error'].update(safe_import_error_detail(exc.details))
-            if isinstance(request.get('tool'), str) and request['tool'] in COMPUTER_TOOLS:
-                result['error'].update(safe_detail(exc.details))
-                if exc.details.get('next') == 'computer_observe':
-                    result['error']['next'] = 'computer_observe'
-                if exc.details.get('input_sent') is False:
-                    result['error']['input_sent'] = False
         except Exception as exc:
             # Pydantic model errors may include raw input (including passwords).
             from pydantic import ValidationError
@@ -697,31 +605,13 @@ class Agent:
         self.telemetry.starts.pop(id, None)
         self.pending_output.pop(id, None)
         self.finishing.discard(id)
-        self.integration_projects.pop(id, None)
-        self.integration_tool_names.pop(id, None)
         await self.send({"type": "result", "id": id, "result": result})
 
     def transfer_done(self,task):
         self.transfer_tasks.discard(task)
         if not task.cancelled():task.exception()
 
-    async def send_artifact(self,request,socket):
-        try:
-            work=asyncio.create_task(asyncio.to_thread(self.artifacts.chunk,request["project"],request["artifact_id"],request["offset"]))
-            try:data=await asyncio.shield(work)
-            except asyncio.CancelledError:
-                await work
-                raise
-            result={"ok":True,"data":data}
-        except DevError as exc:
-            result={"ok":False,"error":{"code":exc.code,"message":exc.message}}
-        except (OSError,KeyError,TypeError):
-            result={"ok":False,"error":{"code":"ARTIFACT_UNAVAILABLE","message":"产物快照不可读取"}}
-        if self.socket is socket:
-            await self.send({"type":"artifact_chunk","request_id":request["request_id"],"result":result})
-
     async def execute(self, id, tool, project, args):
-        from shared.integration_contracts import REMOTE_TOOLS
         if tool in {'routed_exec', 'routed_job_control'}:
             from agent.routed_execution import execute, control
             return await (execute if tool == 'routed_exec' else control)(self, id, project, args)
@@ -730,10 +620,6 @@ class Agent:
         if tool == 'vps_artifact_stage':
             from agent.vps_artifact_stage import execute_stage
             return await execute_stage(self, id, project, args)
-        if tool == 'vps_tmux_probe':
-            from agent.ssh_terminal_tmux import probe_remote_tmux
-            probed = await probe_remote_tmux(self, project, timeout_seconds=args['timeout_seconds'])
-            return {**probed, 'target': args['target']}
         if tool == 'exec':
             if args['task']:
                 from shared.contracts import Task
@@ -752,16 +638,10 @@ class Agent:
                 return await asyncio.shield(work)
             except asyncio.CancelledError:
                 return await work
-        if tool in REMOTE_TOOLS:
-            return await self.integrations.execute(id, tool, project, args)
         if tool in {"searches_start", "searches_get", "searches_cancel"}:
             method = self.searches.start if tool == "searches_start" else self.searches.get if tool == "searches_get" else self.searches.cancel
             params = (id, project, args) if tool == "searches_start" else (project, args)
             work=asyncio.create_task(asyncio.to_thread(method,*params))
-            try:return await asyncio.shield(work)
-            except asyncio.CancelledError:return await work
-        if tool == "artifacts_register":
-            work=asyncio.create_task(asyncio.to_thread(self.artifacts.register,id,project,args))
             try:return await asyncio.shield(work)
             except asyncio.CancelledError:return await work
         if tool == "shell_exec":
@@ -980,8 +860,6 @@ class Agent:
         connection = None
         delay = 1
         try:
-            await self.integrations.start()
-            self.computer.start_guard()
             if local_transport is None:
                 background.append(asyncio.create_task(self.watch_config()))
             background.append(asyncio.create_task(self.output_sender()))
@@ -1015,8 +893,6 @@ class Agent:
             if local_transport is not None:
                 await local_transport.close()
             await self.execution_sessions.close()
-            await self.computer.close()
-            await self.integrations.close()
             if connection is not None:
                 background.append(connection)
             for task in background:

@@ -118,7 +118,7 @@ class BuiltinHub:
                 'expected_version':0,'idempotency_key':uuid.uuid4().hex})
             assert response.status_code==200,response.text
         def create(kind,body):
-            path='/api/folders' if kind=='folders' else f'/api/spaces/{self.space_id}/{kind}'
+            path='/api/storage-pools' if kind=='storage-pools' else f'/api/spaces/{self.space_id}/{kind}'
             values={**body,'idempotency_key':uuid.uuid4().hex}
             response=self.client.post(path,json=values)
             if response.status_code==409 and response.json().get('error',{}).get('code')=='VALIDATION_PENDING':
@@ -131,9 +131,18 @@ class BuiltinHub:
                 response=self.client.post(path,json=values)
             assert response.status_code==201,response.text
             return response.json()
-        folder=create('folders',{'name':alias+' folder','device_id':device,
-            'device_path':str(root),'mode':mode,'allow_tasks':False})
-        source=create('sources',{'name':alias+' source','source_kind':'folder','folder_resource_id':folder['id'],'mode':mode})
+        pool=create('storage-pools',{
+            'name':alias+' pool',
+            'abstract_base':'/builtin/'+uuid.uuid4().hex[:8],
+            'default_fs_device_id':device,
+            'default_shell_device_id':None,
+            'shell_allowed_device_ids':[],
+            'confirmed_same_storage':True,
+            'mappings':[{'device_id':device,'path':str(root),'enabled':True}],
+        })
+        pool_mappings=self.client.get(f"/api/storage-pools/{pool['id']}/mappings").json()['mappings']
+        source=create('sources',{'name':alias+' source','pool_id':pool['id'],
+            'mapping_ids':[m['id'] for m in pool_mappings],'mode':mode,'allow_tasks':False})
         return create('projects',{'alias':alias,'source_id':source['id'],'subpath':'.'})
 
     def call(self, tool, **arguments):

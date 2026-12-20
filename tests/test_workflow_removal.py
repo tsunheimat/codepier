@@ -54,8 +54,7 @@ def test_facades_reject_retired_operations(env,facade,action):
 
 @pytest.mark.parametrize('selector,value',[('workflow_id','a'*32),('workflow_cursor',''),('evidence_offset',0)])
 def test_dashboard_rejects_retired_selectors(env,selector,value):
-    for name,args in [('workspace_status',{'project':'P',selector:value}),
-        ('workspace',{'operation':'dashboard','project':'P','options':{selector:value}}),
+    for name,args in [('workspace',{'operation':'dashboard','project':'P','options':{selector:value}}),
         ('project_query',{'operation':'dashboard','project':'P','options':{selector:value}})]:
         with pytest.raises(DevError) as denied:asyncio.run(env[0].invoke(name,args,env[1]))
         assert denied.value.code=='INVALID_ARGUMENTS'

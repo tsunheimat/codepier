@@ -146,7 +146,7 @@ def claims_for(engine, tool, project, args, root):
     if tool == 'edit' and args.get('changes'):
         paths = [change['path'] for change in args['changes']] + [change['destination'] for change in args['changes'] if change.get('destination')]
         return [Claim('agent', 'path', canonical_path(engine.path(root, path, False)), True, 'file') for path in paths]
-    if tool in {'read', 'write', 'edit', 'download_artifact'}:
+    if tool in {'read', 'write', 'edit'}:
         if tool == 'read' and isinstance(args.get('options'), dict) and args['options'].get('paths'):
             try:
                 return [Claim('agent', 'path', canonical_path(engine.path(root, p)), False, 'file') for p in args['options']['paths']]

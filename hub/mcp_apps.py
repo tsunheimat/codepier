@@ -36,7 +36,7 @@ def attach(result, name, args, value, public_url):
     if name != 'show_changes':
         return result
     binding = {'kind': 'changes', 'project': args.get('project', ''),
-        'workspace_id': args.get('workspace_id', ''), 'operation_id': value.get('operation_id'),
+        'operation_id': value.get('operation_id'),
         'review_ref': value.get('review_ref') or args.get('review_ref', ''), 'panel_url': public_url()}
     result['_meta'] = {**result.get('_meta', {}), 'com.codepier/binding': binding}
     return result

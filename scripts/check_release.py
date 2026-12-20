@@ -32,7 +32,7 @@ CREDENTIAL_PATTERNS = {
     'aws-access-id': re.compile(r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'),
     'api-secret': re.compile(r'\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}\b'),
 }
-TEXT_SUFFIXES = {'.py', '.js', '.mjs', '.css', '.html', '.json', '.md', '.txt',
+TEXT_SUFFIXES = {'.py', '.js', '.mjs', '.ts', '.tsx', '.css', '.html', '.json', '.md', '.txt',
                  '.sh', '.ps1', '.cmd', '.yml', '.yaml', '.toml', '.example', '.in'}
 
 

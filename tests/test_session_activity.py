@@ -16,7 +16,8 @@ from tests.current_model import CurrentModel
 
 
 def execution_connection(app,client):
-    app.state.store.execute("UPDATE folders SET allow_tasks=1 WHERE id='audit-folder'")
+    app.state.store.execute("UPDATE storage_mappings SET allow_tasks=1 WHERE id='map_audit-folder'")
+    app.state.store.execute("UPDATE storage_pools SET default_shell_device_id='device',shell_allowed_device_ids='[\"device\"]' WHERE id='pool_audit-folder'")
     app.state.store.execute("UPDATE space_sources SET allow_tasks=1 WHERE id='audit-folder'")
     app.state.store.execute("UPDATE devices SET info=? WHERE id='device'",(json.dumps({'shell_enabled':True}),))
     profile=make_profile(client,{'project_rules':[{'projects':['project'],'actions':['read','execute']}]},space='audit-space')

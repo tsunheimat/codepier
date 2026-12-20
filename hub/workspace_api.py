@@ -15,7 +15,7 @@ from hub.workspace_mutations import mutate
 from hub.workspace_resources import owned_resource, checked_version
 from hub.workspace_sources import source_views, select_view, fingerprint
 from shared.workspace_contracts import (WorkspaceModel, StoragePoolInput, StorageMappingInput,
-    SourceInput, FolderInput, ProjectInput, ShellSettings, relative_path)
+    SourceInput, ProjectInput, ShellSettings, relative_path)
 from shared.routing_contracts import SpaceExecutionSettings
 from shared.util import DevError
 
@@ -39,10 +39,6 @@ class MappingSave(StorageMappingInput, Change):
 
 
 class SourceSave(SourceInput, Change):
-    pass
-
-
-class FolderSave(FolderInput, Change):
     pass
 
 
@@ -167,35 +163,6 @@ def make_workspace_router(auth, runtime):
     @database_endpoint(store)
     def bind_device(device_id: str,request: Request,body: DeviceBindingSave):
         return resources.bind_device(auth.panel(request,True),device_id,body)
-
-    @router.get('/api/folders')
-    @database_endpoint(store)
-    def inventory_folders(request: Request):
-        return {'folders':resources.inventory(auth.panel(request),'folders')}
-
-    @router.post('/api/folders',status_code=201)
-    async def create_folder(request: Request,body: FolderSave):
-        principal=await store.run(auth.panel,request,True)
-        return await resources.validated_save('folder',principal,body,reauthenticate=lambda:auth.panel(request,True))
-
-    @router.put('/api/folders/{folder_resource_id}')
-    async def update_folder(folder_resource_id: str,request: Request,body: FolderSave):
-        principal=await store.run(auth.panel,request,True)
-        return await resources.validated_save('folder',principal,body,folder_resource_id,reauthenticate=lambda:auth.panel(request,True))
-
-    @router.delete('/api/folders/{folder_resource_id}')
-    @database_endpoint(store)
-    def remove_folder(folder_resource_id: str,request: Request,expected_version: int=Query(ge=1)):
-        with store.transaction():
-            principal=auth.panel(request,True)
-            row=owned_resource(store,principal,'folders',folder_resource_id)
-            checked_version(row,expected_version)
-            if store.one('SELECT id FROM space_sources WHERE folder_resource_id=? LIMIT 1',(folder_resource_id,)):
-                raise DevError('FOLDER_IN_USE','Remove workspace source imports before removing this Folder',409)
-            store.db.execute('DELETE FROM folders WHERE id=?',(folder_resource_id,))
-            iam.audit(store,principal,'folder.removed',folder_resource_id,detail={'files_deleted':False})
-            resources.changed(principal,folder_resource_id)
-        return {'id':folder_resource_id,'files_deleted':False}
 
     @router.get('/api/spaces/{space_id}/sources')
     @database_endpoint(store)

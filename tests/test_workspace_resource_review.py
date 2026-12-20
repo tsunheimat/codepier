@@ -9,12 +9,30 @@ import pytest
 from hub import iam
 from hub.principal import Principal
 from hub.workspace_api import PoolSave, ProjectSave, SourceSave
+from hub.workspace_resources import WorkspaceResources
 from hub.workspace_sources import resolve_shell, select_view, source_views
 from shared.util import DevError
 from shared.workspace_contracts import SourceInput
 from tests.current_model import CurrentModel
-from tests.test_filesystem_sources import resources  # noqa: F401
+from tests.workspace_fixtures import WorkspaceFixture
 from tests.test_workspace_http import web  # noqa: F401
+
+
+@pytest.fixture
+def resources(tmp_path):
+    from types import SimpleNamespace
+    ws=WorkspaceFixture(tmp_path/'hub')
+    ws.store.execute('DELETE FROM space_devices')
+    calls=[]
+    async def dispatch(tool,args,project,principal,**kwargs):
+        calls.append((project['device_id'],project['root']))
+        return {'root':project['root'],'writable':True,'allow_tasks':True}
+    runtime=SimpleNamespace(store=ws.store,dispatch=dispatch,publish=lambda *a,**k:None,wake_delivery=lambda:None)
+    service=WorkspaceResources(runtime)
+    try:
+        yield ws,service,calls
+    finally:
+        ws.close()
 
 
 def source_request(client, identifier='folder', **changes):
@@ -43,18 +61,14 @@ def validation_stub(app, monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize('broken',['offline','pool','mapping','device','folder'])
+@pytest.mark.parametrize('broken',['offline','pool','mapping','device'])
 def test_deactivation_needs_no_runner_or_resolvable_dependencies(web,monkeypatch,tmp_path,broken):
     client,app=web;store=app.state.store
     identifier='folder'
-    if broken=='folder':
-        identifier=CurrentModel(store).folder('direct',space='alice',device='a',path=tmp_path)
-        store.execute("UPDATE projects SET source_id='direct' WHERE id='project'")
     body=source_request(client,identifier,enabled=False)
     if broken=='pool':store.execute("UPDATE storage_pools SET enabled=0 WHERE id='pool'")
     elif broken=='mapping':store.execute("UPDATE storage_mappings SET enabled=0 WHERE id='map_b'")
     elif broken=='device':store.execute("UPDATE devices SET enabled=0 WHERE id='a'")
-    elif broken=='folder':store.execute("UPDATE folders SET enabled=0 WHERE id='direct'")
     async def forbidden(*args,**kwargs):
         pytest.fail('Deactivation must not dispatch Runner validation or work')
     monkeypatch.setattr(app.state.runtime,'dispatch',forbidden)
@@ -152,25 +166,15 @@ async def test_deactivation_preserves_running_receipt_and_original_target(resour
     assert calls==[]
 
 
-@pytest.mark.parametrize('kind',['pool_create','folder_create','folder_update'])
+@pytest.mark.parametrize('kind',['pool_create'])
 def test_global_inventory_http_replay_returns_original_receipt_without_validation(web,monkeypatch,kind):
     client,app=web;store=app.state.store
     store.execute("UPDATE iam_users SET instance_admin=0 WHERE user_id='alice'")
     calls=validation_stub(app,monkeypatch)
-    if kind=='pool_create':
-        path='/api/storage-pools';method='POST';table='storage_pools'
-        body={'name':'Replay pool','abstract_base':'/storage/replay','default_fs_device_id':'a',
-              'default_shell_device_id':'b','mappings':[{'device_id':d,'path':'/mnt/'+d} for d in ('a','b')],
-              'confirmed_same_storage':True,'idempotency_key':uuid.uuid4().hex}
-    else:
-        path='/api/folders';method='POST';table='folders'
-        body={'name':'Replay folder','device_id':'a','device_path':'/mnt/a/replay','mode':'write',
-              'allow_tasks':True,'idempotency_key':uuid.uuid4().hex}
-        if kind=='folder_update':
-            initial=client.post(path,json=body)
-            assert initial.status_code==201,initial.text
-            path+='/'+initial.json()['id'];method='PUT'
-            body={**body,'name':'Updated folder','expected_version':initial.json()['version'],'idempotency_key':uuid.uuid4().hex}
+    path='/api/storage-pools';method='POST';table='storage_pools'
+    body={'name':'Replay pool','abstract_base':'/storage/replay','default_fs_device_id':'a',
+          'default_shell_device_id':'b','mappings':[{'device_id':d,'path':'/mnt/'+d} for d in ('a','b')],
+          'confirmed_same_storage':True,'idempotency_key':uuid.uuid4().hex}
     first=client.request(method,path,json=body)
     assert first.status_code in {200,201},first.text
     saved=first.json();before=list(calls)

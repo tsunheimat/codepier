@@ -41,7 +41,7 @@ def test_fresh_init_defaults_to_execution_with_explicit_opt_out(installation, mo
     assert data['shell']['enabled'] is enabled
     assert data['shell']['projects'] == (['*'] if enabled else [])
     assert data['allowed_roots'][0]['allow_tasks'] is enabled
-    assert data['computer']['enabled'] is False
+    assert 'computer' not in data
     assert {key: data[key] for key in identity} == identity
     assert identity['secret'] not in result.stdout
     assert 'Shell / 目录任务' in result.stdout
@@ -70,7 +70,7 @@ def test_legacy_missing_shell_is_not_migrated_to_enabled(installation):
     # The legacy schema permits this field to be absent and preserves that absence.
     assert 'allow_tasks' not in validated['allowed_roots'][0]
     assert validated['allowed_roots'][0].get('allow_tasks', False) is False
-    assert validated['computer']['enabled'] is False
+    assert 'computer' not in validated
 
 
 def test_configure_full_preserves_identity_and_read_only_root(installation):
@@ -88,7 +88,7 @@ def test_configure_full_preserves_identity_and_read_only_root(installation):
     assert after['tasks'] == data['tasks']
     assert after['allowed_roots'][0]['allow_tasks'] is True
     assert after['allowed_roots'][1] == data['allowed_roots'][1]
-    assert after['computer']['enabled'] is False
+    assert 'computer' not in after
 
 
 @pytest.mark.parametrize('platform', ['posix', 'windows'])

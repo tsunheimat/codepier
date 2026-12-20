@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import base64
 from shared.crypto import digest
-from shared.computer_media import normalize_content
+from shared.mcp_media import normalize_content
 from shared.util import DevError
 
 OUTPUT_BYTES = 50 * 1024

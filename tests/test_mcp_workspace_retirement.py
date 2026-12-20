@@ -15,9 +15,7 @@ def test_text_catalog_keeps_core_queries_identity_and_attachment_contract(profil
         assert 'openai/ui' not in item['_meta']
         assert 'openai/outputTemplate' not in item['_meta']
         assert 'resourceUri' not in item['_meta'].get('ui', {})
-    assert definitions['write']['_meta']['openai/fileParams'] == ['file']
     assert help_result('workspace', 'context')['scope'] == 'read'
-    assert help_result('write', 'import')['scope'] == 'write'
 
 def test_retired_opener_uses_existing_migration_error_contract():
     assert REPLACED_MCP_TOOLS['workbench'] == 'project_query'

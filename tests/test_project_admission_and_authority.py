@@ -32,7 +32,7 @@ def test_slow_validation_reuses_actual_operation_and_commits_only_once(api):
     assert not store.one("SELECT id FROM projects WHERE alias='NewMapping'")
     original=store.one('SELECT payload FROM operations WHERE id=?',(one['operation_id'],))
     request=json.loads(store.decrypt(original['payload']))
-    root=str(Path(store.one("SELECT device_path FROM folders WHERE id='audit-folder'")['device_path'])/'candidate')
+    root=str(Path(store.one("SELECT path FROM storage_mappings WHERE id='map_audit-folder'")['path'])/'candidate')
     assert request['project']['root']==root
     store.execute("UPDATE operations SET state='succeeded',result=? WHERE id=?",(
         json.dumps({'ok':True,'data':{'root':root,'writable':True,'allow_tasks':False}}),one['operation_id']))
@@ -66,7 +66,7 @@ def test_validation_cannot_commit_after_authority_or_target_changes(api,monkeypa
         else client.post(SPACE+'/projects',json=body))
     assert response.status_code in {401,409},response.text
     expected={'project':'VERSION_CHANGED','alias':'ALIAS_EXISTS',
-        'device':'SOURCE_DEVICE_UNAVAILABLE','login':'UNAUTHENTICATED'}
+        'device':'SOURCE_UNAVAILABLE','login':'UNAUTHENTICATED'}
     if change=='login':assert response.status_code==401
     else:assert response.json()['error']['code']==expected[change]
     if change=='project':
@@ -96,20 +96,3 @@ def test_retired_app_resource_is_rejected_without_redirect_or_readable_notice(ap
     result=response.json()
     assert result['error']['code']==-32002 and 'result' not in result
     assert 'location' not in response.headers
-
-
-def test_browser_offline_is_rejected_before_an_operation_exists(api,monkeypatch):
-    app,client,_=api
-    # A source may allow execution while the Runner is offline. Bypass only
-    # browser-provider discovery in this fixture, not identity or admission.
-    app.state.store.execute("UPDATE folders SET allow_tasks=1 WHERE id='audit-folder'")
-    app.state.store.execute("UPDATE space_sources SET allow_tasks=1 WHERE id='audit-folder'")
-    app.state.store.execute("UPDATE devices SET info=? WHERE id='device'",(json.dumps({'shell_enabled':True}),))
-    monkeypatch.setattr(app.state.runtime.integrations,'guard',lambda *_a,**_k:None)
-    response=client.post('/api/tools/call',json={'tool':'browser_open','arguments':{
-        'project':'project','url':'https://example.test/','idempotency_key':'offline-fixture-only'}})
-    assert response.status_code==409,response.text
-    error=response.json()['error']
-    assert error['code']=='COMPUTER_OFFLINE' and error['admitted'] is False
-    assert not error.get('operation_id')
-    assert not app.state.store.one("SELECT id FROM operations WHERE idem='offline-fixture-only'")

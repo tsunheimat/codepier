@@ -38,7 +38,7 @@ def test_auth_failure_has_ingress_id_before_activity(api, events):
     assert [e["stage"] for e in events] == ["received", "authenticate", "rejected", "response_started", "finished"]
     assert all(e["request_id"] == rid for e in events)
     assert SECRET not in json.dumps(events)
-    assert app.state.store.one("SELECT COUNT(*) AS n FROM mcp_activity")["n"] == 0
+    assert app.state.store.one("SELECT COUNT(*) AS n FROM audit_activity")["n"] == 0
     assert "X-CodePier-Request-ID" in response.headers["Access-Control-Expose-Headers"]
 
 
@@ -52,7 +52,7 @@ def test_malformed_body_is_redacted_before_activity(api, events, payload):
     assert response.status_code == 400
     assert events[-1]["outcome"] == "protocol_error"
     assert not any(e["stage"] == "invoke_started" for e in events)
-    assert app.state.store.one("SELECT COUNT(*) AS n FROM mcp_activity")["n"] == 0
+    assert app.state.store.one("SELECT COUNT(*) AS n FROM audit_activity")["n"] == 0
     assert pat not in json.dumps(events)
 
 
@@ -63,7 +63,7 @@ def test_oversized_body_id_precedes_authentication(api, events):
     assert response.status_code == 413
     assert [e["stage"] for e in events] == ["received", "response_started", "finished"]
     assert events[-1]["outcome"] == "http_error"
-    assert not app.state.store.all("SELECT * FROM mcp_activity")
+    assert not app.state.store.all("SELECT * FROM audit_activity")
 
 
 @pytest.mark.parametrize("field", ["id", "method", "tool"])
@@ -94,7 +94,7 @@ def test_modern_metadata_activity_and_logs_share_server_id(api, events):
         "X-CodePier-Request-ID": SECRET, **request_headers(body)})
     rid = identifier(response)
     assert response.json()["result"]["_meta"]["com.codepier/requestId"] == rid
-    row = app.state.store.one("SELECT * FROM mcp_activity ORDER BY id DESC LIMIT 1")
+    row = app.state.store.one("SELECT * FROM audit_activity ORDER BY id DESC LIMIT 1")
     assert row["request_id"] == rid
     assert all(e["request_id"] == rid for e in events)
     stages = [e["stage"] for e in events]

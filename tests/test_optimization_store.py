@@ -286,15 +286,13 @@ def test_invalid_startup_config_does_not_create_state(tmp_path, monkeypatch, set
 
 def test_mutating_catalog_is_computed_after_all_registrations():
     from shared.contracts import MUTATING, READ_WITH_SCOPE, TOOLS
-    from shared.computer_contracts import COMPUTER_READ_TOOLS
-    expected = {name for name, tool in TOOLS.items() if tool.scope != "read" and name not in COMPUTER_READ_TOOLS and name not in READ_WITH_SCOPE}
+    expected = {name for name, tool in TOOLS.items() if tool.scope != "read" and name not in READ_WITH_SCOPE}
     assert MUTATING == expected
 
 
 def test_process_catalog_contains_only_registered_process_tools():
     from shared.contracts import PROCESS_TOOLS, TOOLS
     assert PROCESS_TOOLS == {'tasks_run', 'shell_exec', 'exec',
-                             'routed_exec', 'routed_job_control', 'session',
-                             'validation_run', 'lsp_query', 'worktrees_create', 'worktrees_remove'}
+                             'routed_exec', 'routed_job_control', 'session'}
     assert TOOLS['routed_exec'].scope == TOOLS['routed_job_control'].scope == 'execute'
     assert PROCESS_TOOLS <= TOOLS.keys()

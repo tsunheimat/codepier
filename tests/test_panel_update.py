@@ -367,7 +367,7 @@ def test_production_hub_maintenance_and_health(tmp_path,monkeypatch):
         assert client.get('/oauth/authorize').status_code==503
         assert client.get('/api/panel-update/status').status_code==401
         assert client.get('/agent/manifest.json').status_code==200
-        assert client.get('/static/panel-update.js').status_code==200
+        assert client.get('/static/core/bundle.js').status_code==200
         with pytest.raises(Exception):
             with client.websocket_connect('/agent/ws/not-a-device'): pass
         with pytest.raises(DevError): app.state.runtime.panel_maintenance.guard()

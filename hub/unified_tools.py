@@ -90,7 +90,7 @@ _EXAMPLES: dict[tuple[str, str, str], dict[str, Any]] = {
         "action": "session",
         "view": "open",
         "target": _VPS,
-        "args": {"mode": "pty", "persistence": "tmux"},
+        "args": {"mode": "pty"},
         "idempotency_key": _KEY,
     },
     ("act", "session", "status"): {
@@ -98,16 +98,11 @@ _EXAMPLES: dict[tuple[str, str, str], dict[str, Any]] = {
         "view": "status",
         "args": {"session_id": _OP_ID},
     },
-    ("act", "vps_tmux_probe", "probe"): {
-        "action": "vps_tmux_probe",
-        "target": _VPS,
-        "idempotency_key": _KEY,
-    },
     ("act", "vps_stage", "stage"): {
         "action": "vps_stage",
         "project": _PROJECT,
+        "path": "dist/release.tar.gz",
         "target": _VPS,
-        "args": {"artifact_id": _OP_ID},
         "idempotency_key": _KEY,
     },
     ("act", "cancel", "cancel"): {"action": "cancel", "ids": [_OP_ID]},
@@ -115,13 +110,6 @@ _EXAMPLES: dict[tuple[str, str, str], dict[str, Any]] = {
         "action": "rch_job",
         "project": _PROJECT,
         "args": {"original_operation_id": _OP_ID, "action": "observe"},
-        "idempotency_key": _KEY,
-    },
-    ("act", "lsp", "query"): {
-        "action": "lsp",
-        "project": _PROJECT,
-        "path": "hub/mcp.py",
-        "args": {"action": "definition", "line": 1, "column": 1},
         "idempotency_key": _KEY,
     },
     ("act", "mcp", "call"): {
@@ -158,11 +146,9 @@ _GUIDES: dict[tuple[str, str], str] = {
         "Operate persistent shells or interactive PTYs on the original local or saved VPS target "
         "(views: open, exec, read, write, resize, signal, status, close)."
     ),
-    ("act", "vps_tmux_probe"): "Probe verified tmux availability and version on an authorized saved VPS over Runner OpenSSH.",
-    ("act", "vps_stage"): "Stage an immutable registered artifact to an authorized VPS over Runner OpenSSH batch SFTP with SHA-256 readback verification.",
+    ("act", "vps_stage"): "Stage a project file to an authorized VPS over Runner OpenSSH batch SFTP with SHA-256 readback verification.",
     ("act", "cancel"): "Request cooperative cancellation for operation IDs (ids=[...]) or incremental searches (view='search').",
     ("act", "rch_job"): "Observe, recover, or cancel an original RCH test job (args.original_operation_id) without replaying the test.",
-    ("act", "lsp"): "Run a language-server query (args.action: definition, references, hover, symbols) on an execution-authorized project.",
     ("act", "mcp"): "Invoke an authorized on-demand external MCP tool via args={alias, tool, arguments} after inspecting its schema with query(action='mcp').",
 }
 
@@ -230,9 +216,6 @@ def connection_capabilities(store, principal, *, gateway_enabled: bool | None = 
         or ("projects.create" in scopes)
         or any("projects.create" in r.actions for r in policy.source_rules)
     )
-    has_computer = ("computer" in scopes) or any(
-        "computer" in r.actions for r in policy.project_rules
-    )
     has_on_demand_mcp = bool(on_demand_mcp_aliases(store, principal, gateway_enabled=gateway_enabled))
     return {
         "read": "read" in scopes,
@@ -243,7 +226,6 @@ def connection_capabilities(store, principal, *, gateway_enabled: bool | None = 
         "execute_any": has_project_execute or has_vps,
         "sources": has_sources,
         "project_create": has_project_create,
-        "computer": has_computer,
         "on_demand_mcp": has_on_demand_mcp,
     }
 
@@ -273,18 +255,15 @@ def visible_directory(store=None, principal=None, *, gateway_enabled: bool | Non
             "changes",
             "history",
             "symbols",
-            "artifacts",
             "search",
-            "skills",
             "tasks",
-            "worktrees",
         } and not caps["project_read"]:
             continue
         if act == "project" and not caps["project_read"]:
-            visible["query"][act] = ["list", "dashboard"]
+            visible["query"][act] = ["list"]
             continue
         if act == "job" and not caps["project_read"]:
-            visible["query"][act] = ["list", "get", "wait", "trace", "diagnostics", "activity"]
+            visible["query"][act] = ["list", "get", "wait", "trace", "diagnostics"]
             continue
         visible["query"][act] = list(views)
 
@@ -293,21 +272,17 @@ def visible_directory(store=None, principal=None, *, gateway_enabled: bool | Non
             "edit",
             "restore",
             "checkpoint",
-            "import",
-            "artifact",
             "knowledge",
             "baseline",
         } and not caps["project_write"]:
             continue
-        if act in {"worktree", "rch_job", "validate", "lsp"} and not caps["project_execute"]:
+        if act in {"rch_job"} and not caps["project_execute"]:
             continue
         if act in {"exec", "session", "cancel"} and not caps["execute_any"]:
             continue
-        if act in {"vps_tmux_probe", "vps_stage"} and not caps["vps"]:
+        if act in {"vps_stage"} and not (caps["vps"] and caps["project_read"]):
             continue
         if act == "project_create" and not caps["project_create"]:
-            continue
-        if act == "gui" and not caps["computer"]:
             continue
         if act == "mcp" and not caps["on_demand_mcp"]:
             continue
@@ -373,9 +348,9 @@ def unified_instructions(store, principal, *, gateway_enabled: bool | None = Non
         parts.append(
             "All interactive shell/PTY operations (including status and read) use act(action='session', view=...)."
         )
-    if "vps_tmux_probe" in a_acts:
+    if "vps_stage" in a_acts:
         parts.append(
-            "Use act(action='vps_tmux_probe', target='vps:<id>') to probe remote tmux support and act(action='vps_stage', ...) for verified SFTP staging."
+            "Use act(action='vps_stage', ...) for SHA-256-verified OpenSSH SFTP staging."
         )
     if "job" in q_acts:
         parts.append(
@@ -393,12 +368,11 @@ def unified_instructions(store, principal, *, gateway_enabled: bool | None = Non
 
 
 _QUERY_TOP_FIELDS = frozenset(
-    {"project", "workspace_id", "path", "offset", "limit", "ids", "idempotency_key"}
+    {"project", "path", "offset", "limit", "ids", "idempotency_key"}
 )
 _ACT_TOP_FIELDS = frozenset(
     {
         "project",
-        "workspace_id",
         "path",
         "expected_sha256",
         "content",
@@ -408,19 +382,15 @@ _ACT_TOP_FIELDS = frozenset(
         "target",
         "timeout_seconds",
         "ids",
-        "file",
         "idempotency_key",
     }
 )
 _SESSION_VIEW_ALLOWED: dict[str, set[str]] = {
     "open": {
         "project",
-        "workspace_id",
         "target",
         "execution_device_id",
         "mode",
-        "persistence",
-        "tmux_session_id",
         "shell",
         "cwd",
         "env",
@@ -751,15 +721,11 @@ _STRING_NEXT_MAP: dict[str, str] = {
     "project_query": "query",
     "searches_get": "query",
     "fs_read": "query",
-    "skills_list": "query",
-    "skills_read": "query",
     "tasks_list": "query",
     "project_knowledge_query": "query",
     "project_knowledge_build": "act",
     "shell_exec": "act",
     "exec": "act",
-    "computer_observe": "act",
-    "computer_session_open": "act",
 }
 
 _REVERSE_UNIFIED: dict[tuple[str, str | None], tuple[str, str, str]] = {}

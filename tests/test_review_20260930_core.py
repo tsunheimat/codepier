@@ -8,41 +8,9 @@ from dataclasses import replace
 
 import pytest
 
-from agent import incoming_artifacts as incoming
 from agent.resource_queue import Claim, canonical_path, claims_for
-from shared.file_sources import safe_import_error_detail
 from shared.util import DevError
-from tests.review_support import DATA, Peer, download, eventually, local_agent, project, request, runtime, waiting
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('tool', ['write', 'fs_write'])
-async def test_slow_import_does_not_hold_global_write_lock(local_agent, monkeypatch, tool):
-    agent, root = local_agent
-    started, release = threading.Event(), threading.Event()
-
-    def stream(*args):
-        started.set()
-        assert release.wait(10)
-        yield DATA
-
-    monkeypatch.setattr(incoming, 'download_chunks', stream)
-    call = download(root)
-    job = asyncio.create_task(agent.handle(call))
-    try:
-        await eventually(started.is_set)
-        sibling = root / 'other-project'
-        sibling.mkdir()
-        write = request(sibling, tool, path='new.txt', content='progress',
-                        expected_sha256='new', idempotency_key=uuid.uuid4().hex)
-        await asyncio.wait_for(agent.handle(write), 2)
-        assert agent.journal.status(write['id'])['result']['ok']
-        assert (sibling / 'new.txt').read_text() == 'progress'
-        assert not job.done()
-    finally:
-        release.set()
-        await asyncio.wait_for(job, 3)
-    assert agent.journal.status(call['id'])['result']['ok']
+from tests.review_support import Peer, eventually, local_agent, project, request, runtime, waiting
 
 
 @pytest.mark.asyncio
@@ -204,80 +172,6 @@ def test_macos_case_aliases_share_claims_including_missing_files(local_agent, mo
     assert canonical_path(root / 'Distinct.txt') == canonical_path(root / 'distinct.txt')
 
 
-def test_dns_timeout_has_bounded_outstanding_workers(monkeypatch):
-    release = threading.Event()
-    slots = threading.BoundedSemaphore(2)
-    entered = []
-    monkeypatch.setattr(incoming, '_DNS_SLOTS', slots)
-
-    def blocked(*args, **kwargs):
-        entered.append(threading.current_thread())
-        assert release.wait(3)
-        return []
-
-    monkeypatch.setattr(incoming.socket, 'getaddrinfo', blocked)
-    try:
-        for _ in range(3):
-            started = time.monotonic()
-            with pytest.raises(DevError) as error:
-                incoming.resolve_addresses('files.oaiusercontent.com', 443, started + .05)
-            assert error.value.code == 'ARTIFACT_TIMEOUT'
-            assert error.value.details['request_sent'] is False
-            assert time.monotonic() - started < 1
-        assert len(entered) == 2
-        assert all(thread.daemon for thread in entered)
-    finally:
-        release.set()
-        for thread in entered:
-            thread.join(1)
-    assert slots.acquire(blocking=False)
-    assert slots.acquire(blocking=False)
-    slots.release()
-    slots.release()
-
-
-@pytest.mark.asyncio
-async def test_import_diagnostics_survive_agent_replay_and_hub_receipt(local_agent, runtime, monkeypatch):
-    agent, root = local_agent
-    hub, principal = runtime
-    call = download(root)
-    secret = 'DO_NOT_LEAK_SOURCE_TICKET'
-
-    def fail(*args):
-        raise DevError('ARTIFACT_DOWNLOAD_FAILED', 'source rejected', 502,
-                       source_host='files.oaiusercontent.com', source_scheme='https',
-                       reason='source_access_or_expiry', stage='response', http_status=403,
-                       request_sent=True, recovery='refresh_native_file',
-                       download_url='https://files.oaiusercontent.com/private?sig=' + secret,
-                       file_id=secret, unexpected=secret)
-
-    monkeypatch.setattr(incoming, 'download_chunks', fail)
-    await agent.handle(call)
-    first = agent.journal.status(call['id'])['result']
-    await agent.handle(call)
-    assert agent.journal.status(call['id'])['result'] == first
-    assert first['error']['recovery'] == 'refresh_native_file'
-    assert first['error']['http_status'] == 403
-    receipt = await hub.invoke('download_artifact', {**call['args'], 'project': 'Imago'}, principal)
-    row = hub.store.one('SELECT * FROM operations WHERE id=?', (receipt['operation_id'],))
-    hub.complete(row, first)
-    recovered = hub.operation(receipt['operation_id'], principal)
-    assert recovered['result']['error']['request_sent'] is True
-    assert recovered['result']['error']['source_host'] == 'files.oaiusercontent.com'
-    assert secret not in json.dumps(recovered)
-    assert not (root / call['args']['path']).exists()
-
-
-@pytest.mark.parametrize('detail', [
-    {'reason': ['dns_failed'], 'http_status': True, 'request_sent': 'false'},
-    {'source_host': 'https://host.invalid/private?secret=yes', 'recovery': 'secret-value',
-     'stage': 'private/path', 'source_scheme': 'x' * 100},
-])
-def test_import_diagnostic_whitelist_rejects_raw_unbounded_details(detail):
-    assert safe_import_error_detail(detail) == {}
-
-
-
 @pytest.mark.parametrize('status', ['missing', 'accepted', 'retryable', 'running', 'done', 'finishing'])
 def test_revocation_fence_is_atomic_and_never_kills_started_work(local_agent, status):
     from unittest.mock import Mock
@@ -319,7 +213,7 @@ async def test_revoked_ambiguous_delivery_fences_only_capable_agent(runtime, cap
     identifier = receipt['operation_id']
     hub.store.execute('UPDATE operations SET attempts=1,accepted_at=? WHERE id=?',
                       (time.time() if accepted_ack else None, identifier))
-    hub.store.execute("UPDATE folders SET device_path='/tmp/revoked-mapping',version=version+1 WHERE id=(SELECT source_id FROM projects WHERE id='proj')")
+    hub.store.execute("UPDATE storage_mappings SET path='/tmp/revoked-mapping',version=version+1 WHERE pool_id=(SELECT pool_id FROM space_sources WHERE id=(SELECT source_id FROM projects WHERE id='proj'))")
     peer = Peer(capability)
     hub.connections['dev'] = peer
     await hub.deliver(identifier)
@@ -341,7 +235,7 @@ async def test_revoked_ambiguous_delivery_fences_only_capable_agent(runtime, cap
 async def test_revocation_before_delivery_never_sends_conditional_or_real_call(runtime):
     hub, principal = runtime
     receipt = await hub.invoke('fs_read', {'project': 'Imago', 'path': 'file'}, principal)
-    hub.store.execute("UPDATE folders SET device_path='/tmp/revoked-mapping',version=version+1 WHERE id=(SELECT source_id FROM projects WHERE id='proj')")
+    hub.store.execute("UPDATE storage_mappings SET path='/tmp/revoked-mapping',version=version+1 WHERE pool_id=(SELECT pool_id FROM space_sources WHERE id=(SELECT source_id FROM projects WHERE id='proj'))")
     peer = Peer(1)
     hub.connections['dev'] = peer
     await hub.deliver(receipt['operation_id'])

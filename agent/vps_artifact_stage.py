@@ -236,28 +236,18 @@ def _sftp_quote(path: str) -> str:
     return f'"{path}"'
 
 
-def _verify_local_snapshot(agent, record: dict) -> tuple[Path, StageArtifact]:
-    artifact = StageArtifact(record["artifact_id"], record["sha256"], int(record["bytes"]))
-    with agent.artifacts.lock, agent.journal.lock:
-        row = agent.journal.db.execute(
-            "SELECT * FROM artifact_snapshots WHERE id=?", (artifact.artifact_id,)
-        ).fetchone()
-    if not row:
-        raise DevError("ARTIFACT_NOT_FOUND", "当前 Runner 未找到已登记的产物快照", 404)
-    if row["expires"] <= time.time():
-        raise DevError("ARTIFACT_EXPIRED", "产物快照已过期，请重新登记", 410)
-    if row["sha256"] != artifact.sha256 or int(row["bytes"]) != artifact.size:
-        raise _digest_failure()
-    snapshot = agent.artifacts.directory / (artifact.artifact_id + ".bin")
+def _verify_local_file(agent, project: dict, rel_path: str) -> tuple[Path, StageArtifact]:
+    root, _ = agent.engine.root(project)
+    resolved = agent.engine.path(root, rel_path, False)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(snapshot, flags)
+        fd = os.open(resolved, flags)
     except OSError as exc:
-        raise DevError("ARTIFACT_UNREADABLE", "无法打开本地产物快照", 409) from exc
+        raise DevError("FILE_UNREADABLE", "無法打開本地專案檔案進行傳送", 409) from exc
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != artifact.size:
-            raise DevError("ARTIFACT_CORRUPT", "本地产物快照不完整", 409)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_STAGE_BYTES:
+            raise DevError("FILE_INVALID", "本地檔案無效或超出傳送大小上限", 409)
         digest = hashlib.sha256()
         total = 0
         while True:
@@ -266,11 +256,12 @@ def _verify_local_snapshot(agent, record: dict) -> tuple[Path, StageArtifact]:
                 break
             total += len(chunk)
             digest.update(chunk)
-        if total != artifact.size or digest.hexdigest() != artifact.sha256:
+        if total != st.st_size:
             raise _digest_failure()
     finally:
         os.close(fd)
-    return snapshot, artifact
+    sha = digest.hexdigest()
+    return resolved, StageArtifact(sha[:32], sha, total)
 
 
 async def _run_sftp_batch(
@@ -328,18 +319,13 @@ def _check_cancelled(agent, operation_id: str):
 
 
 async def execute_stage(agent, operation_id: str, project: dict, args: dict) -> dict:
-    """Stage a verified local artifact onto a saved Runner OpenSSH VPS via batch SFTP."""
-    record = project.get("_stage_artifact")
-    if (
-        not isinstance(record, dict)
-        or record.get("artifact_id") != args.get("artifact_id")
-        or not project.get("_vps_context")
-    ):
-        raise DevError("VPS_TRANSPORT_MISSING", "未收到 Hub 核验的产物与 VPS 授权信封", 403)
+    """Stage a verified local project file onto a saved Runner OpenSSH VPS via batch SFTP."""
+    if not project.get("_vps_context"):
+        raise DevError("VPS_TRANSPORT_MISSING", "未收到 Hub 核驗的 VPS 授權信封", 403)
     if args["timeout_seconds"] > agent.config.get("ssh", {}).get("max_timeout_seconds", 86400):
         raise DevError("SSH_TIMEOUT_LIMIT", "Requested timeout exceeds the Runner SSH limit", 400)
     _check_cancelled(agent, operation_id)
-    snapshot, artifact = await asyncio.to_thread(_verify_local_snapshot, agent, record)
+    snapshot, artifact = await asyncio.to_thread(_verify_local_file, agent, project, args["path"])
     argv = sftp_argv(agent.config, project)
     started = time.monotonic()
     budget = float(args["timeout_seconds"])
@@ -412,7 +398,7 @@ async def execute_stage(agent, operation_id: str, project: dict, args: dict) -> 
                 502,
             )
         return {
-            "artifact_id": artifact.artifact_id,
+            "path": args["path"],
             "sha256": artifact.sha256,
             "bytes": artifact.size,
             "directory": directory,

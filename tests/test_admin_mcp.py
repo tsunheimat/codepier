@@ -151,7 +151,7 @@ def test_admin_mcp_dual_era_protocol_legacy_and_modern(api):
     listed = admin_rpc(client, tok, "tools/list").json()["result"]["tools"]
     names = {t["name"] for t in listed}
     assert names == set(ADMIN_TOOLS_CATALOG.keys())
-    assert len(names) == 17
+    assert len(names) == 16
 
     resources = admin_rpc(client, tok, "resources/list").json()["result"]["resources"]
     assert {r["uri"] for r in resources} == {"codepier-admin://settings", "codepier-admin://guide"}
@@ -385,7 +385,7 @@ def test_admin_mcp_end_to_end_webui_settings_coverage(api):
     # 1. Help & Discovery
     ov = call_tool(client, tok, "hub_admin_help", {"action": "overview"})
     assert ov["isError"] is False
-    assert ov["structuredContent"]["tool_count"] == 17
+    assert ov["structuredContent"]["tool_count"] == 16
 
     tool_doc = call_tool(client, tok, "hub_admin_help", {"action": "tool", "tool_name": "hub_spaces", "action_name": "create"})
     assert tool_doc["isError"] is False
@@ -572,7 +572,6 @@ def test_admin_mcp_end_to_end_webui_settings_coverage(api):
     assert call_tool(client, tok, "hub_profiles", {"action": "revoke_connection", "space_id": space_id, "connection_id": conn_id})["isError"] is False
 
     # 6. Inventory & Workspace Listings + Audit + Panel Update
-    assert call_tool(client, tok, "hub_folders", {"action": "list"})["isError"] is False
     assert call_tool(client, tok, "hub_storage", {"action": "list_pools"})["isError"] is False
     assert call_tool(client, tok, "hub_vps", {"action": "list_inventory"})["isError"] is False
     assert call_tool(client, tok, "hub_vps", {"action": "list_space", "space_id": space_id})["isError"] is False
@@ -592,7 +591,6 @@ def test_admin_mcp_end_to_end_webui_settings_coverage(api):
     assert call_tool(client, tok, "hub_audit", {"action": "call_log_list"})["isError"] is False
     assert call_tool(client, tok, "hub_audit", {"action": "audit_sessions"})["isError"] is False
     assert call_tool(client, tok, "hub_audit", {"action": "conversations_list"})["isError"] is False
-    assert call_tool(client, tok, "hub_audit", {"action": "approvals_list"})["isError"] is False
 
 
 def test_admin_mcp_demotion_password_change_and_non_admin_oauth_denied(api):

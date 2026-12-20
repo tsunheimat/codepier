@@ -338,17 +338,6 @@ def test_maintenance_command_does_not_mint_or_embed_pairing_ticket(bundle):
             assert action in command
 
 
-def test_native_terminal_sessions_block_local_maintenance(installation):
-    f = installation
-    folder = f.base / 'state/native-cli'
-    folder.mkdir(parents=True)
-    with sqlite3.connect(folder / 'native.sqlite3') as db:
-        db.execute('CREATE TABLE sessions(status TEXT)')
-        db.execute("INSERT INTO sessions VALUES ('orphaned')")
-    with pytest.raises(ValueError, match='Native terminal sessions'):
-        installer.require_idle(f.base, f.current)
-
-
 def test_source_uninstall_uses_current_helper_not_old_installed_helper(installation, monkeypatch):
     f = installation
     loaded = []

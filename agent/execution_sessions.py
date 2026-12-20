@@ -260,27 +260,7 @@ class SessionManager:
             if tty and os.name not in {'posix', 'nt'}:
                 raise DevError('PTY_PLATFORM_UNSUPPORTED', 'No terminal backend for this Runner platform', 409)
             remote = bool(project.get('_vps_context'))
-            persistence = args.get('persistence', 'none')
-            tmux_ref_public = None
-            tmux_binary = None
-            tmux_sid = None
-            initial_scrollback = b''
-            remote_exec = None
-            if remote and tty and persistence == 'tmux':
-                from agent.ssh_terminal_tmux import capture_remote_tmux_scrollback, ensure_remote_tmux_session
-                recover = bool(args.get('tmux_session_id'))
-                tmux_sid = args.get('tmux_session_id') or identifier
-                ref, attach_cmd, capability = await ensure_remote_tmux_session(
-                    self.agent, project, tmux_sid, cols=args['cols'], rows=args['rows'], recover=recover
-                )
-                tmux_ref_public = {'tmux_session_id': tmux_sid, **ref.public(), 'version': capability.get('version')}
-                tmux_binary = capability.get('binary')
-                remote_exec = 'exec ' + attach_cmd
-                if recover and tmux_binary:
-                    initial_scrollback = await capture_remote_tmux_scrollback(
-                        self.agent, project, tmux_sid, binary=tmux_binary
-                    )
-            spec = (SSHBackend(self.agent).plan(project, args, session=True, tty=tty, remote_exec=remote_exec)
+            spec = (SSHBackend(self.agent).plan(project, args, session=True, tty=tty)
                     if remote else LocalBackend(self.agent).plan(project, args, session=True, tty=tty))
             env = dict(os.environ) if spec.inherit_env else {'PATH': os.environ.get('PATH', os.defpath)}
             if os.name == 'nt' and not spec.inherit_env:
@@ -305,13 +285,10 @@ class SessionManager:
                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                         **({'start_new_session': True} if os.name == 'posix' else {'creationflags': 0x00000200}))
                     if os.name == 'nt':
-                        from agent.native_windows import ProcessJob
+                        from agent.session_windows import ProcessJob
                         guard = ProcessJob(process.pid)
                 handle = Handle(identifier, binding, args['mode'], process, remote,
-                    target_fingerprint(self.agent.config, project) if remote else None, spec.shell, master=master, guard=guard, limits=dict(settings),
-                    persistence=persistence, tmux_ref=tmux_ref_public, tmux_binary=tmux_binary, tmux_session_id=tmux_sid)
-                if initial_scrollback:
-                    handle.output.append(initial_scrollback)
+                    target_fingerprint(self.agent.config, project) if remote else None, spec.shell, master=master, guard=guard, limits=dict(settings))
                 self.handles[identifier] = handle
                 handle.reader = asyncio.create_task(
                     self._windows_pty_output(handle) if isinstance(process, ConPTYProcess)
@@ -445,13 +422,6 @@ class SessionManager:
             return {**handle.status(), **handle.output.read(args['cursor'], args['limit'])}
         if operation == 'close':
             await self._close(handle)
-            if handle.persistence == 'tmux' and handle.tmux_binary and handle.tmux_session_id:
-                import contextlib
-                from agent.ssh_terminal_tmux import kill_remote_tmux_session
-                with contextlib.suppress(Exception):
-                    await kill_remote_tmux_session(
-                        self.agent, project, handle.tmux_session_id, binary=handle.tmux_binary
-                    )
             return handle.status()
         if operation == 'exec':
             if handle.mode != 'persistent_shell':

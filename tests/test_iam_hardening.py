@@ -11,9 +11,6 @@ import uuid
 from fastapi import Request
 import pytest
 
-from hub.native_cli import make_native_router
-from hub.principal import Principal
-from shared.native_cli import database
 from shared.util import DevError
 from shared.tool_protocol import advertisement, catalog_digest, negotiate
 from tests.identity_fixtures import (team, must, call, data, set_member, make_profile,
@@ -136,57 +133,6 @@ def test_pending_receipt_revalidates_membership_after_wait(team, monkeypatch):
         finally:
             if not revocation.done():revocation.cancel()
             await asyncio.gather(revocation,return_exceptions=True)
-    asyncio.run(run())
-
-
-def populate_native(app, owner='alice'):
-    sid=uuid.uuid4().hex;store=app.state.store
-    principal=Principal('panel:'+owner,owner,{'read','write','execute'},[],space_id='team')
-    project=app.state.runtime.project('project-team',principal)
-    store.execute('INSERT INTO native_ownership(id,space_id,owner_user_id,project_id,device_id,created) VALUES(?,?,?,?,?,?)',
-        (sid,'team',owner,project['id'],project['device_id'],time.time()))
-    events=[{'type':'message','text':'FIRST_PRIVATE_TEXT','receipt':'one'},
-            {'type':'message','text':'SECOND_PRIVATE_TEXT','receipt':'two'}]
-    raw=b''.join((json.dumps(event)+'\n').encode() for event in events)
-    with closing(database(app.state.runtime.native.directory)) as db,db:
-        db.execute('INSERT INTO sessions(id,project_id,device_id,root,cwd,provider,title,status,created,updated,mode) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-            (sid,project['id'],project['device_id'],project['root'],project['root'],'codex','Private','exited',1,1,'chat'))
-        db.execute('INSERT INTO output VALUES(?,?,?)',(sid,0,raw))
-    return sid
-
-
-@pytest.mark.parametrize('format',['json','md'])
-def test_native_export_rechecks_between_items_not_just_batches(team, format):
-    app,b=team;set_member(b['owner'],'alice',project_policy('read','write','execute'));sid=populate_native(app)
-    endpoint=next(r.endpoint for r in make_native_router(app.state.auth,app.state.runtime).routes if r.path.endswith('/export'))
-    async def run():
-        response=await endpoint(sid,request_for(b['alice'],f'/api/native/sessions/{sid}/export',sid=sid),format)
-        iterator=response.body_iterator
-        try:
-            await anext(iterator)
-            assert 'FIRST_PRIVATE_TEXT' in await anext(iterator)
-            app.state.store.execute("INSERT INTO membership_blocks VALUES('team','alice',1)")
-            with pytest.raises(DevError):await anext(iterator)
-        finally:await iterator.aclose()
-    asyncio.run(run())
-
-
-def test_native_event_replay_rechecks_between_frames(team):
-    app,b=team;set_member(b['owner'],'alice',project_policy('read','write','execute'));sid=populate_native(app)
-    endpoint=next(r.endpoint for r in make_native_router(app.state.auth,app.state.runtime).routes if r.path.endswith('/events'))
-    request=request_for(b['alice'],f'/api/native/sessions/{sid}/events',sid=sid)
-    async def connected():return False
-    request.is_disconnected=connected
-    async def run():
-        response=await endpoint(sid,request,0);iterator=response.body_iterator
-        try:
-            assert 'event: session' in await anext(iterator)
-            assert 'FIRST_PRIVATE_TEXT' in await anext(iterator)
-            app.state.store.execute("INSERT INTO membership_blocks VALUES('team','alice',1)")
-            frame=await anext(iterator)
-            assert 'event: error' in frame and 'SECOND_PRIVATE_TEXT' not in frame
-            with pytest.raises(StopAsyncIteration):await anext(iterator)
-        finally:await iterator.aclose()
     asyncio.run(run())
 
 

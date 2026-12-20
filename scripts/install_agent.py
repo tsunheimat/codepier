@@ -563,15 +563,6 @@ def require_idle(base, current, *, recover_stale_operations=False):
                 active = db.execute("SELECT COUNT(*) FROM calls WHERE status IN ('running','accepted')").fetchone()[0]
         except sqlite3.Error as exc:
             raise ValueError('Cannot verify Agent task state; inspect the local journal before retrying.') from exc
-    native = state/'native-cli/native.sqlite3'
-    if native.exists():
-        try:
-            with sqlite3.connect(native.resolve().as_uri()+'?mode=ro', uri=True, timeout=3) as db:
-                sessions = db.execute("SELECT COUNT(*) FROM sessions WHERE status IN ('starting','running','stopping','orphaned')").fetchone()[0]
-        except sqlite3.Error as exc:
-            raise ValueError('Cannot verify native terminal session state; inspect sessions before maintenance.') from exc
-        if sessions:
-            raise ValueError('Native terminal sessions are active. Explicitly stop them before Agent maintenance; stale-operation recovery does not override them.')
     plans = state/'lifecycle'
     if plans.is_dir() and any(p.suffix in ('.json', '.claimed') for p in plans.iterdir()):
         raise ValueError('An Agent lifecycle operation is pending; inspect it before retrying.')

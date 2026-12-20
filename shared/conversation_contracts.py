@@ -1,21 +1,21 @@
 """Correlation metadata and references only. No chat bodies or task state."""
 from typing import Literal
 from pydantic import Field, model_validator
-from shared.computer_contracts import ComputerArgs
+from shared.coding_contracts import CodingArgs
 from shared.audit_redaction import redact_text
 
 
-class ResourceAssociation(ComputerArgs):
+class ResourceAssociation(CodingArgs):
     type: Literal['project', 'vps', 'mcp']
     id: str = Field(min_length=1, max_length=100)
 
 
-class OperationAssociation(ComputerArgs):
+class OperationAssociation(CodingArgs):
     type: Literal['native', 'mcp'] = 'native'
     id: str = Field(min_length=1, max_length=100)
 
 
-class ConversationIdentity(ComputerArgs):
+class ConversationIdentity(CodingArgs):
     platform: str = Field(min_length=1, max_length=80, pattern=r'^[a-zA-Z0-9_.-]+$')
     conversation_identifier: str = Field(min_length=1, max_length=512)
     label: str = Field(default='', max_length=160)
@@ -39,7 +39,7 @@ class ConversationAssociate(ConversationIdentity):
     operations: list[OperationAssociation] = Field(default_factory=list, max_length=100)
 
 
-class Conversations(ComputerArgs):
+class Conversations(CodingArgs):
     operation: Literal['list', 'get', 'associate'] = 'list'
     conversation_id: str = Field(default='', max_length=100)
     identity: ConversationIdentity | None = None

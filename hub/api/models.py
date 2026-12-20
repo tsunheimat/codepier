@@ -15,10 +15,6 @@ class Model(BaseModel):
         return value
 
 
-class ComputerDecision(Model):
-    action: str = Field(pattern=r"^(accept|decline|cancel)$")
-
-
 class Login(Model):
     username: str = Field(min_length=1, max_length=80)
     password: str = Field(min_length=1, max_length=256)

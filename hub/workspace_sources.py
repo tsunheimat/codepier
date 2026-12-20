@@ -1,4 +1,4 @@
-"""Resolve one workspace-bound Folder or Pool without granting Device access.
+"""Resolve one workspace-bound Storage Pool without granting Device access.
 
 Inventory supplies technical mappings. The explicit source binding, member policy
 and Connection consent supply authority. Offline defaults never select a fallback.
@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import PurePosixPath
 
-from shared.workspace_contracts import FilesSettings, ShellSettings, absolute_path, mapped_path, relative_path
+from shared.workspace_contracts import FilesSettings, ShellSettings, mapped_path, relative_path
 from shared.util import DevError
 
 
@@ -50,6 +50,10 @@ def pool_defaults(pool, mappings, devices):
     allowed=executable & set(selected) if selected else executable
     if pool['default_fs_device_id'] not in mapped:
         raise DevError('POOL_FILES_DEFAULT_INVALID','The Pool files default needs a validated enabled mapping',409)
+    if pool['default_shell_device_id'] is None:
+        if selected:
+            raise DevError('POOL_SHELL_DEVICES_INVALID','Pool shell limits require a default shell device',409)
+        return set()
     if pool['default_shell_device_id'] not in allowed:
         raise DevError('POOL_SHELL_DEFAULT_INVALID','The Pool shell default needs an eligible writable mapping',409)
     return allowed
@@ -63,19 +67,6 @@ def configured_source(store, binding, mappings=None):
     """
     files=FilesSettings.model_validate(_json(binding['files'],dict))
     shell=ShellSettings.model_validate(_json(binding['shell'],dict))
-    if binding['source_kind']=='folder':
-        folder=store.one('SELECT * FROM folders WHERE id=?',(binding['folder_resource_id'],))
-        if not folder or not folder['enabled']:
-            raise DevError('FOLDER_UNAVAILABLE','The inventory Folder is disabled or missing',409)
-        device=inventory_device(store,folder['device_id'])
-        if files.mode!='inherit' or shell.mode=='custom':
-            raise DevError('DEVICE_NOT_IN_SOURCE','A Folder source uses only its own device',403)
-        if binding['mode']=='write' and folder['mode']!='write' or binding['allow_tasks'] and not folder['allow_tasks']:
-            raise DevError('SOURCE_CAPABILITY_DENIED','The Folder does not provide the requested source capabilities',403)
-        return {'resource':folder,'mappings':[{'device_id':device['id'],'path':folder['device_path'],
-                'writable':folder['mode']=='write','allow_tasks':folder['allow_tasks']}],
-                'files_device_id':device['id'],'default_device_id':device['id'],
-                'allowed_device_ids':{device['id']},'shell_disabled':shell.mode=='disabled','shell_origin':'source'}
     pool=store.one('SELECT * FROM storage_pools WHERE id=?',(binding['pool_id'],))
     if not pool or not pool['enabled']:
         raise DevError('STORAGE_POOL_UNAVAILABLE','The inventory Pool is disabled or missing',409)
@@ -91,7 +82,7 @@ def configured_source(store, binding, mappings=None):
     executable={m['device_id'] for m in mappings if m['writable'] and m['allow_tasks'] and devices.get(m['device_id'])
                 and _json(devices[m['device_id']]['info'],dict).get('shell_enabled') is not False}
     pool_allowed=_json(pool['shell_allowed_device_ids'],list)
-    allowed=executable & set(pool_allowed) if pool_allowed else executable
+    allowed=executable & set(pool_allowed) if pool_allowed else (executable if pool['default_shell_device_id'] is not None else set())
     fs=files.device_id if files.mode=='custom' else pool['default_fs_device_id']
     default=shell.default_device_id if shell.mode=='custom' else pool['default_shell_device_id']
     if fs not in mapped:
@@ -115,6 +106,8 @@ def source_views(store, project):
         resolved=configured_source(store,binding)
         subpath=joined(binding['subpath'],project['subpath'])
         resource=resolved['resource']
+        pool_mapping_count=store.one('SELECT count(*) AS n FROM storage_mappings WHERE pool_id=? AND enabled=1',(resource['id'],))['n']
+        shared_pool=pool_mapping_count>1
         views={}
         for mapping in resolved['mappings']:
             try:
@@ -122,14 +115,8 @@ def source_views(store, project):
             except DevError:
                 continue
             root=mapped_path(mapping['path'],subpath)
-            if binding['source_kind']=='folder':
-                location=absolute_path(root)
-                canonical=str(location).casefold() if isinstance(location,PureWindowsPath) else str(location)
-                source_key,source_path='device:'+device['id'],canonical
-                logical=mapped_path('/folders/'+resource['id'],subpath)
-            else:
-                source_key,source_path='pool:'+resource['id'],subpath
-                logical=mapped_path(resource['abstract_base'],subpath)
+            source_key,source_path=('pool:'+resource['id'],subpath) if shared_pool else ('device:'+device['id'],root)
+            logical=mapped_path(resource['abstract_base'],subpath)
             views[device['id']]={'device_id':device['id'],'device_name':device['name'],'root':root,
                 'mount':mapping['path'],'subpath':subpath,'logical_root':logical,
                 'source_key':source_key,'source_path':source_path,

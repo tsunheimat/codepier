@@ -44,7 +44,7 @@ def test_entrypoint_metadata_and_conservative_facades(profile):
         assert item['annotations']['destructiveHint'] is False
         assert item['annotations']['openWorldHint'] is False
     assert 'workbench' not in definitions
-    for name in ('workspace', 'process', 'browser', 'computer'):
+    for name in ('workspace', 'process'):
         assert definitions[name]['annotations']['readOnlyHint'] is False
     for name, definition in definitions.items():
         assert 'resourceUri' not in definition['_meta'].get('ui', {})

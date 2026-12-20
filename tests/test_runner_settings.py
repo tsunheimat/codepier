@@ -172,11 +172,13 @@ def test_busy_writer_does_not_overwrite(settings):
 
 def test_restart_sensitive_components_never_claim_healthy(settings):
     before = settings.snapshot()
-    result = settings.apply({'computer': {'call_timeout_seconds': 40}}, before['revision'])
-    assert result['restart_required'] == ['computer']
+    saved = json.loads(settings.path.read_text(encoding='utf-8'))
+    saved['state_dir'] = str(settings.path.parent / 'next-state')
+    settings.path.write_text(json.dumps(saved), encoding='utf-8')
     value = settings.snapshot()
-    assert value['status'] == 'restart_required' and value['effective']['computer']['call_timeout_seconds'] == 45
-    assert value['configuration']['computer']['call_timeout_seconds'] == 40
+    assert value['status'] == 'restart_required' and value['restart_required'] == ['state_dir']
+    assert value['effective']['state_dir'] == before['effective']['state_dir']
+    assert value['configuration']['state_dir'] == saved['state_dir']
 
 
 def test_settings_cannot_be_called_from_mcp_even_with_a_valid_config(settings):

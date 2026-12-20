@@ -15,7 +15,7 @@ from shared.util import valid_json_value
 
 WORKSPACE_SCOPE = 'codepier.workspace'
 ADMIN_SCOPE = 'codepier.admin'
-CAPABILITIES = frozenset({'read', 'write', 'execute', 'computer'})
+CAPABILITIES = frozenset({'read', 'write', 'execute'})
 IDENTIFIER = re.compile(r'^[A-Za-z0-9_-]{1,100}$')
 
 
@@ -69,7 +69,7 @@ def mapped_path(base: str, *subpaths: str) -> str:
 
 
 class ProjectRule(WorkspaceModel):
-    actions: list[Literal['read', 'write', 'execute', 'computer']] = Field(min_length=1, max_length=4)
+    actions: list[Literal['read', 'write', 'execute']] = Field(min_length=1, max_length=3)
     projects: list[str] = Field(default_factory=list, max_length=1000)
     all_projects: bool = False
     excluded_projects: list[str] = Field(default_factory=list, max_length=1000)
@@ -172,13 +172,16 @@ class StoragePoolInput(WorkspaceModel):
     abstract_base: str = Field(min_length=1, max_length=4096)
     enabled: bool = True
     default_fs_device_id: str = Field(pattern=r'^[A-Za-z0-9_-]{1,100}$')
-    default_shell_device_id: str = Field(pattern=r'^[A-Za-z0-9_-]{1,100}$')
+    default_shell_device_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,100}$')
     shell_allowed_device_ids: list[str] = Field(default_factory=list, max_length=500)
 
     @model_validator(mode='after')
     def defaults(self):
         identifiers(self.shell_allowed_device_ids)
-        if self.shell_allowed_device_ids and self.default_shell_device_id not in self.shell_allowed_device_ids:
+        if self.default_shell_device_id is None:
+            if self.shell_allowed_device_ids:
+                raise ValueError('Shell allowed devices require a default shell device')
+        elif self.shell_allowed_device_ids and self.default_shell_device_id not in self.shell_allowed_device_ids:
             raise ValueError('The shell default must be among the allowed mapped devices')
         return self
 
@@ -213,29 +216,9 @@ class FilesSettings(WorkspaceModel):
         return self
 
 
-class FolderInput(WorkspaceModel):
-    name: str = Field(min_length=1, max_length=100)
-    device_id: str = Field(pattern=r'^[A-Za-z0-9_-]{1,100}$')
-    device_path: str = Field(min_length=1, max_length=4096)
-    mode: Literal['read', 'write'] = 'read'
-    allow_tasks: bool = False
-    enabled: bool = True
-
-    @model_validator(mode='after')
-    def source(self):
-        self.device_path = str(absolute_path(self.device_path))
-        if self.allow_tasks and self.mode != 'write':
-            raise ValueError('Commands require an explicitly writable folder')
-        return self
-
-
 class SourceInput(WorkspaceModel):
     name: str = Field(min_length=1, max_length=100)
-    source_kind: Literal['folder', 'storage']
-    folder_resource_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,100}$')
-    device_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,100}$')
-    device_path: str | None = Field(default=None, min_length=1, max_length=4096)
-    pool_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,100}$')
+    pool_id: str = Field(pattern=r'^[A-Za-z0-9_-]{1,100}$')
     mapping_ids: list[str] = Field(default_factory=list, max_length=500)
     subpath: str = Field(default='.', min_length=1, max_length=4096)
     mode: Literal['read', 'write'] = 'read'
@@ -252,20 +235,6 @@ class SourceInput(WorkspaceModel):
     @model_validator(mode='after')
     def source(self):
         identifiers(self.mapping_ids)
-        if self.source_kind == 'folder':
-            direct = self.device_id is not None or self.device_path is not None
-            if direct:
-                if self.folder_resource_id is not None or not self.device_id or not self.device_path:
-                    raise ValueError('A direct Folder source requires device_id and device_path without folder_resource_id')
-                self.device_path = str(absolute_path(self.device_path))
-            elif not self.folder_resource_id:
-                raise ValueError('A Folder source binds exactly one inventory Folder or direct device_id + device_path')
-            if self.pool_id is not None or self.mapping_ids:
-                raise ValueError('A Folder source binds exactly one inventory Folder')
-            if self.files.mode != 'inherit' or self.shell.mode == 'custom':
-                raise ValueError('A Folder uses only its own device')
-        elif not self.pool_id or self.folder_resource_id is not None or self.device_id is not None or self.device_path is not None:
-            raise ValueError('A Storage source binds exactly one inventory Pool')
         if self.allow_tasks and self.mode != 'write':
             raise ValueError('Commands require an explicitly writable source')
         if not self.allow_tasks and self.shell.mode == 'custom':

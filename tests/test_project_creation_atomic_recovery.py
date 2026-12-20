@@ -106,7 +106,7 @@ def test_transaction_failure_rolls_back_and_reuses_original_validation(team, mon
 def test_validation_wait_rechecks_live_source_and_authority_before_commit(team, monkeypatch, kind, change):
     app,b=team;store=app.state.store;submit=caller(b,kind);values=body()
     def changed():
-        if change=='folder':store.execute("UPDATE folders SET device_path=device_path||'/changed',version=version+1 WHERE id='folder-team'")
+        if change=='folder':store.execute("UPDATE storage_mappings SET path=path||'/changed',version=version+1 WHERE id='map_folder-team'")
         elif change=='membership':store.execute("UPDATE memberships SET active=0 WHERE user_id='alice' AND space_id='team'")
         else:CurrentModel(store).project('competing',space='team',folder='folder-team',owner='owner',alias=values['alias'],subpath='elsewhere')
     monkeypatch.setattr(app.state.runtime,'dispatch',validate_ok([],changed))

@@ -51,12 +51,6 @@ def agent_blocks_codex(config: dict, project: dict) -> bool:
     return local or policy["block_local_codex"]
 
 
-def computer_denial(name: str, args: dict) -> bool:
-    from shared.computer_contracts import COMPUTER_TOOLS
-    return (name == "computer_status" and bool(args.get("probe"))) or (
-        name in COMPUTER_TOOLS - {"computer_status", "computer_session_close"})
-
-
 def _base(value: str) -> str:
     return value.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
 

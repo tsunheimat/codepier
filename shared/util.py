@@ -123,14 +123,6 @@ def safe_summary(value, limit: int = 500):
         # request that will be executed. Inline environment values stay private.
         if isinstance(value.get("command"), str):
             value = {**value, "command": redact_command(value["command"])}
-        if 'download_url' in value and 'file_id' in value:
-            from shared.file_sources import source_metadata
-            return {'native_file': '<private file reference>', 'size': value.get('size'), **source_metadata(value['download_url'])}
-        if isinstance(value.get('action'), str) and value['action'] in {'fill','key','navigate','select'}:
-            return {k: ('<private input>' if k in {'value','url'} else safe_summary(v,limit)) for k,v in value.items()}
-        if isinstance(value.get("action"), dict) and value["action"].get("type") in {"type_text", "set_value", "select_text", "press_key", "perform_secondary_action", "click", "drag", "scroll"}:
-            action = value["action"]
-            return {k: ({field: (f"<{len(str(v))} chars>" if field in {"text", "value", "prefix", "suffix", "key"} else safe_summary(v, limit)) for field, v in action.items()} if k == "action" else safe_summary(v, limit)) for k, v in value.items()}
         if "env" in value and isinstance(value["env"], dict):
             return {k: ({name: "<redacted>" for name in v} if k == "env" else safe_summary({k: v}, limit)[k]) for k, v in value.items()}
         return {k: (f"<{len(str(v))} chars>" if any(s in k.lower() for s in

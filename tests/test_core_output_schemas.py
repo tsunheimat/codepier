@@ -10,8 +10,7 @@ from jsonschema import Draft202012Validator, ValidationError
 from shared.contracts import OUTPUT_SCHEMAS, tool_definitions
 from shared.core_contracts import CORE_TOOLS
 from hub.core_tools import help_result, result as core_result
-from tests.test_core_tools import agent, runtime, file_call
-from tests.fake_computer_provider import png
+from tests.test_core_tools import agent, runtime, file_call, _png
 from hub.vps import VPSBindingSave
 
 OP = 'a' * 32
@@ -37,11 +36,6 @@ SAMPLES = {
             'target': 'vps:' + OP, 'enabled': True, 'projects': [], 'display_mode': 'top_level',
             'shell_access': True, 'can_execute': False, 'online': False}],
             'total': 1, 'next_offset': None},
-    'browser': {'operation_id': OP, 'lease_id': OP, 'expires_at': 1.0, 'opened': True,
-                'focus_changed': False, 'next': {'tool': 'browser', 'arguments': {
-                    'operation': 'snapshot', 'project': 'Fixture', 'lease_id': OP}}},
-    'computer': {'operation_id': OP, 'enabled': False, 'provider': {},
-                 'capabilities_verified': False, 'session_active': False},
 }
 
 
@@ -85,8 +79,7 @@ def test_terminal_receipts_without_materialized_result_are_preserved(name):
     ('read', 'content', 5), ('read', 'bytes', '5'),
     ('write', 'sha256', 5), ('edit', 'success', 'true'),
     ('exec', 'exit_code', '0'), ('process', 'operations', {}),
-    ('vps', 'total', '1'), ('browser', 'lease_id', 5),
-    ('computer', 'enabled', 'false'),
+    ('vps', 'total', '1'),
 ])
 def test_wrong_primary_field_types_are_rejected(name, field, value):
     with pytest.raises(ValidationError):
@@ -112,7 +105,7 @@ def test_nested_public_records_are_typed(name, mutate):
 
 def test_help_index_and_detail_match_actual_facade():
     validate('workspace', help_result())
-    validate('workspace', help_result('read', 'lsp'))
+    validate('workspace', help_result('read', 'symbols'))
     validate('workspace', help_result('process', 'wait'))
 
 
@@ -127,7 +120,7 @@ def test_actual_core_file_results_and_expired_images(agent):
         idempotency_key='typed-output-edit')
     validate('edit', {'operation_id': OP, **edit})
     instance, project, root = agent
-    (root / 'image.png').write_bytes(png())
+    (root / 'image.png').write_bytes(_png())
     image = {'operation_id': OP, **file_call(agent, 'read', path='image.png')}
     rendered = core_result('read', {}, image)
     validate('read', rendered['structuredContent'])
@@ -147,19 +140,6 @@ def test_process_batch_keeps_individual_errors_list_rows_and_continuations():
     ]})
 
 
-def test_artifact_timestamp_does_not_inherit_file_import_boolean_type():
-    registered = {'operation_id': OP, 'artifact_id': OP, 'sha256': SHA,
-                  'bytes': 4, 'created': 1791205037.5, 'expires': 1791208637.5}
-    validate('write', registered)
-    imported = {'operation_id': OP, 'path': 'file.txt', 'bytes': 4, 'sha256': SHA,
-                'created': True, 'overwritten': False, 'extracted': False, 'executed': False}
-    validate('write', imported)
-    with pytest.raises(ValidationError):
-        validate('write', {**registered, 'created': True})
-    with pytest.raises(ValidationError):
-        validate('write', {**registered, 'created': 'yesterday'})
-
-
 @pytest.mark.parametrize('error', [None, 'SEARCH_BUDGET', 'PARSER_TIMEOUT'])
 def test_search_status_keeps_nullable_code_separate_from_tool_error(error):
     progress = {'operation_id': OP, 'search_id': OP, 'state': 'completed',
@@ -170,30 +150,10 @@ def test_search_status_keeps_nullable_code_separate_from_tool_error(error):
         validate('process', {**progress, 'error': False})
 
 
-def test_browser_snapshot_fresh_and_expired_contracts():
-    value = {'operation_id': OP, 'lease_id': OP, 'observation_id': OP, 'expires_at': 2.0,
-        'document_id': 'document', 'url': 'https://example.invalid', 'title': 'Example',
-        'text': 'hello', 'elements': [{'id': 'select', 'tag': 'select', 'options': [
-            {'value': 'one', 'label': 'One', 'selected': True, 'disabled': False}]}]}
-    validate('browser', value)
-    validate('browser', {'operation_id': OP, 'lease_id': OP, 'observation_id': OP,
-        'expires_at': 2.0, 'document_id': 'document', 'media_expired': True})
-    value['elements'][0]['id'] = 1
-    with pytest.raises(ValidationError):
-        validate('browser', value)
-
-
 def test_advanced_variants_keep_next_state_and_error_shapes():
-    validate('workspace', {'workspace_id': OP, 'path': '/fixture', 'base_commit': 'abc',
-        'state': 'ready', 'source_dirty': False, 'next': {'tool': 'workspace', 'arguments': {}}})
-    validate('process', {'validation_id': OP, 'state': 'failed', 'before': {}, 'after': {},
-        'exit_code': None, 'execution_operation_id': OP})
     validate('edit', {'operation_id': OP, 'success': False, 'outcome': 'rolled_back',
         'atomic': False, 'files': [{'path': 'file.txt', 'state': 'original_restored'}],
         **ERROR, 'rollback_errors': [], 'next': 'Inspect files and backups.'})
-    with pytest.raises(ValidationError):
-        validate('workspace', {'workspace_id': OP, 'path': '/fixture', 'base_commit': 'abc',
-            'state': 'queued', 'source_dirty': False, 'next': {}})
 
 
 @pytest.mark.asyncio

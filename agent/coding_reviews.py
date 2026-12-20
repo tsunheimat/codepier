@@ -256,11 +256,10 @@ def open_workspace(engine, project, args):
     context = project_context(engine, project, args)
     manifest = {'binding': binding(engine, project),
                 'documents': [{k: d[k] for k in ('path', 'sha256')} for d in context['documents']],
-                'skills': context['skills'], 'codex_skills': context['codex_skills'],
-                'skills_catalog': context['skills_catalog'], 'root_entries': context['root_entries'],
+                'root_entries': context['root_entries'],
                 'remaining_documents': context['remaining_documents'], 'warnings': context['warnings'],
                 'tasks': context['tasks'], 'execution': context['execution'],
-                'limits': {k: args[k] for k in ('max_files', 'max_chars', 'include_skills')},
+                'limits': {k: args[k] for k in ('max_files', 'max_chars')},
                 'permissions': {'mode': project['mode'], 'allow_tasks': project.get('allow_tasks'), 'granted_scopes': project.get('_coding_scopes'),
                                 'local_roots': engine.config.get('allowed_roots', [])}}
     context_id = fingerprint(manifest)
@@ -270,7 +269,7 @@ def open_workspace(engine, project, args):
                             'root': context['project_root'], 'mode': project['mode'], 'allow_tasks': project.get('allow_tasks'), 'granted_scopes': project.get('_coding_scopes')},
               'context': None if unchanged else context, 'truncated': context['truncated'],
               'context_scope': 'Bounded bootstrap only. Revalidated on every open; context_id is not an access token.',
-              'next': 'fs_read / skills_read on demand; capture baseline BEFORE edits; show_changes to freeze results.'}
+              'next': 'fs_read on demand; capture baseline BEFORE edits; show_changes to freeze results.'}
     if args.get('capture_baseline'):
         baseline = ReviewStore(engine).save(capture(engine, project))
         result.update(baseline_ref=baseline['id'], baseline_coverage=baseline['coverage'], baseline_expires_at=baseline['expires_at'])

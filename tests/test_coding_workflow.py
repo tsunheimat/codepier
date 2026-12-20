@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from shared.contracts import TOOLS, tool_definitions
 from shared.crypto import digest
 from shared.util import DevError
-from shared.computer_media import mcp_result
+from shared.mcp_media import mcp_result
 from agent.coding_reviews import ReviewStore, read_review
 from tests.test_agentdock_context import workspace
 
@@ -190,53 +190,6 @@ def test_patch_rolls_back_without_overwriting_concurrent_edits(workspace,monkeyp
     assert (root/'a').read_text()=='human edit'
     polled={'tool':'apply_patch','state':'needs_review','result':{'ok':True,'data':result}}
     assert mcp_result('operations_wait',polled)['isError']
-
-
-def test_native_turn_capture_does_not_reset_agent_journal(workspace):
-    from agent.chat_reviews import TurnReviews
-    engine,project,root=workspace
-    engine.config_path.write_text(json.dumps(engine.config))
-    engine.journal.start('running-operation',{'tool':'fs_write'})
-    engine.journal.mark_running('running-operation')
-    row={'id':'native-session','project_id':project['id'],'device_id':'node','root':str(root)}
-    reviews=TurnReviews(engine.journal.directory/'native-cli',row,engine.config_path)
-    reviews.begin('first')
-    (root/'source.txt').write_text('native result')
-    review=reviews.finish('first')
-    assert review['available'] and review['summary']['files']==1
-    assert engine.journal.status('running-operation')['status']=='running'
-    bound={**project,'device_id':'node','_coding_owner':'native:native-session'}
-    saved=read_review(engine,bound,{'review_ref':review['review_ref'],'path':'source.txt'})
-    assert '+native result' in saved['diff']
-    assert reviews.finish('settings-receipt') is None
-
-
-from tests.test_native_cli import native
-
-
-@pytest.mark.parametrize('action',['clear','delete'])
-def test_native_history_cleanup_purges_only_its_review_snapshots(native,action):
-    import uuid
-    from contextlib import closing
-    from shared.native_cli import database
-    from agent.coding_reviews import capture,freeze_review
-    obj,project=native;engine=obj.agent.engine;sid=uuid.uuid4().hex;now=time.time()
-    bound={**project,'_coding_owner':'native:'+sid}
-    with closing(database(obj.directory)) as db,db:
-        obj.security(db,'session',sid,project,create=True)
-        db.execute('INSERT INTO sessions(id,project_id,device_id,root,cwd,provider,title,status,created,updated,argv,mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-                   (sid,project['id'],project['device_id'],project['root'],project['root'],'codex','fixture','exited',now,now,'[]','chat'))
-    store=ReviewStore(engine)
-    baseline=store.save(capture(engine,bound))
-    Path(project['root'],'change.txt').write_text('native')
-    review=freeze_review(engine,bound,baseline['id'])
-    other=store.save(capture(engine,{**project,'_coding_owner':'grant:unrelated'}))
-    assert obj.action('chat_review',project,{'id':sid,'review_ref':review['review_ref']})['immutable']
-    cleared=obj.action(action,project,{'id':sid,'confirm':sid})
-    assert cleared['review_snapshots_removed']==2 and cleared['native_history']=='untouched'
-    assert not (store.directory/(review['review_ref']+'.json')).exists()
-    assert (store.directory/(other['id']+'.json')).exists()
-    with pytest.raises(DevError):obj.action('chat_review',project,{'id':sid,'review_ref':review['review_ref']})
 
 
 def test_compact_receipt_metadata_keeps_named_fields_and_constraints():

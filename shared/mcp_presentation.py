@@ -15,7 +15,7 @@ import re
 _HOME = re.compile(r'(?<![\w])(?:/(?:Users|home)/[^/\r\n\'"<>:]+|[A-Za-z]:[\\/]Users[\\/][^\\/\r\n\'"<>:]+)(?=[\\/\r\n\'"<>:]|$)')
 _OPAQUE = frozenset({'content', 'preview', 'text', 'output', 'diff', 'old_text',
     'new_text', 'arguments', 'args', 'options', 'inputSchema', 'outputSchema',
-    '_computer_content', 'elements', 'resources'})
+    '_media_content', 'elements', 'resources'})
 _IDENTITY = frozenset({'platform', 'user', 'uid', 'credential_environment_present', 'tool_lookup'})
 _SHELL = frozenset({'enabled', 'configured_enabled', 'denial', 'executable_available',
     'max_timeout_seconds', 'interactive', 'caller_permitted', 'effective_ready', 'next', 'executable'})
@@ -62,36 +62,20 @@ def _execution(value):
     return result
 
 
-def _skill_summary(value):
-    # skill_id + resource_path are the real read API; an absolute installation
-    # path is not a project file path and must not be suggested to read/edit.
-    result = {key: deepcopy(item) for key, item in value.items()
-              if key not in {'path', 'skill_dir', 'source_root', 'local_path'}}
-    result['path'] = 'SKILL.md'
-    result['resource_path'] = 'SKILL.md'
-    return result
-
-
-def _view(value, *, explicit_skill=False):
+def _view(value):
     if isinstance(value, list):
-        return [_view(item, explicit_skill=explicit_skill) for item in value]
+        return [_view(item) for item in value]
     if not isinstance(value, dict):
         return value
     if isinstance(value.get('shell'), dict) and ('platform' in value or 'execution_policy' in value):
         value = _execution(value)
-    if 'skill_id' in value and 'source' in value and not explicit_skill:
-        value = _skill_summary(value)
-    if 'project_root' in value and not explicit_skill:
+    if 'project_root' in value:
         value['project_root'] = '.'
     if 'root' in value and ('alias' in value or 'project' in value or 'project_id' in value):
         if value['root'] is not None:
             value['root'] = '.'
     if 'device_name' in value:
         value['device_name'] = node_label(value['device_id']) if value.get('device_id') else 'execution-node'
-    if 'workspace_id' in value and 'base_commit' in value:
-        if 'path' in value:
-            value['path'] = '.'
-        value.pop('identity', None)
     if 'exit_code' in value and 'output' in value:
         # These repeat the runner's host paths/launcher argv, not its outcome.
         for key in ('cwd', 'shell', 'command'):
@@ -100,14 +84,11 @@ def _view(value, *, explicit_skill=False):
         value['runtime'].pop('pid', None)
     if 'id' in value and 'tool' in value and 'state' in value:
         # Command/resource summaries are redundant host metadata. Original
-        # arguments remain in the panel audit. Keep selection bindings used by
-        # the MCP App to reject receipts from another project/worktree.
+        # arguments remain in the panel audit.
         summary = value.get('args_summary')
         if isinstance(summary, dict):
             value['args_summary'] = {key: item for key, item in summary.items()
-                if key in {'project', 'workspace_id', 'task', 'target', 'timeout_seconds'}}
-    if value.get('tool') == 'skills_read':
-        explicit_skill = True
+                if key in {'project', 'task', 'target', 'timeout_seconds'}}
     devices = value.get('devices')
     if isinstance(devices, list):
         names = {}
@@ -124,9 +105,6 @@ def _view(value, *, explicit_skill=False):
             pattern = re.compile('|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True)))
             value['warnings'] = [pattern.sub(lambda match: names[match[0]], item)
                                  if isinstance(item, str) else item for item in value['warnings']]
-    if isinstance(value.get('sources'), list) and 'skills' in value and not explicit_skill:
-        value['sources'] = [{key: item for key, item in source.items() if key != 'path'}
-                            if isinstance(source, dict) else source for source in value['sources']]
     if 'tasks' in value and isinstance(value['tasks'], list):
         for task in value['tasks']:
             if isinstance(task, dict) and 'name' in task:
@@ -147,7 +125,7 @@ def _view(value, *, explicit_skill=False):
         elif key in {'error', 'errors', 'warnings', 'denial', 'transport_error', 'scan_error'}:
             result[key] = error_view(item)
         else:
-            result[key] = _view(item, explicit_skill=explicit_skill)
+            result[key] = _view(item)
     return result
 
 
@@ -156,8 +134,7 @@ def present(name, arguments, value):
     # connection identities likewise remain usable; only nested projects change.
     if name in {'get_profile', 'get_access_context', 'get_execution_options'}:
         return deepcopy(value)
-    explicit_skill = name == 'skills_read' or name in {'workspace', 'project_query'} and arguments.get('operation') == 'skill'
-    return _view(deepcopy(value), explicit_skill=explicit_skill)
+    return _view(deepcopy(value))
 
 
 def output_schema(name, schema):

@@ -257,10 +257,6 @@ class Auth:
             resource = None
             if path.startswith('/api/operations/'):
                 resource = ('operations', request.path_params.get('id') or request.path_params.get('operation_id'))
-            elif path.startswith('/api/artifacts/'):
-                resource = ('artifacts', request.path_params.get('identifier'))
-            elif path.startswith('/api/native/sessions/'):
-                resource = ('native_ownership', request.path_params.get('sid'))
             if resource and resource[1]:
                 principal = in_resource(self.store, principal, *resource)
             elif request.query_params.get('project'):

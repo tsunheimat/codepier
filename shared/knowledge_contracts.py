@@ -45,9 +45,6 @@ class KnowledgeProject(CodingArgs):
     project: str = Field(
         min_length=1, max_length=100, description="Project alias/ID, never an absolute path."
     )
-    workspace_id: str = Field(
-        default="", pattern=r"^(|[a-f0-9]{32})$", description="Exact workspace ID; no authority."
-    )
 
 
 class ProjectKnowledgeBuild(KnowledgeProject):

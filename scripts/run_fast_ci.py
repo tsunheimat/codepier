@@ -24,13 +24,7 @@ if str(ROOT) not in sys.path:
 from scripts.regression_plan import available_workers
 
 BROWSER_SMOKE_MODULES = frozenset({
-    'tests/test_frontend_core.py',
-    'tests/test_product_browser.py',
-    'tests/test_workspace_browser.py',
-    'tests/test_access_profiles_ui.py',
-    'tests/test_mcp_gateway_ui.py',
-    'tests/test_identity_navigation.py',
-    'tests/test_ui_conversation_tokens.py',
+    'tests/test_webui_v3_browser.py',
 })
 
 COLLECTION_PLUGIN = '''import json, os

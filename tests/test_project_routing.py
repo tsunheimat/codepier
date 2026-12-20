@@ -17,7 +17,7 @@ from tests.test_workspace_http import web  # noqa: F401
 
 
 def source_settings(r, **changes):
-    return {'pool_id':r.pool['id'],'name':r.folder['name'],'source_kind':'storage',
+    return {'pool_id':r.pool['id'],'name':r.folder['name'],
         'mapping_ids':[m['id'] for m in r.mappings.values()], 'subpath':'.','mode':'write','allow_tasks':True,
         'files':{'mode':'inherit'},'shell':{'mode':'inherit'},
         'expected_version':r.folder['version'],'idempotency_key':uuid.uuid4().hex,**changes}

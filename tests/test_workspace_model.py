@@ -5,7 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from hub.workspace_schema import initialize
-from shared.workspace_contracts import (FolderInput, ProjectInput, ShellSettings,
+from shared.workspace_contracts import (ProjectInput, ShellSettings,
     SourceInput, StoragePoolInput, VPSBindingInput, absolute_path, mapped_path, relative_path)
 
 
@@ -47,14 +47,12 @@ def test_project_has_one_source_and_root_is_valid():
         ProjectInput(alias='codepier', source_id='folder', root='/unrelated')
 
 
-def test_folder_and_pool_are_peer_sources():
-    FolderInput(name='folder', device_id='dev', device_path='/source')
-    SourceInput(name='direct',source_kind='folder',folder_resource_id='folder')
-    SourceInput(name='shared',source_kind='storage',pool_id='pool')
+def test_pool_is_unified_source():
+    SourceInput(name='shared',pool_id='pool')
     with pytest.raises(ValidationError):
-        SourceInput(name='both',source_kind='folder',folder_resource_id='folder',pool_id='pool')
+        SourceInput(name='old',source_kind='folder',folder_resource_id='folder',pool_id='pool')
     with pytest.raises(ValidationError):
-        SourceInput(name='old',source_kind='storage',source_binding_id='binding')
+        SourceInput(name='old',pool_id='pool',source_binding_id='binding')
     with pytest.raises(ValidationError):
         ProjectInput(alias='old',folder_id='folder')
 
@@ -73,10 +71,10 @@ def test_shell_has_no_hidden_override():
 def test_pool_requires_defaults_and_source_can_inherit():
     with pytest.raises(ValidationError):
         StoragePoolInput(name='share',abstract_base='/storage/share')
-    value=SourceInput(name='share',source_kind='storage',pool_id='pool')
+    value=SourceInput(name='share',pool_id='pool')
     assert value.files.mode==value.shell.mode=='inherit'
     with pytest.raises(ValidationError):
-        SourceInput(name='share',source_kind='storage',pool_id='pool',files={'mode':'inherit','device_id':'a'})
+        SourceInput(name='share',pool_id='pool',files={'mode':'inherit','device_id':'a'})
 
 
 @pytest.mark.parametrize('mode', ['both', 'project_only'])

@@ -227,20 +227,6 @@ def test_connection_binding_cannot_be_reassigned_even_by_database_mutation(team,
     assert app.state.store.one('SELECT * FROM grants WHERE id=?',(created['connection_id'],))==before
 
 
-@pytest.mark.parametrize('tool',['computer_observe','browser_snapshot','browser_action'])
-def test_narrowing_computer_permission_blocks_prior_private_media(team, tool):
-    app,b=team;profile,created=setup_access(b,live=True,actions=('read','computer'))
-    now=time.time();identifier=uuid.uuid4().hex
-    app.state.store.execute('''INSERT INTO operations
-        (id,device_id,project_id,actor,tool,args_summary,fingerprint,state,created,updated,space_id,owner_user_id,grant_id)
-        VALUES(?,'device-team','project-team',?,?,'{}','','succeeded',?,?,'team','alice',?)''',
-        (identifier,'mcp:'+created['connection_id']+':fixture',tool,now,now,created['connection_id']))
-    assert app.state.runtime.operation_row(identifier,principal(app,created['token']))['id']==identifier
-    update_profile(b['owner'],profile,project_policy('read'))
-    with pytest.raises(DevError): app.state.runtime.operation_row(identifier,principal(app,created['token']))
-    assert iam.live_principal(app.state.store,principal(app,created['token'])).scopes=={'read'}
-
-
 def test_profile_builtin_tools_and_descriptions_persist_and_reject_url_overrides(team):
     app,b=team
     policy=project_policy('read','write','execute')

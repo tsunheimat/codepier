@@ -175,14 +175,12 @@ async def test_remote_codex_policy_blocks_before_dispatch_but_preserves_admin_an
         # Give this disposable Connection the resource actions under test so
         # the independent deployment-level Codex denial is actually reached.
         _, principal = fixture.connect({'project_rules': [{'projects': ['project'],
-            'actions': ['read', 'write', 'execute', 'computer']}]})
+            'actions': ['read', 'write', 'execute']}]})
         runtime = Runtime(store)
         rows.clear()
         attempts = [
             ('shell_exec', {'project': 'codepier', 'command': '/Users/test/.local/bin/codex exec task',
                 'cwd': '.', 'timeout_seconds': 60, 'env': {}, 'idempotency_key': 'codex-block-shell'}),
-            ('computer_status', {'project': 'codepier', 'probe': True}),
-            ('computer_apps', {'project': 'codepier'}),
         ]
         for name, values in attempts:
             with pytest.raises(DevError) as caught:
@@ -192,9 +190,7 @@ async def test_remote_codex_policy_blocks_before_dispatch_but_preserves_admin_an
         assert all(row[1]['status'] == 'denied' for row in rows)
         assert store.all('SELECT id FROM operations') == []
         assert remote_codex_denial('shell_exec', {'command': 'printf ordinary-shell'}, principal) is None
-        assert remote_codex_denial('computer_status', {'probe': False}, principal) is None
-        assert remote_codex_denial('computer_session_close', {}, principal) is None
-        admin = Principal('panel:admin', 'alice', {'read', 'execute', 'computer'}, ['project'], admin=True)
+        admin = Principal('panel:admin', 'alice', {'read', 'execute'}, ['project'], admin=True)
         assert remote_codex_denial('shell_exec', {'command': 'codex --version'}, admin) is None
     finally:
         fixture.close()

@@ -139,7 +139,8 @@ def test_rotation_covers_gateway_oidc_and_preserves_retry_and_idempotency(gw,oid
                   (identity['id'],'OIDC_UPSTREAM_ERROR',digest(identity['upstream_tokens']),provider['version'],identity['checked_at']))
     expected={}
     for table,column in keyring.CIPHER_COLUMNS:
-        primary={'oidc_transactions':'state_hash','oauth_refresh_receipts':'predecessor_hash'}.get(table,'id')
+        primary={'oidc_transactions':'state_hash','oauth_refresh_receipts':'predecessor_hash',
+                 'admin_oauth_refresh_receipts':'predecessor_hash'}.get(table,'id')
         for row in store.all(f"SELECT {primary} AS id,{column} AS cipher FROM {table} WHERE {column} IS NOT NULL AND {column}!=''"):
             expected[(table,column,primary,row['id'])]=store.decrypt(row['cipher'])
     assert {'oidc_providers','oidc_transactions','external_identities','gateway_accounts','gateway_calls','gateway_secrets'}<={k[0] for k in expected}

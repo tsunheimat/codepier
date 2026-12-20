@@ -31,8 +31,8 @@ class WorkspaceFixture:
             for identifier in ('a','b','c'):
                 self.store.db.execute('INSERT INTO storage_mappings(id,pool_id,device_id,path,writable,allow_tasks,validated_at) VALUES(?,?,?,?,1,1,1)',
                     ('map_'+identifier,'pool',identifier,'/mnt/'+identifier))
-            self.store.db.execute("""INSERT INTO space_sources(id,space_id,name,source_kind,pool_id,subpath,mode,allow_tasks,validated_at)
-                VALUES('folder','alice','Shared source','storage','pool','team','write',1,1)""")
+            self.store.db.execute("""INSERT INTO space_sources(id,space_id,name,pool_id,subpath,mode,allow_tasks,validated_at)
+                VALUES('folder','alice','Shared source','pool','team','write',1,1)""")
             for identifier in ('a','b'):
                 self.store.db.execute('INSERT INTO space_source_mappings VALUES(?,?,?,?,?)',('alice','folder','pool','map_'+identifier,identifier))
             self.store.db.execute('INSERT INTO projects(id,space_id,alias,alias_key,source_id,subpath,owner_user_id,created) VALUES(?,?,?,?,?,?,?,?)',

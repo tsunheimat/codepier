@@ -17,18 +17,15 @@ class CodingArgs(BaseModel):
 
 
 class OpenWorkspace(CodingArgs):
-    workspace_id: str = Field(default='', pattern=r'^(|[a-f0-9]{32})$')
     project: str = Field(min_length=1, max_length=100)
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
     context_id: str = Field(default='', pattern=r'^(|[a-f0-9]{64})$')
     capture_baseline: bool = Field(default=False, description='Capture before editing, not after. Bounded source snapshot, not a Git commit or authorship proof.')
     max_chars: int = Field(default=6000, ge=1000, le=32000)
     max_files: int = Field(default=8, ge=1, le=32)
-    include_skills: bool = True
 
 
 class ShowChanges(CodingArgs):
-    workspace_id: str = Field(default='', pattern=r'^(|[a-f0-9]{32})$')
     project: str = Field(min_length=1, max_length=100)
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
     baseline_ref: str = Field(default='', pattern=r'^(|[a-f0-9]{32})$')
@@ -66,7 +63,6 @@ class PatchChange(CodingArgs):
 
 
 class ApplyPatch(CodingArgs):
-    workspace_id: str = Field(default='', pattern=r'^(|[a-f0-9]{32})$')
     project: str = Field(min_length=1, max_length=100)
     idempotency_key: str = Field(min_length=8, max_length=128)
     changes: list[PatchChange] = Field(min_length=1, max_length=32)

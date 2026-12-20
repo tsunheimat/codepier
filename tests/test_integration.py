@@ -12,7 +12,7 @@ def test_real_outbound_agent_online_and_alias(stack):
     devices=stack.client.get('/api/devices').json()['devices'];assert devices[0]['online']
     resolved=stack.mcp('workspace',{'operation':'resolve','project':'iMaGo'})['structuredContent']
     assert resolved['id']==stack.project['id']
-    assert stack.call('projects_resolve',{'project':stack.project['id']})['root']==f"/folders/{stack.folder_resource['id']}/Imago"
+    assert stack.call('projects_resolve',{'project':stack.project['id']})['root']==f"{stack.storage_pool['abstract_base']}/Imago"
     assert len(stack.mcp('project_query',{'operation':'list'})['structuredContent']['projects'])==3
 
 

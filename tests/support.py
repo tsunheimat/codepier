@@ -153,9 +153,23 @@ class Stack:
         atomic_json(self.config_path,self.config); self.start_agent()
         self.must(self.client.put(f'/api/spaces/{self.space_id}/devices/{self.device}',json={
             'expected_version':0,'idempotency_key':uuid.uuid4().hex}))
-        self.folder_resource=self.create_folder({'name':'Integration sources',
-            'device_id':self.device,'device_path':str(self.root),'mode':'write','allow_tasks':True})
-        self.folder=self.create_source({'name':'Integration sources','source_kind':'folder','folder_resource_id':self.folder_resource['id'],'mode':'write','allow_tasks':True})
+        self.storage_pool=self.create_storage_pool({
+            'name':'Integration sources',
+            'abstract_base':'/integration/sources',
+            'default_fs_device_id':self.device,
+            'default_shell_device_id':self.device,
+            'shell_allowed_device_ids':[self.device],
+            'confirmed_same_storage':True,
+            'mappings':[{'device_id':self.device,'path':str(self.root),'enabled':True}],
+        })
+        pool_mappings=self.must(self.client.get(f"/api/storage-pools/{self.storage_pool['id']}/mappings"))['mappings']
+        self.folder=self.create_source({
+            'name':'Integration sources',
+            'pool_id':self.storage_pool['id'],
+            'mapping_ids':[m['id'] for m in pool_mappings],
+            'mode':'write',
+            'allow_tasks':True,
+        })
         self.projects=[]
         for p in (self.imago,self.nexus,self.lumen):
             self.projects.append(self.create_project({'alias':p.name,'source_id':self.folder['id'],'subpath':p.name,
@@ -174,15 +188,15 @@ class Stack:
         # translation occurs in this fixture. Retry only the same saved request
         # after observing its original validation operation.
         body={'idempotency_key':uuid.uuid4().hex,**body}
-        path='/api/folders' if kind=='inventory-folder' else f'/api/spaces/{self.space_id}/{kind}'
+        path='/api/storage-pools' if kind=='storage-pool' else f'/api/spaces/{self.space_id}/{kind}'
         response=self.client.post(path,json=body)
         if response.status_code==409 and response.json().get('error',{}).get('code')=='VALIDATION_PENDING':
             operation=self.poll(response.json()['error']['operation_id'],timeout=45)
             assert operation['state']=='succeeded',operation
             response=self.client.post(path,json=body)
         return self.must(response)
-    def create_folder(self, body):
-        return self.validated_create('inventory-folder',body)
+    def create_storage_pool(self, body):
+        return self.validated_create('storage-pool',body)
     def create_source(self, body):
         return self.validated_create('sources',body)
     def create_project(self, body):

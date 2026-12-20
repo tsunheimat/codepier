@@ -19,18 +19,10 @@ pytestmark = [pytest.mark.integration, pytest.mark.skipif(os.name == 'nt', reaso
 def core_stack(tmp_path_factory):
     with running_stack(tmp_path_factory.mktemp('core-stack')) as stack:
         stack.stop_agent()
-        provider = stack.directory / 'provider'
-        (provider / 'bin').mkdir(parents=True)
-        launcher = provider / 'bin/computer-use-client-launcher'
-        launcher.write_text('#!' + sys.executable + '\nimport sys\nsys.path.insert(0,' + repr(str(Path(__file__).resolve().parents[1])) + ')\nfrom tests.fake_computer_provider import main\nmain()\n')
-        launcher.chmod(0o700)
         config = json.loads(stack.config_path.read_text())
         config['shell'] = {'enabled': True, 'projects': ['Imago'], 'command': ['/bin/sh', '-c']}
-        config['computer'] = {'enabled': True, 'projects': [stack.project['id']], 'allowed_apps': ['Fixture'], 'plugin_root': str(provider), 'call_timeout_seconds': 5}
         atomic_json(stack.config_path, config)
         stack.start_agent()
-        stack.desktop_token = stack.create_connection(stack.create_profile({'project_rules':[{'projects':[stack.project['id']],'actions':['read', 'computer']}]}))['token']
-        stack.provider = provider
         yield stack
 
 
@@ -79,7 +71,7 @@ def test_short_exec_and_files_during_another_command(core_stack):
         assert live['build']['runtime']['version'] and live['running_jobs'] >= 1
         diagnostics, _ = call(stack, 'process', {'operation': 'diagnostics', 'project': 'Imago'})
         assert diagnostics['tool_count']==len(NATIVE_CATALOG)
-        assert diagnostics['native_core_tool_count'] == 10
+        assert diagnostics['native_core_tool_count'] == 8
         created, _ = call(stack, 'write', {'path': 'nested/new.txt', 'content': 'alpha\nbeta\n', 'expected_sha256': 'new', 'idempotency_key': uuid.uuid4().hex})
         read, _ = call(stack, 'read', {'path': 'nested/new.txt'})
         edited, _ = call(stack, 'edit', {'path': 'nested/new.txt', 'expected_sha256': read['sha256'],
@@ -112,32 +104,6 @@ def test_declared_parent_resource_blocks_only_overlapping_write(core_stack):
     finish(stack, write)
 
 
-def test_computer_images_actions_and_browser_status(core_stack):
-    stack = core_stack
-    token = stack.desktop_token
-    rejected = stack.mcp('computer', {'project': 'Imago', 'operation': 'apps'})
-    assert rejected['isError'] and rejected['structuredContent']['error']['code']=='WORKSPACE_POLICY_DENIED'
-    opened, _ = call(stack, 'computer', {'operation': 'open', 'app': 'Fixture', 'idempotency_key': uuid.uuid4().hex}, token)
-    session = opened['session_id']
-    try:
-        observed, image = call(stack, 'computer', {'operation': 'observe', 'session_id': session}, token)
-        assert any(block['type'] == 'image' for block in image['content'])
-        args = {'operation': 'action', 'session_id': session, 'observation_id': observed['observation_id'],
-            'action': {'type': 'type_text', 'text': 'Fixture input'}, 'idempotency_key': uuid.uuid4().hex}
-        action, _ = call(stack, 'computer', args, token)
-        repeat, _ = call(stack, 'computer', args, token)
-        assert repeat['operation_id'] == action['operation_id']
-        assert (stack.provider / 'state.txt').read_text() == '1'
-        _, polled = finish(stack, action, token)
-        assert any(block['type'] == 'image' for block in polled['content'])
-    finally:
-        call(stack, 'computer', {'operation': 'close', 'session_id': session, 'idempotency_key': uuid.uuid4().hex}, token)
-    browser, _ = call(stack, 'browser', {'operation': 'status'})
-    assert browser['enabled'] is False
-    refused = stack.mcp('browser', {'project': 'Imago', 'operation': 'open', 'url': 'https://example.invalid', 'idempotency_key': uuid.uuid4().hex})
-    assert refused['isError']
-
-
 def test_configured_task_and_nonzero_exit(core_stack):
     stack = core_stack
     receipt, _ = call(stack, 'exec', {'task': 'smoke', 'yield_seconds': 0, 'idempotency_key': uuid.uuid4().hex})
@@ -148,10 +114,10 @@ def test_configured_task_and_nonzero_exit(core_stack):
     assert result['structuredContent']['state'] == 'failed'
 
 
-def test_advanced_review_backup_search_validation_and_removed_workflow(core_stack):
+def test_advanced_review_backup_search_and_removed_workflow(core_stack):
     stack = core_stack
-    help, _ = call(stack, 'workspace', {'operation': 'help', 'tool': 'process', 'action': 'validate'})
-    assert help['scope'] == 'execute' and 'command' in help['inputSchema']['properties']
+    help, _ = call(stack, 'workspace', {'operation': 'help', 'tool': 'process', 'action': 'wait'})
+    assert help['scope'] == 'read'
     opened, _ = call(stack, 'workspace', {'operation': 'open', 'capture_baseline': True})
     patched, _ = call(stack, 'edit', {'changes': [{'action': 'write', 'path': 'core-batch.txt', 'content': 'searchable-fixture\n', 'expected_sha256': 'new'}], 'idempotency_key': uuid.uuid4().hex})
     assert patched['success']
@@ -161,14 +127,6 @@ def test_advanced_review_backup_search_validation_and_removed_workflow(core_stac
     assert history
     retired=stack.mcp('workspace',{'project':'Imago','operation':'workflow_create','options':{'title':'Retired','goal':'No tracking'},'idempotency_key':uuid.uuid4().hex})
     assert retired['isError'] and retired['structuredContent']['error']['code']=='INVALID_ARGUMENTS'
-    artifact, _ = call(stack, 'write', {'operation': 'artifact', 'options': {'path': 'core-batch.txt'}, 'idempotency_key': uuid.uuid4().hex})
-    listed, _ = call(stack, 'read', {'operation': 'artifacts'})
-    assert artifact['artifact_id'] in json.dumps(listed)
     search, _ = call(stack, 'process', {'operation': 'search_start', 'project': 'Imago', 'options': {'query': 'searchable-fixture'}, 'idempotency_key': uuid.uuid4().hex})
     search_data, _ = finish(stack, search)
     assert search_data['search_id']
-    validation, _ = call(stack, 'process', {'operation': 'validate', 'project': 'Imago', 'options': {'command': 'printf validation-ok'}, 'idempotency_key': uuid.uuid4().hex})
-    result, _ = finish(stack, validation)
-    assert result['exit_code'] == 0
-    validations, _ = call(stack, 'process', {'operation': 'validation_list', 'project': 'Imago'})
-    assert validations

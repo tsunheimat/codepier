@@ -21,8 +21,14 @@ from shared.tool_protocol import wire_version, negotiate, require_compatible, ad
 from shared.core_contracts import CORE_ACTIONS, REPLACED_MCP_TOOLS, CORE_TOOLS
 from shared.query_contracts import QUERY_TOOLS
 from shared.util import DevError, atomic_json
-from tests.fake_computer_provider import png, frame
-from shared.computer_media import normalize_content
+
+
+def _png() -> bytes:
+    return (
+        b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
+        b'\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0'
+        b'\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82'
+    )
 
 
 @pytest.fixture
@@ -100,8 +106,8 @@ def test_catalog_compact_and_protocol_boundaries():
         'session', 'get_execution_options', 'sources_list', 'projects_create'}
     # The new Session/options/folder tools add schemas, not untyped catch-alls.
     assert len(json.dumps(core, ensure_ascii=False).encode()) < 110000
-    assert {'browser', 'computer', 'exec', 'edit'} <= {t['name'] for t in tool_definitions('full')}
-    assert not {'browser_open', 'computer_action', 'vps_exec', 'fs_read', 'shell_exec'} & {t['name'] for t in tool_definitions('full')}
+    assert {'read', 'write', 'exec', 'edit', 'workspace', 'process'} <= {t['name'] for t in tool_definitions('full')}
+    assert not {'browser', 'computer', 'browser_open', 'computer_action', 'vps_exec', 'fs_read', 'shell_exec'} & {t['name'] for t in tool_definitions('full')}
     with pytest.raises(ValueError):
         negotiate({'version':'1.13.0'})
     frame=advertisement('a'*64);frame['tool_contracts']['exec']=1
@@ -145,7 +151,7 @@ def test_write_parents_read_pages_and_images(agent):
     assert len(page['content'].encode()) <= 51200 and page['next_offset'] > 1
     next_page = file_call(agent, 'read', path='large.txt', offset=page['next_offset'], expected_sha256=page['sha256'])
     assert next_page['offset'] == page['end_line'] + 1
-    (root / 'image.png').write_bytes(png())
+    (root / 'image.png').write_bytes(_png())
     image = file_call(agent, 'read', path='image.png')
     rendered = core_result('read', {}, image)
     assert rendered['content'][1]['type'] == 'image'
@@ -228,10 +234,10 @@ async def test_facades_enforce_action_scopes_and_process_waits_are_parallel(runt
     instance, principal = runtime
     caller = reader_principal(instance)
     with pytest.raises(DevError) as denied:
-        await instance.invoke('computer', {'operation': 'apps', 'project': 'Fixture'}, caller)
+        await instance.invoke('write', {'project': 'Fixture', 'path': 'blocked.txt', 'content': 'no', 'expected_sha256': 'new', 'idempotency_key': 'write-denied'}, caller)
     assert denied.value.code == 'WORKSPACE_POLICY_DENIED'
     with pytest.raises(DevError) as denied:
-        await instance.invoke('browser', {'operation': 'open', 'project': 'Fixture', 'url': 'https://example.invalid', 'idempotency_key': 'open-browser'}, caller)
+        await instance.invoke('exec', {'project': 'Fixture', 'command': 'true', 'idempotency_key': 'exec-denied'}, caller)
     assert denied.value.code == 'WORKSPACE_POLICY_DENIED'
     result = await instance.invoke('workspace', {}, caller)
     assert result['projects'][0]['alias'] == 'Fixture'
@@ -278,18 +284,6 @@ async def test_saved_vps_target_keeps_credentials_private_and_binding_pinned(run
         instance.vps.transport(request_data, None)
 
 
-def test_desktop_native_images_survive_facade_and_batch_poll():
-    data = normalize_content(frame())
-    direct = core_result('computer', {'operation': 'observe'}, data)
-    polled = core_result('process', {'operation': 'get'}, {'operations': [
-        {'tool': 'computer_observe', 'state': 'succeeded', 'result': {'ok': True, 'data': data}}]})
-    for value in [direct, polled]:
-        assert any(block['type'] == 'image' for block in value['content'])
-        assert '_computer_content' not in json.dumps(value['structuredContent'])
-    expired = {**data, 'computer_expires_at': time.time() - 1}
-    assert len(core_result('computer', {'operation': 'observe'}, expired)['content']) == 1
-
-
 def test_bridge_does_not_invent_lookup_filters_or_workspace_arguments():
     for name in ['workspace', 'process']:
         call = {'method': 'tools/call', 'params': {'name': name, 'arguments': {}}}
@@ -300,7 +294,7 @@ def test_bridge_does_not_invent_lookup_filters_or_workspace_arguments():
 async def test_complete_capability_discovery_and_no_unmapped_public_tool(runtime):
     instance, principal = runtime
     assert set(TOOLS) - CORE_TOOLS - QUERY_TOOLS - set(REPLACED_MCP_TOOLS) == {
-        'integration_control', 'validations_accept', 'readiness_get', 'get_profile', 'get_access_context',
+        'get_profile', 'get_access_context',
         'session', 'get_execution_options', 'project_routes_get'}
     help_catalog = await instance.invoke('workspace', {'operation': 'help'}, principal)
     assert 'readiness' not in help_catalog['tools']['workspace']['operations']
@@ -313,24 +307,14 @@ async def test_complete_capability_discovery_and_no_unmapped_public_tool(runtime
         for operation, backend in operations.items():
             help = await instance.invoke('workspace', {'operation': 'help', 'tool': name, 'action': operation}, principal)
             assert help['scope'] == TOOLS[backend].scope
-            native_import = name == 'write' and operation == 'import'
-            assert help['arguments_location'] == ('top-level' if native_import else 'options')
+            assert help['arguments_location'] == 'options'
             assert help['inputSchema']['additionalProperties'] is False
-            if native_import:
-                assert 'file' in help['inputSchema']['required']
-                assert 'path' in help['inputSchema']['properties']['options']['required']
-                assert 'file' not in help['inputSchema']['properties']['options']['properties']
-            else:
-                assert not {'project', 'workspace_id', 'idempotency_key'} & help['inputSchema']['properties'].keys()
+            assert not {'project', 'workspace_id', 'idempotency_key'} & help['inputSchema']['properties'].keys()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('name,operation,options', [
-    ('workspace', 'worktree_create', {'label': 'Isolated worktree'}),
     ('edit', 'checkpoint', {}),
-    ('write', 'import', {'path': 'file', 'file': {'file_id': 'x', 'download_url': 'https://example.invalid/file'}}),
-    ('process', 'validate', {'command': 'true'}),
-    ('read', 'lsp', {'action': 'symbols', 'path': 'file.py'}),
 ])
 async def test_advanced_aliases_do_not_bypass_scopes(runtime, name, operation, options):
     instance, principal = runtime
@@ -351,15 +335,12 @@ async def test_advanced_options_cannot_override_project_or_smuggle_parameters(ru
     assert error.value.code == 'INVALID_ARGUMENTS'
 
 
-def test_help_describes_public_batch_ids_and_skill_options():
+def test_help_describes_public_batch_ids_and_session_options():
     from hub.core_tools import help_result
     from jsonschema import Draft202012Validator
     process = help_result('process', 'wait')['inputSchema']
     Draft202012Validator(process).validate({'operation': 'wait', 'operation_ids': ['original-operation'], 'wait_seconds': 1})
     assert 'operation_id' not in process['properties']
-    skills = help_result('workspace', 'skills')['inputSchema']
-    Draft202012Validator(skills).validate({'operation': 'skills', 'project': 'Fixture', 'options': {'include_disabled': True}})
-    assert 'include_disabled' not in skills['properties']
     with pytest.raises(DevError) as retired:
         help_result('conversations', 'associate')
     assert retired.value.code == 'UNKNOWN_OPERATION'

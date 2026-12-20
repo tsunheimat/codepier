@@ -61,10 +61,22 @@ class CurrentModel:
     def folder(self, identifier, *, space, device, path, mode='write', allow_tasks=True):
         assert Path(path).is_absolute()
         owner=self.store.one('SELECT owner_user_id FROM devices WHERE id=?',(device,))['owner_user_id']
-        self.store.execute('''INSERT INTO folders(id,name,device_id,device_path,owner_user_id,mode,allow_tasks,enabled,validated_at,created,updated)
-            VALUES(?,?,?,?,?,?,?,1,1,1,1)''',(identifier,identifier,device,str(path),owner,mode,int(allow_tasks)))
-        self.store.execute('''INSERT INTO space_sources(id,space_id,name,source_kind,folder_resource_id,mode,allow_tasks,validated_at)
-            VALUES(?,?,?,'folder',?,?,?,1)''',(identifier,space,identifier,identifier,mode,int(allow_tasks)))
+        pool_id=f'pool_{identifier}'
+        mapping_id=f'map_{identifier}'
+        shell_dev=device if (mode=='write' and allow_tasks) else None
+        self.store.execute('INSERT OR IGNORE INTO space_devices(space_id,device_id) VALUES(?,?)',(space,device))
+        self.store.execute('''INSERT INTO storage_pools
+            (id,name,abstract_base,owner_user_id,default_fs_device_id,default_shell_device_id,shell_allowed_device_ids,enabled,created,updated)
+            VALUES(?,?,?,?,?,?,?,1,1,1)''',
+            (pool_id,identifier,f'/pools/{identifier}',owner,device,shell_dev,json.dumps([shell_dev] if shell_dev else [])))
+        self.store.execute('''INSERT INTO storage_mappings
+            (id,pool_id,device_id,path,writable,allow_tasks,enabled,validated_at)
+            VALUES(?,?,?,?,?,?,1,1)''',
+            (mapping_id,pool_id,device,str(path),int(mode=='write'),int(allow_tasks)))
+        self.store.execute('''INSERT INTO space_sources(id,space_id,name,pool_id,mode,allow_tasks,validated_at)
+            VALUES(?,?,?,?,?,?,1)''',(identifier,space,identifier,pool_id,mode,int(allow_tasks)))
+        self.store.execute('INSERT INTO space_source_mappings VALUES(?,?,?,?,?)',
+            (space,identifier,pool_id,mapping_id,device))
         return identifier
 
     def project(self, identifier, *, space, folder, owner, alias=None, subpath='.'):

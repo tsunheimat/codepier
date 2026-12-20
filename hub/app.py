@@ -33,16 +33,13 @@ from hub.api.activity import make_activity_router
 from hub.call_log import register_call_log
 from hub.api.settings import make_settings_router
 from hub.api.system import make_system_router
-from hub.api.models import Model, ComputerDecision, Login, DeviceCreate, DeviceUpdate, ToolCall, PasswordInput, SettingsInput
-from hub.artifacts import make_artifact_router
+from hub.api.models import Model, Login, DeviceCreate, DeviceUpdate, ToolCall, PasswordInput, SettingsInput
 from hub.agent_install import make_agent_install_router
-from hub.native_cli import make_native_router
 from hub.vps import make_vps_router
-from hub.vps_terminal import make_vps_terminal_router
 from hub.vps_cutoff import automatic_cutoff
 from hub.panel_update import make_panel_update_router
-from hub.integrations import CallTimingMiddleware
 from hub.mcp_request_audit import MCPRequestAuditMiddleware
+from hub.session_activity import SessionActivityMiddleware
 from hub.mcp import make_router
 from hub.admin_mcp import make_admin_mcp_router
 from hub.oauth import OAuth
@@ -119,8 +116,8 @@ def create_app(data_dir: str | None = None):
         app.add_middleware(iam.AuditContextMiddleware)
         app.add_middleware(BodyLimit)
         app.add_middleware(PanelMaintenanceMiddleware, gate=maintenance)
-        app.add_middleware(CallTimingMiddleware, runtime=runtime)
         install_http_behaviors(app)
+        app.add_middleware(SessionActivityMiddleware, runtime=runtime)
         app.add_middleware(MCPRequestAuditMiddleware)
         context = HubContext(store, runtime, auth, config, maintenance, public_url, BASE)
         for make in (make_accounts_router, make_devices_router, make_projects_router,
@@ -133,8 +130,7 @@ def create_app(data_dir: str | None = None):
         app.include_router(runtime.oauth.router)
         app.include_router(make_router(auth, runtime, public_url))
         app.include_router(make_admin_mcp_router(auth, runtime, public_url))
-        for make in (make_artifact_router, make_native_router,
-                     make_vps_router, make_vps_terminal_router, make_panel_update_router):
+        for make in (make_vps_router, make_panel_update_router):
             app.include_router(make(auth, runtime))
         app.include_router(make_agent_install_router(runtime, auth))
         register_call_log(app, runtime, auth)

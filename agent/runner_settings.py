@@ -122,17 +122,12 @@ def defaults(path, config):
 def templates(path):
     """Examples for adding list/map entries; validation still uses validate_config."""
     from agent.ssh import validate_ssh
-    from agent.integration_config import validate_integrations
     ssh = validate_ssh({'targets': {'example': {'host_alias': 'example'}}})['targets']['example']
-    language = validate_integrations({'language_servers': {'example': {'command': ['language-server']}}})['language_servers']['example']
     return {
         'allowed_roots': {'path': '', 'writable': False, 'allow_tasks': False},
         'tasks': {'command': ['echo', 'example'], 'description': '', 'projects': [], 'cwd': '.',
                   'timeout': 300, 'env': {}, 'allow_read_concurrency': False},
         'ssh.targets': ssh,
-        'skills.extra_roots': {'path': '', 'projects': []},
-        'integrations.language_servers': language,
-        'integrations.file_hosts': [], 'integrations.extra_file_hosts': [],
     }
 
 
@@ -142,8 +137,6 @@ def readiness(config):
     def executable(name):
         return bool(shutil.which(name, path=path))
     ssh_available = executable('ssh')
-    from agent.computer import discover_provider
-    provider = discover_provider(config['computer'])
     rch_available = executable(config['rch']['executable'])
     return {
         'shell': {'enabled': shell['enabled'], 'executable_available': executable(shell['command'][0]),
@@ -162,16 +155,6 @@ def readiness(config):
         'roots': [{'path': root['path'], 'exists': Path(root['path']).expanduser().is_dir(),
                    'writable': root.get('writable', True), 'allow_tasks': root.get('allow_tasks', False)}
                   for root in config['allowed_roots']],
-        'skills': {'codex_enabled': config['skills']['codex_enabled'], 'read_only': True,
-                   'extra_roots': [{'path': item['path'], 'exists': Path(item['path']).expanduser().is_dir()}
-                                   for item in config['skills']['extra_roots']]},
-        'computer': {'enabled': config['computer']['enabled'], 'provider_available': provider['available'],
-                     'native_permissions_verified': False},
-        'language_servers': {name: {'enabled': spec['enabled'], 'executable_available': executable(spec['command'][0]),
-                                   'handshake_verified': False}
-                             for name, spec in config['integrations']['language_servers'].items()},
-        'browser': {'enabled': config['integrations']['browser']['enabled'], 'extension_verified': False,
-                    'local_confirmation_required': True},
         'mcp_policy': config['mcp_policy'],
     }
 

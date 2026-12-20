@@ -146,7 +146,7 @@ class Store:
         # just to audit a thin status read.
         tables = {'operation': 'operations', 'project': 'projects', 'device': 'devices',
                   'profile': 'access_profiles',
-                  'artifact': 'artifacts', 'grant': 'grants', 'vps': 'vps_connections'}
+                  'grant': 'grants', 'vps': 'vps_connections'}
         if target_kind is not None and target_kind not in tables:
             raise ValueError('Unknown audit target kind')
         # A verified caller scope (including MCP) takes precedence even when the
@@ -170,7 +170,7 @@ class Store:
         # Conservative invalidation is safe even if the transaction rolls back.
         # No SQL text or bound value is retained in this process-local revision.
         import re
-        if re.search(r"\b(?:sessions|session_security|users|iam_users|spaces|memberships|membership_blocks|external_identities|oidc_providers|access_profiles|grants|tokens|admin_mcp_grants|admin_mcp_tokens|projects|devices|external_integrations|project_integrations|external_plugin_consents|space_devices|storage_pools|storage_mappings|folders|space_source_mappings|space_sources|space_vps|vps_connections|vps_projects|project_shell_settings|space_execution_settings|project_execution_settings|gateway_[a-z_]+)\b", sql, re.I):
+        if re.search(r"\b(?:sessions|session_security|users|iam_users|spaces|memberships|membership_blocks|external_identities|oidc_providers|access_profiles|grants|tokens|admin_mcp_grants|admin_mcp_tokens|projects|devices|external_integrations|project_integrations|external_plugin_consents|space_devices|storage_pools|storage_mappings|space_source_mappings|space_sources|space_vps|vps_connections|vps_projects|project_shell_settings|space_execution_settings|project_execution_settings|gateway_[a-z_]+)\b", sql, re.I):
             self.session_revision += 1
 
     def after_commit(self, callback):

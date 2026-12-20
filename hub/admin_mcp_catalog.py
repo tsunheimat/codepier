@@ -19,9 +19,9 @@ ADMIN_MCP_INSTRUCTIONS = (
     "CodePier Hub Admin MCP (/admin/mcp). Authenticated as an active Hub instance administrator. "
     "Use domain-grouped tools to inspect and manage every Hub Web UI setting: system settings, "
     "admin MCP tokens, panel updates, IAM users/sessions, OIDC providers & mappings, devices, "
-    "builtin roots, remote runner settings, folders, storage pools & mappings, VPS inventory & "
+    "builtin roots, remote runner settings, storage pools & mappings, VPS inventory & "
     "bindings, workspaces/members/invites/execution, sources, projects, access profiles & client "
-    "connections, MCP gateway connectors/accounts/bindings, external plugins, approvals, audit logs, "
+    "connections, MCP gateway connectors/accounts/bindings, external plugins, audit logs, "
     "and operations. Call hub_admin_help(action='tool', tool_name=...) to inspect exact payload and "
     "query schemas for any tool or action. Always read current state first to obtain expected_version "
     "or expected_revision before mutating, and supply unique idempotency_key values where required."
@@ -157,20 +157,6 @@ ADMIN_TOOLS_CATALOG: dict[str, ToolSpec] = {
             "ssh_hosts": ActionSpec("GET", "/api/devices/{device_id}/ssh-hosts", "Discover configured SSH hosts on the device.", path_params=("device_id",), read_only=True),
         },
     ),
-    "hub_folders": ToolSpec(
-        name="hub_folders",
-        description="Manage global Folder inventory resources bound to devices.",
-        param_names=("folder_id",),
-        has_query=True,
-        has_payload=True,
-        has_expected_version=True,
-        actions={
-            "list": ActionSpec("GET", "/api/folders", "List global Folder inventory.", read_only=True),
-            "create": ActionSpec("POST", "/api/folders", "Create a validated Folder resource.", payload_hint="{name, device_id, device_path, mode ('read'|'write'), allow_tasks: bool, enabled?: bool, expected_version?: 0, idempotency_key}"),
-            "update": ActionSpec("PUT", "/api/folders/{folder_id}", "Update a Folder resource.", path_params=("folder_id",), payload_hint="{name, device_id, device_path, mode, allow_tasks, enabled?, expected_version: int, idempotency_key}"),
-            "delete": ActionSpec("DELETE", "/api/folders/{folder_id}", "Delete an unused Folder resource.", path_params=("folder_id",), query_hints=("expected_version",)),
-        },
-    ),
     "hub_storage": ToolSpec(
         name="hub_storage",
         description="Manage global Storage Pools and per-device Storage Mappings.",
@@ -210,8 +196,8 @@ ADMIN_TOOLS_CATALOG: dict[str, ToolSpec] = {
     ),
     "hub_spaces": ToolSpec(
         name="hub_spaces",
-        description="Manage Workspaces (spaces), members, suspensions, invitations, workspace device bindings/selections, execution settings, resource details, and artifact sharing.",
-        param_names=("space_id", "user_id", "invite_id", "device_id", "kind", "resource_id", "artifact_id"),
+        description="Manage Workspaces (spaces), members, suspensions, invitations, workspace device bindings/selections, execution settings, and resource details.",
+        param_names=("space_id", "user_id", "invite_id", "device_id", "kind", "resource_id"),
         has_query=True,
         has_payload=True,
         actions={
@@ -234,19 +220,18 @@ ADMIN_TOOLS_CATALOG: dict[str, ToolSpec] = {
             "set_execution": ActionSpec("PUT", "/api/spaces/{space_id}/execution", "Update workspace execution routing settings.", path_params=("space_id",), payload_hint="{settings: SpaceExecutionSettings, expected_version?: int, idempotency_key: string}"),
             "preview_execution": ActionSpec("POST", "/api/spaces/{space_id}/execution/preview", "Preview workspace execution routing resolution.", path_params=("space_id",), payload_hint="{settings: SpaceExecutionSettings, expected_version: int}"),
             "resource_detail": ActionSpec("GET", "/api/spaces/{space_id}/resources/{kind}/{resource_id}", "Inspect a workspace resource ('project'|'vps'|'mcp') configuration, profiles, and records.", path_params=("space_id", "kind", "resource_id"), read_only=True),
-            "share_artifact": ActionSpec("PUT", "/api/spaces/{space_id}/share/artifact/{artifact_id}", "Update artifact sharing visibility ('private'|'space').", path_params=("space_id", "artifact_id"), payload_hint="{visibility: 'private'|'space'}"),
         },
     ),
     "hub_sources": ToolSpec(
         name="hub_sources",
-        description="Manage workspace Sources (folder and storage pool imports) and browse directories inside a source.",
+        description="Manage workspace Sources (storage pool imports) and browse directories inside a source.",
         param_names=("space_id", "source_id"),
         has_query=True,
         has_payload=True,
         has_expected_version=True,
         actions={
             "list": ActionSpec("GET", "/api/spaces/{space_id}/sources", "List sources in a workspace.", path_params=("space_id",), read_only=True),
-            "create": ActionSpec("POST", "/api/spaces/{space_id}/sources", "Import a folder or storage pool into a workspace.", path_params=("space_id",), payload_hint="{name, source_kind ('folder'|'storage'), folder_resource_id?/pool_id?, subpath?, mode ('read'|'write'), allow_tasks: bool, files?, shell?, enabled?, mapping_ids?, expected_version?: 0, idempotency_key}"),
+            "create": ActionSpec("POST", "/api/spaces/{space_id}/sources", "Import a storage pool into a workspace.", path_params=("space_id",), payload_hint="{name, pool_id, subpath?, mode ('read'|'write'), allow_tasks: bool, files?, shell?, enabled?, mapping_ids?, expected_version?: 0, idempotency_key}"),
             "update": ActionSpec("PUT", "/api/spaces/{space_id}/sources/{source_id}", "Update a workspace source.", path_params=("space_id", "source_id"), payload_hint="{..., expected_version: int, idempotency_key}"),
             "delete": ActionSpec("DELETE", "/api/spaces/{space_id}/sources/{source_id}", "Delete an unused workspace source.", path_params=("space_id", "source_id"), query_hints=("expected_version",)),
             "browse": ActionSpec("GET", "/api/spaces/{space_id}/sources/{source_id}/browse", "Browse directories within a workspace source.", path_params=("space_id", "source_id"), query_hints=("path", "offset"), read_only=True),
@@ -332,8 +317,8 @@ ADMIN_TOOLS_CATALOG: dict[str, ToolSpec] = {
     ),
     "hub_audit": ToolSpec(
         name="hub_audit",
-        description="Inspect audit logs, operations, call logs, audit sessions, conversations, source-lock release, and computer-use approvals.",
-        param_names=("operation_id", "identifier", "conversation_id", "approval_id"),
+        description="Inspect audit logs, operations, call logs, audit sessions, conversations, and source-lock release.",
+        param_names=("operation_id", "identifier", "conversation_id"),
         has_query=True,
         has_payload=True,
         actions={
@@ -348,8 +333,6 @@ ADMIN_TOOLS_CATALOG: dict[str, ToolSpec] = {
             "conversation_get": ActionSpec("GET", "/api/conversations/{conversation_id}", "Get conversation details.", path_params=("conversation_id",), read_only=True),
             "conversation_associate": ActionSpec("POST", "/api/conversations", "Associate a conversation with resources.", payload_hint="Conversations associate payload"),
             "conversation_update": ActionSpec("PUT", "/api/conversations/{conversation_id}", "Update conversation label or URL.", path_params=("conversation_id",), payload_hint="{label?, original_url?}"),
-            "approvals_list": ActionSpec("GET", "/api/computer/approvals", "List pending computer-use approval requests.", read_only=True),
-            "approval_decide": ActionSpec("POST", "/api/computer/approvals/{approval_id}", "Accept, decline, or cancel a pending computer-use approval.", path_params=("approval_id",), payload_hint="{action: 'accept'|'decline'|'cancel'}"),
         },
     ),
 }

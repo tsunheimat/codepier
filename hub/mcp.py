@@ -25,7 +25,6 @@ from shared.core_contracts import CORE_INSTRUCTIONS, CORE_TOOLS, REPLACED_MCP_TO
 from hub.core_tools import result as core_result
 from hub.session_activity import mark_error
 from shared.mcp_presentation import present, error_view
-from shared.integration_contracts import ADMIN_TOOLS,APP_ONLY_TOOLS
 from shared.util import DevError,VERSION,valid_json_value
 from shared.mcp_protocol import MODERN,LEGACY,SUPPORTED,SERVER_INFO,ProtocolError,is_modern,validate_modern,complete,capabilities
 
@@ -168,7 +167,6 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
             elif method=='tools/call':
                 name=params.get('name');arguments=params.get('arguments',{})
                 if not isinstance(name,str) or not isinstance(arguments,dict):return failure(identifier,-32602,'Expected tool name and arguments object',400 if modern else 200)
-                trace=None
                 route=None
                 try:
                     route=await runtime.store.run(lambda: tools.resolve(principal, name, builtin_tools=builtin_tools))
@@ -207,12 +205,6 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
                             rendered=rewrite_unified_receipt(core_result(render_name,render_args,value))
                             result=await runtime.store.run(mcp_apps.attach,rendered,render_name,render_args,value,request_public_url)
                     else:
-                        if arguments.get('project') and isinstance(arguments['project'],str):
-                            project=await runtime.store.run(runtime.project, arguments['project'], principal)
-                            try:
-                                trace=await runtime.store.run(runtime.integrations.begin,principal,project,name,metadata)
-                                request.state.codepier_call_trace=trace
-                            except Exception:runtime.integrations.write_errors+=1
                         mark('invoke_started')
                         value=await runtime.invoke(name,arguments,principal)
                         principal=await runtime.store.run(auth.bearer,request)
@@ -224,9 +216,6 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
                         if name == 'get_access_context':
                             value={**value,'gateway':await runtime.store.run(runtime.gateway.context,principal)}
                         result=await runtime.store.run(mcp_apps.attach,core_result(name,arguments,value),name,arguments,value,request_public_url)
-                        if trace:
-                            trace['operation_id']=value.get('operation_id')
-                            trace['status']='tool_error' if result.get('isError') else 'complete'
                         if modern and name=='exec' and task_supported(metadata):
                             created=await runtime.store.run(tasks.create,value,arguments,principal)
                             if created is not None:result=created
@@ -243,7 +232,6 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
                     result={'content':[{'type':'text','text':json.dumps(value,ensure_ascii=False)}],'structuredContent':value,'isError':True}
                     if name == 'get_profile' or route and route.backend=='remote':result.pop('structuredContent',None)
                     if exc.details.get('call_id'):result['_meta']={'codepier/callId':exc.details['call_id']}
-                    if trace:trace['status']='tool_error';trace['operation_id']=exc.details.get('operation_id')
                     if exc.code=='INSUFFICIENT_SCOPE':
                         scopes=[WORKSPACE_SCOPE]
                         metadata_url=public_base+'/.well-known/oauth-protected-resource/mcp'

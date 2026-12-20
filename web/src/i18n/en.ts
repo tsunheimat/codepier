@@ -1,0 +1,247 @@
+import type { Dictionary } from './zh-Hant';
+
+export const en: Dictionary = {
+  // Brand & Shell
+  appName: 'CodePier',
+  appSubtitle: 'Control Plane',
+  navWorkspaces: 'Workspaces',
+  navDevices: 'Devices & Runners',
+  navStoragePools: 'Storage Pools',
+  navVps: 'VPS',
+  navActivity: 'Activity & Audit',
+  navSettings: 'Account & Settings',
+  logout: 'Sign out',
+  loading: 'Loading…',
+  refresh: 'Refresh',
+  save: 'Save',
+  saving: 'Saving…',
+  cancel: 'Cancel',
+  close: 'Close',
+  delete: 'Delete',
+  create: 'Create',
+  edit: 'Edit',
+  copy: 'Copy',
+  copied: 'Copied',
+  confirm: 'Confirm',
+  enabled: 'Enabled',
+  disabled: 'Disabled',
+  online: 'Online',
+  offline: 'Offline',
+  actions: 'Actions',
+  status: 'Status',
+  name: 'Name',
+  description: 'Description',
+  version: 'Version',
+  none: 'None',
+  all: 'All',
+  search: 'Search',
+  noData: 'No records yet',
+  back: 'Back',
+  viewDetail: 'Inspect',
+  menu: 'Menu',
+
+  // Theme & Language
+  themeLight: 'Light',
+  themeDark: 'Dark',
+  themeSystem: 'System',
+  languageZhHant: '繁體中文',
+  languageEn: 'English',
+
+  // Auth & Login
+  loginTitle: 'Sign in to CodePier',
+  loginSubtitle: 'Manage Workspaces, Runners, Storage Pools, and MCP access governance',
+  loginUsername: 'Username',
+  loginPassword: 'Password',
+  loginSubmit: 'Sign in',
+  loginOidcDivider: 'Or continue with OIDC SSO',
+  loginNotConfigured: 'Hub is not initialized yet. Run python -m hub init on the host first.',
+  loginFailed: 'Sign in failed. Check your username and password.',
+
+  // OAuth 2.1 Consent
+  consentTitle: 'Authorize External MCP Client',
+  consentAdminTitle: 'Authorize Hub Admin MCP (/admin/mcp)',
+  consentSubtitle: 'Each connection is immutably bound to one Workspace and Access Profile.',
+  consentAdminSubtitle: 'This grants full Hub instance administrator privileges (codepier.admin).',
+  consentClient: 'Client',
+  consentRedirect: 'Redirect URI',
+  consentResource: 'Target Resource',
+  consentStep1: 'Step 1: Select Workspace',
+  consentStep2: 'Step 2: Select Access Profile',
+  consentChooseSpace: '— Select a Workspace —',
+  consentChooseProfile: '— Select a Workspace first —',
+  consentSelectProfile: '— Select an Access Profile —',
+  consentMode: 'Consent Mode',
+  consentModeFixed: 'Fixed snapshot (fixed) — freeze current Profile version & target fingerprints',
+  consentModeLive: 'Live tracking (live) — follow Profile updates within your member ceiling',
+  consentConfirmLive:
+    'I understand this connection tracks future Profile updates within my member ceiling.',
+  consentConfirmExternalMcp: 'Also authorize External MCP Gateway tools included in this Profile.',
+  consentConfirmAdmin:
+    'I explicitly confirm granting full Hub instance administration access (/admin/mcp).',
+  consentAllow: 'Allow Access',
+  consentDeny: 'Deny',
+  consentNoProfiles: 'No enabled Access Profiles exist in this Workspace yet.',
+
+  // Workspaces
+  spacesTitle: 'Workspaces',
+  spacesSubtitle:
+    'Every Workspace is isolated by explicit URL route; external MCP clients never switch spaces.',
+  spacesCreate: 'New Workspace',
+  spacesNewLabel: 'Workspace Name',
+  spacesKindPersonal: 'Personal Space',
+  spacesKindWorkspace: 'Team Workspace',
+  spacesRestore: 'Restore Workspace',
+  spacesArchive: 'Disable Workspace',
+  spacesOpen: 'Open',
+  tabProjects: 'Projects & Sources',
+  tabAccess: 'Access Profiles & MCP',
+  tabRouting: 'VPS & Remote Test Routing',
+  tabMcp: 'MCP Gateway & Plugins',
+  tabMembers: 'Members & Invites',
+
+  // Projects & Sources
+  sourcesTitle: 'Workspace Storage Sources',
+  sourcesAdd: 'Add Source',
+  sourcesImportExisting: 'Import Existing Storage Pool',
+  sourcesCreateSingle: 'Single-Device Folder (1-Step)',
+  sourcesCreateMulti: 'Multi-Device Shared Mount Pool',
+  sourcesEmpty: 'No Storage Pool sources imported into this Workspace yet.',
+  sourcesBrowse: 'Browse Directory',
+  sourcesModeRead: 'Read-Only Reference (read)',
+  sourcesModeWrite: 'Writable Dev Source (write)',
+  sourcesAllowTasks: 'Allow commands & tasks',
+  projectsTitle: 'Projects',
+  projectsCreate: 'New Project',
+  projectsEmpty: 'No Projects in this Workspace yet.',
+  projectsAlias: 'Project Alias',
+  projectsSource: 'Storage Source',
+  projectsSubpath: 'Subpath',
+  projectsShellOverride: 'Shell Runner Override',
+  projectsTestRouting: 'Test & RCH Routing',
+  projectsLinkedVps: 'Linked VPS',
+  projectsOfflineWarning:
+    'Resolved FS or Shell Runner is offline — CodePier never silently fails over.',
+
+  // Access Profiles & Connections
+  mcpEndpointLabel: 'MCP Endpoint URL',
+  profilesTitle: 'Access Profiles',
+  profilesCreate: 'New Profile',
+  profilesEmpty: 'No Access Profiles created yet.',
+  profilesBuiltinTools: 'Built-in Tool Surface',
+  profilesBuiltinAll: 'Full Tool Catalog (all)',
+  profilesBuiltinCompact: 'Compact Dual-Tool (compact: query + act)',
+  profilesDescriptions: 'Tool Descriptions',
+  profilesDescFull: 'Full (full)',
+  profilesDescShort: 'Short (short)',
+  connectionsTitle: 'MCP Client Connections (OAuth / PAT)',
+  connectionsCreate: 'Create PAT Connection',
+  connectionsEmpty: 'No active MCP client connections.',
+  connectionsRevoke: 'Revoke',
+  connectionsTokenOnce:
+    'This token is shown once in memory only and cleared when you close this dialog.',
+
+  // Routing & VPS in Workspace
+  workspaceDevicesTitle: 'Workspace Runners',
+  workspaceVpsTitle: 'Imported Workspace VPS',
+  workspaceExecutionTitle: 'Workspace Default RCH & Test Execution',
+  vpsPlacementTop: 'Top-level (top_level)',
+  vpsPlacementProject: 'Project-only (project_only)',
+  vpsPlacementBoth: 'Both (both)',
+  vpsWholeMachineWarning: 'Granting a VPS in a Profile grants whole-machine OpenSSH Shell access.',
+
+  // MCP Gateway & External Plugins
+  gatewayConnectorsTitle: 'Global Upstream MCP Connectors',
+  gatewayAccountsTitle: 'Workspace Service Accounts',
+  gatewayBindingsTitle: 'Published Tool Bindings (alias__tool)',
+  gatewayDiscover: 'Discover Tools',
+  gatewayPublish: 'Publish Binding',
+  pluginsTitle: 'Declarative HTTP External Plugins',
+
+  // Members & Invites
+  membersTitle: 'Workspace Members',
+  membersEditPolicy: 'Edit Policy Ceiling',
+  membersSuspend: 'Suspend',
+  membersUnsuspend: 'Unsuspend',
+  invitesTitle: 'Single-Use Invites',
+  invitesCreate: 'Create Invite',
+  invitesAcceptTitle: 'Accept Workspace Invite',
+  invitesAcceptPlaceholder: 'Paste invitation token',
+  invitesAcceptSubmit: 'Join Workspace',
+
+  // Devices & Runners
+  devicesTitle: 'Devices & Runners',
+  devicesSubtitle:
+    'Manage the built-in Hub Pipe Agent and external Runners, allowed roots, and lifecycle.',
+  devicesCreate: 'Pair New Runner',
+  devicesBuiltinTag: 'Built-in Hub Agent',
+  devicesRoots: 'Allowed Roots',
+  devicesInstallTicket: 'Install Command',
+  devicesSettings: 'Runner Settings',
+  devicesSshHosts: 'SSH Host Discovery',
+  devicesRotate: 'Rotate Key',
+  devicesUpdate: 'Update Agent',
+  devicesRestart: 'Restart Agent',
+  devicesUninstall: 'Uninstall Agent',
+
+  // Storage Pools
+  poolsTitle: 'Storage Pools',
+  poolsSubtitle:
+    'Unified filesystem inventory for single-device folders and multi-device shared NFS/SMB mounts.',
+  poolsCreate: 'New Storage Pool',
+  poolsEmpty: 'No Storage Pools configured yet.',
+  poolsSingleMode: 'Single-Device Folder',
+  poolsMultiMode: 'Multi-Device Shared Mount',
+  poolsAbstractBase: 'Logical Base Path (abstract_base)',
+  poolsDefaultFs: 'Default Files Runner',
+  poolsDefaultShell: 'Default Shell Runner',
+  poolsMappings: 'Runner Mappings',
+  poolsAddMapping: 'Add Runner Mapping',
+  poolsConfirmSameStorage:
+    'I confirm all mapped paths refer to the same shared storage filesystem.',
+
+  // Global VPS
+  vpsTitle: 'VPS Inventory (OpenSSH)',
+  vpsSubtitle:
+    'Auto-derived from Runner-approved ~/.ssh/config aliases; Hub stores zero SSH private keys.',
+  vpsEmpty: 'No approved OpenSSH VPS targets reported by Runners yet.',
+  vpsProbe: 'Probe SSH',
+
+  // Activity & Audit
+  activityTitle: 'Activity & Audit',
+  activitySubtitle:
+    'Inspect MCP call logs, AI conversation associations, and security audit events.',
+  activityTabCalls: 'Call Log',
+  activityTabConversations: 'AI Conversations',
+  activityTabAudit: 'Security Audit',
+  activityExportCsv: 'Export CSV',
+  activityOperationTrace: 'Operation Receipt & Trace',
+  activityReleaseHold: 'Confirm Remote Stopped & Release Source Lock',
+
+  // Settings
+  settingsTitle: 'Account & Settings',
+  settingsSubtitle:
+    'Preferences & security, users & OIDC SSO, instance & Admin MCP, and system diagnostics.',
+  settingsTabPersonal: 'Preferences & Security',
+  settingsTabUsersOidc: 'Users & OIDC SSO',
+  settingsTabInstance: 'Instance & Admin MCP',
+  settingsTabSystem: 'Diagnostics & Panel Update',
+  settingsThemeLabel: 'Color Theme',
+  settingsLanguageLabel: 'Interface Language',
+  settingsPasswordTitle: 'Change Local Password',
+  settingsPasswordHint:
+    'Changing your password revokes all active browser sessions and MCP tokens.',
+  settingsSessionsTitle: 'Active Browser Sessions',
+  settingsIdentitiesTitle: 'Linked OIDC Identities',
+  settingsPublicUrl: 'Public URL (public_url)',
+  settingsAdminMcpTitle: 'Admin MCP (/admin/mcp) Tokens',
+  settingsAdminMcpCreate: 'Create Admin Token',
+  settingsPanelUpdateCheck: 'Check for Updates',
+  settingsPanelUpdateApply: 'Apply Update',
+
+  // Network / Mutation safety
+  networkUncertainTitle: 'Network Outcome Uncertain (NETWORK_UNCERTAIN)',
+  networkUncertainBody:
+    'The request was sent without a confirmed response. This form is locked to prevent unsafe replay; inspect the receipt in Activity & Audit.',
+  goToActivity: 'Inspect in Activity & Audit',
+  validationPending: 'Waiting for Runner directory validation…',
+};

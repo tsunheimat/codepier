@@ -55,11 +55,11 @@ def test_mcp_denial_and_panel_exemption_through_real_authenticated_transport(sta
     admin_info = stack.call('execution_info', {'project':stack.project['id']})['execution_policy']
     assert admin_info['local_block_codex'] and not admin_info['effective_block_codex']
 
-    # Bearer credentials cannot be substituted for the native panel's login cookie.
+    # Bearer credentials cannot be substituted for the panel's login cookie.
     with httpx.Client(base_url=stack.url, trust_env=False) as client:
-        response = client.get('/api/native/sessions', headers={'Authorization':'Bearer '+stack.pat})
+        response = client.get('/api/devices', headers={'Authorization':'Bearer '+stack.pat})
         assert response.status_code == 401
-        response = client.post('/api/native/rename', headers={'Authorization':'Bearer '+stack.pat}, json={'project':'Imago', 'args':{}})
+        response = client.post('/api/tools/call', headers={'Authorization':'Bearer '+stack.pat}, json={'tool':'fs_read', 'arguments':{}})
         assert response.status_code == 401
 
 

@@ -14,8 +14,8 @@ QUERY_TOOLS = frozenset({'project_query', 'task_query'})
 
 
 class ProjectQuery(Workspace):
-    operation: Literal['list', 'open', 'help', 'tree', 'skills', 'skill', 'tasks', 'status',
-                       'dashboard', 'routes', 'tests', 'map'] = 'list'
+    operation: Literal['list', 'open', 'help', 'tree', 'tasks', 'status',
+                       'routes', 'tests', 'map'] = 'list'
     capture_baseline: Literal[False] = False
 
     @model_validator(mode='after')
@@ -26,15 +26,15 @@ class ProjectQuery(Workspace):
 
 
 class TaskQuery(Process):
-    operation: Literal['list', 'get', 'wait', 'trace', 'diagnostics', 'activity'] = 'list'
+    operation: Literal['list', 'get', 'wait', 'trace', 'diagnostics'] = 'list'
 
 
 def register(tool, tools, schemas):
     from shared.core_output_schemas import build_core_output_schemas
     query_schemas = build_core_output_schemas(schemas, include_queries=True)
     specs = {
-        'project_query': (ProjectQuery, 'Read authorized projects, project context without a baseline, directory trees, skills, tool help, configured tasks, tests (operation=tests), dashboards. Prefer this for read-only project discovery. No writes, commands or implicit project/task selection.', False),
-        'task_query': (TaskQuery, 'Read or wait for existing authorized operation receipts, logs and traces; list diagnostics/activity. Never starts, cancels, or retries execution.', True),
+        'project_query': (ProjectQuery, 'Read authorized projects, project context without a baseline, directory trees, tool help, configured tasks, tests (operation=tests), routes and codebase map. Prefer this for read-only project discovery. No writes, commands or implicit project/task selection.', False),
+        'task_query': (TaskQuery, 'Read or wait for existing authorized operation receipts, logs, traces and diagnostics. Never starts, cancels, or retries execution.', True),
     }
     for name, (model, description, local) in specs.items():
         tools[name] = tool(model, 'read', description, False, local)
