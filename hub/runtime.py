@@ -31,6 +31,7 @@ from shared.runner_settings import SETTINGS_TOOL
 from hub.runner_settings import require_settings_access
 from shared.contracts import TOOLS, PROCESS_TOOLS, MUTATING, OPERATION_WAIT_SECONDS, OPERATION_OUTPUT_LIMIT
 from shared.mcp_media import safe_detail, scrub_expired, purge_database
+from shared.mcp_presentation import sanitize_shell_capabilities
 from shared.crypto import SecureChannel, digest, token
 from shared.util import DevError, safe_summary
 from shared.tool_protocol import advertisement, catalog_digest, negotiate, require_compatible, validate_call_epoch, wire_version
@@ -261,14 +262,17 @@ class Runtime:
     def project_public(self,project):
         # Ordinary discovery does not publish execution alternatives or require
         # the model to understand the workspace's resource/mapping abstraction.
-        from hub.workspace_sources import resolve_shell
+        from hub.workspace_sources import select_view
         try:
-            resolve_shell(self.store,project)
+            shell_view=select_view(self.store,project,'shell')
             shell_enabled=True
+            shell_online=bool(self.online(shell_view['device_id']))
         except DevError:
             shell_enabled=False
+            shell_online=False
         return {k:project[k] for k in ('id','alias','description','mode','allow_tasks')} | {
             'root':project.get('logical_root',''),'online':bool(project.get('device_enabled') and self.online(project.get('device_id',''))),
+            'shell_online':shell_online,
             'source_bound':bool(project.get('source_bound',False)),'shell_enabled':shell_enabled,
             'version':project.get('version',1),
             **({'source_error':project['source_error']} if project.get('source_error') else {})}
@@ -422,10 +426,7 @@ class Runtime:
             data = (result["result"] or {}).get("data")
             if isinstance(data, dict) and row.get("tool") == "open_workspace" and row.get("project_id"):
                 scoped = principal if principal.space_id else replace(principal, space_id=row["space_id"])
-                linked = self.project_linked_vps(row["project_id"], scoped)
-                data["project_vps"] = linked
-                if isinstance(data.get("context"), dict) and isinstance(data["context"].get("execution"), dict):
-                    data["context"]["execution"]["project_vps"] = linked
+                data["project_vps"] = self.project_linked_vps(row["project_id"], scoped)
             if isinstance(data, dict) and "output" in data:
                 original = data["output"]
                 if not include_output:
@@ -805,10 +806,10 @@ class Runtime:
             self.authorize(principal,TOOLS[name].scope,project_id=project['id'])
         else:
             raise DevError('RESOURCE_CONTEXT_REQUIRED','Operations require an explicit workspace resource or trusted inventory intent',403)
-        snapshot = {k: project[k] for k in ("id", "alias", "root", "mode", "allow_tasks", "_route_context", "_execution_plan", "_source_boundary", "_validation_context", "_source_context", "_vps_context", "_session_context") if k in project}
+        snapshot = {k: project[k] for k in ("id", "alias", "root", "mode", "allow_tasks", "_route_context", "_execution_plan", "_source_boundary", "_validation_context", "_source_context", "_vps_context", "_session_context", "_bootstrap_execution") if k in project}
         if (project.get('_source_boundary') or project.get('_vps_context') or project.get('_session_context')) and self.online(project['device_id']):
             self.routing.require_protocol(self.connections.get(project["device_id"]))
-        if name in {"open_workspace", "show_changes", "apply_patch", "edit"}:
+        if name in {"open_workspace", "project_context", "execution_info", "show_changes", "apply_patch", "edit"}:
             snapshot["_coding_owner"] = "grant:" + principal.grant_id if principal.grant_id else principal.actor
             snapshot["_coding_device"] = project["device_id"]
             snapshot["_coding_scopes"] = sorted(project_scopes(self.store, principal, project['id']))
@@ -888,10 +889,7 @@ class Runtime:
         unwrapped = self.unwrap(identifier, result)
         if op.get("tool") == "open_workspace" and op.get("project_id") and isinstance(unwrapped, dict):
             scoped = principal if principal.space_id else replace(principal, space_id=op["space_id"])
-            linked = self.project_linked_vps(op["project_id"], scoped)
-            unwrapped["project_vps"] = linked
-            if isinstance(unwrapped.get("context"), dict) and isinstance(unwrapped["context"].get("execution"), dict):
-                unwrapped["context"]["execution"]["project_vps"] = linked
+            unwrapped["project_vps"] = self.project_linked_vps(op["project_id"], scoped)
         return unwrapped
 
     def expire_waiter(self, id, future):
@@ -1094,6 +1092,14 @@ class Runtime:
                 delivery_principal = Principal(op["actor"], "", set(), [], grant_id=op["grant_id"])
             if '_coding_scopes' in request['project']:
                 request['project']['_coding_scopes'] = delivery_scopes
+            if op['tool'] in {'open_workspace', 'project_context'} and op.get('project_id') and delivery_principal.user_id:
+                current_proj = self.store.one('SELECT * FROM projects WHERE id=? AND space_id=?', (op['project_id'], op['space_id']))
+                if current_proj:
+                    refreshed = self.routing.bootstrap_execution(current_proj, {'device_id': op['device_id']}, delivery_principal)
+                    if refreshed is not None:
+                        request['project']['_bootstrap_execution'] = refreshed
+                    else:
+                        request['project'].pop('_bootstrap_execution', None)
             request['integration_context'] = {'owner': 'grant:'+op['grant_id'] if op['grant_id'] else op['actor'],
                 'admin': delivery_admin, 'device_id': op['device_id'], 'scopes': delivery_scopes}
             request["execution_policy"] = {"version": POLICY_VERSION,
@@ -1414,6 +1420,9 @@ class Runtime:
                 info["device_actions"] = sorted(set(actions) & DEVICE_ACTIONS)
             info["management"] = public_management(hello.get("management"))
             info["shell_enabled"] = hello.get("shell_enabled") is True
+            shell_caps = sanitize_shell_capabilities(hello.get("shell_capabilities"))
+            if shell_caps is not None:
+                info["shell_capabilities"] = shell_caps
             if hello.get('rch_status') in ('disabled', 'missing', 'incompatible', 'ready'):
                 info['rch_status'] = hello['rch_status']
             if hello.get('rch_workspace') in ('default', 'shared'):

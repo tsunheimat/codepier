@@ -9,10 +9,11 @@ import json
 from pathlib import PurePosixPath, PureWindowsPath
 
 from hub import iam
-from hub.permissions import require_access
+from hub.permissions import project_scopes, require_access
 from hub.workspace_sources import (source_views, select_view, resolve_shell, require_target_consent,
     target_fingerprint, fingerprint, execution_options)
 from shared.execution_hooks import plan_hooks
+from shared.mcp_presentation import TOOL_NAMES, compact_bootstrap_execution
 from shared.routing_contracts import SpaceExecutionSettings, RoutedExecution
 from shared.util import DevError
 
@@ -77,10 +78,100 @@ class ProjectRouting:
             raise DevError('RCH_EXPLICIT_TEST_REQUIRED','Use exec action=test with direct argv or a configured test task',409)
         context={'family':family,'device_id':view['device_id'],'source_key':view['source_key'],
                  'subpath':view['source_path'],'view_hash':target_fingerprint(view),'plan_hash':fingerprint(plan)}
-        return {**project,'device_id':view['device_id'],'device_name':view['device_name'],'device_enabled':1,
+        selected={**project,'device_id':view['device_id'],'device_name':view['device_name'],'device_enabled':1,
                 'root':view['root'],'logical_root':view['logical_root'],'mode':view['mode'],'allow_tasks':view['allow_tasks'],
                 '_route_context':context,'_execution_plan':plan,
                 '_source_boundary':{'mount':view['mount'],'subpath':view['subpath'],'protocol':1}}
+        if tool in {'open_workspace','project_context'}:
+            bootstrap=self.bootstrap_execution(project,view,principal)
+            if bootstrap is not None:
+                selected['_bootstrap_execution']=bootstrap
+        return selected
+
+    def bootstrap_execution(self,project,files_view,principal):
+        scopes=sorted(project_scopes(self.store,principal,project['id']))
+        caller_permitted='execute' in scopes
+        folder=self.store.one('SELECT mode,allow_tasks FROM space_sources WHERE id=? AND space_id=?',
+                              (project['source_id'],principal.space_id))
+        source_allows_tasks=bool(folder and folder['allow_tasks'] and folder['mode']=='write')
+        try:
+            shell_view=select_view(self.store,project,'shell')
+            require_target_consent(self.store,principal,project,shell_view)
+        except DevError as exc:
+            return {
+                'allow_tasks':False if exc.code in {'TASKS_DISABLED','READ_ONLY'} else source_allows_tasks,
+                'tasks':{'enabled':False,'items':[]},
+                'execution':compact_bootstrap_execution({
+                    'shell':{
+                        'enabled':False,
+                        'configured_enabled':False,
+                        'caller_permitted':caller_permitted,
+                        'effective_ready':False,
+                        'denial':{'code':exc.code,'message':exc.message},
+                    }
+                }),
+            }
+        if shell_view['device_id']==files_view['device_id']:
+            return None
+        device_row=self.store.one('SELECT enabled,info FROM devices WHERE id=?',(shell_view['device_id'],))
+        info=json.loads(device_row['info'] or '{}') if device_row and device_row.get('info') else {}
+        caps=info.get('shell_capabilities') if isinstance(info.get('shell_capabilities'),dict) else {}
+        online=bool(device_row and device_row['enabled'] and self.runtime.online(shell_view['device_id']))
+        allow_tasks=bool(shell_view['allow_tasks'] and source_allows_tasks)
+        configured_enabled=bool(caps.get('enabled',info.get('shell_enabled') is not False))
+        allowed_projects=caps.get('projects')
+        project_allowed=(True if not isinstance(allowed_projects,list)
+                         else ('*' in allowed_projects or project['alias'] in allowed_projects or project['id'] in allowed_projects))
+        if shell_view['mode']!='write':
+            denial=('READ_ONLY','项目或本机授权目录是只读的')
+        elif not allow_tasks:
+            denial=('TASKS_DISABLED','面板项目与本机目录必须同时允许执行任务')
+        elif not configured_enabled:
+            denial=('SHELL_DISABLED','请在本机 Agent 配置中开启 shell.enabled 完整执行权限')
+        elif not project_allowed:
+            denial=('SHELL_NOT_ALLOWED','该项目未在本机 shell.projects 中授权')
+        elif not caller_permitted:
+            denial=('INSUFFICIENT_SCOPE','当前连接 Profile 未授予 execute 执行权限')
+        elif not online:
+            denial=('DEVICE_OFFLINE','执行节点当前离线')
+        else:
+            denial=None
+        effective_ready=denial is None
+        tasks_enabled=bool(allow_tasks and caller_permitted and online)
+        tasks_items=[]
+        if tasks_enabled and isinstance(caps.get('tasks'),list):
+            for item in caps['tasks']:
+                if not isinstance(item,dict):
+                    continue
+                allowed=item.get('projects',[])
+                if isinstance(allowed,list) and ('*' in allowed or project['alias'] in allowed or project['id'] in allowed):
+                    tasks_items.append({'name':item.get('name',''),'description':item.get('description','')})
+                    if len(tasks_items)==32:
+                        break
+        raw_tools=caps.get('tools')
+        tools_map={name:bool(raw_tools[name]) for name in TOOL_NAMES if name in raw_tools} if isinstance(raw_tools,dict) else None
+        exec_payload=compact_bootstrap_execution({
+            'shell':{
+                'enabled':effective_ready,
+                'configured_enabled':configured_enabled,
+                'caller_permitted':caller_permitted,
+                'effective_ready':effective_ready,
+                'denial':{'code':denial[0],'message':denial[1]} if denial else None,
+                'executable':caps.get('executable') or 'sh',
+                'executable_available':bool(caps.get('executable_available',True)),
+                'max_timeout_seconds':int(caps.get('max_timeout_seconds') or 86400),
+                'next':'shell_exec' if effective_ready else None,
+            },
+            **({'tools':tools_map} if tools_map else {}),
+            'ssh':{
+                'enabled':bool(info.get('ssh_enabled')),
+                'target':'vps:<saved-binding-id>',
+            },
+        })
+        tasks_block={'enabled':tasks_enabled,'items':tasks_items}
+        if tasks_enabled:
+            tasks_block['next']='tasks_list'
+        return {'allow_tasks':allow_tasks,'tasks':tasks_block,'execution':exec_payload}
 
     def prepare_execution(self,name,args,project):
         if name!='exec' or args.get('target','agent')!='agent':

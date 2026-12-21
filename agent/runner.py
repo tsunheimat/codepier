@@ -29,7 +29,7 @@ from agent.lifecycle import LifecycleManager
 from shared.agent_lifecycle import DEVICE_ACTIONS
 from shared.build_info import BuildIdentity
 from agent.config import validate_config
-from agent.shell import execution_info
+from agent.shell import advertised_shell_capabilities, execution_info
 from shared.contracts import TOOLS, MUTATING
 from shared.crypto import SecureChannel
 from shared.util import DevError, VERSION
@@ -227,7 +227,9 @@ class Agent:
         await socket.send(channel.pack({"type": "hello", "ssh_inventory": ssh_inventory, "name": config.get("name", platform.node()),
                       "version": VERSION, "build": self.build.describe(), "platform": platform.system(), "hostname": platform.node(),
                       "python": platform.python_version(), "roots": config["allowed_roots"], "capabilities": list(TOOLS),
-                      "shell_enabled": bool(config.get("shell", {}).get("enabled")), "workspace_protocol": 1,
+                      "shell_enabled": bool(config.get("shell", {}).get("enabled")),
+                      "shell_capabilities": advertised_shell_capabilities(config),
+                      "workspace_protocol": 1,
                       "rch_status": getattr(self, "rch_status", "disabled"),
                       "rch_workspace": config.get("rch", {}).get("workspace", "default"),
                       "ssh_enabled": bool(config.get("ssh", {}).get("enabled")),

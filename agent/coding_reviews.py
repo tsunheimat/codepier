@@ -254,22 +254,28 @@ def read_review(engine, project, args):
 
 def open_workspace(engine, project, args):
     context = project_context(engine, project, args)
+    bootstrap = project.get('_bootstrap_execution')
+    effective_allow_tasks = (
+        bool(bootstrap['allow_tasks'])
+        if isinstance(bootstrap, dict) and 'allow_tasks' in bootstrap
+        else bool(project.get('allow_tasks'))
+    )
     manifest = {'binding': binding(engine, project),
                 'documents': [{k: d[k] for k in ('path', 'sha256')} for d in context['documents']],
                 'root_entries': context['root_entries'],
                 'remaining_documents': context['remaining_documents'], 'warnings': context['warnings'],
                 'tasks': context['tasks'], 'execution': context['execution'],
                 'limits': {k: args[k] for k in ('max_files', 'max_chars')},
-                'permissions': {'mode': project['mode'], 'allow_tasks': project.get('allow_tasks'), 'granted_scopes': project.get('_coding_scopes'),
+                'permissions': {'mode': project['mode'], 'allow_tasks': effective_allow_tasks,
+                                'granted_scopes': project.get('_coding_scopes'),
                                 'local_roots': engine.config.get('allowed_roots', [])}}
     context_id = fingerprint(manifest)
     unchanged = context_id == args.get('context_id')
     result = {'context_id': context_id, 'context_unchanged': unchanged,
               'workspace': {'project': project.get('alias'), 'project_id': project.get('id'),
-                            'root': context['project_root'], 'mode': project['mode'], 'allow_tasks': project.get('allow_tasks'), 'granted_scopes': project.get('_coding_scopes')},
-              'context': None if unchanged else context, 'truncated': context['truncated'],
-              'context_scope': 'Bounded bootstrap only. Revalidated on every open; context_id is not an access token.',
-              'next': 'fs_read on demand; capture baseline BEFORE edits; show_changes to freeze results.'}
+                            'root': context['project_root'], 'mode': project['mode'],
+                            'allow_tasks': effective_allow_tasks, 'granted_scopes': project.get('_coding_scopes')},
+              'context': None if unchanged else context, 'truncated': context['truncated']}
     if args.get('capture_baseline'):
         baseline = ReviewStore(engine).save(capture(engine, project))
         result.update(baseline_ref=baseline['id'], baseline_coverage=baseline['coverage'], baseline_expires_at=baseline['expires_at'])

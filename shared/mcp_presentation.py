@@ -22,6 +22,85 @@ _SHELL = frozenset({'enabled', 'configured_enabled', 'denial', 'executable_avail
 _EXECUTION = frozenset({'operation_id', 'pending', 'state', 'next', 'next_call',
     'retry_after_seconds', 'deadline', 'elapsed_seconds', 'execution_policy',
     'shell', 'tools', 'ssh', 'authorization'})
+TOOL_NAMES = ('git', 'ssh', 'gh', 'docker', 'python3', 'uv', 'node', 'npm', 'pnpm')
+
+
+def sanitize_shell_capabilities(raw):
+    if not isinstance(raw, dict):
+        return None
+    enabled = raw.get('enabled')
+    if type(enabled) is not bool:
+        return None
+    projects = raw.get('projects', [])
+    if not isinstance(projects, list) or len(projects) > 256 or any(not isinstance(p, str) or len(p) > 100 for p in projects):
+        projects = []
+    executable = raw.get('executable')
+    executable = re.split(r'[\\/]', executable)[-1][:64] if isinstance(executable, str) and executable.strip() else 'sh'
+    timeout = raw.get('max_timeout_seconds')
+    if type(timeout) is not int or not 1 <= timeout <= 86400:
+        timeout = 86400
+    raw_tools = raw.get('tools')
+    tools = {name: bool(raw_tools[name]) for name in TOOL_NAMES if name in raw_tools} if isinstance(raw_tools, dict) else {}
+    tasks = []
+    raw_tasks = raw.get('tasks', [])
+    if isinstance(raw_tasks, list):
+        for item in raw_tasks[:64]:
+            if not isinstance(item, dict) or not isinstance(item.get('name'), str) or not item['name']:
+                continue
+            item_projects = item.get('projects', [])
+            if not isinstance(item_projects, list):
+                continue
+            tasks.append({
+                'name': item['name'][:100],
+                'description': str(item.get('description', ''))[:300],
+                'projects': [p[:100] for p in item_projects[:256] if isinstance(p, str)],
+            })
+    return {
+        'enabled': enabled,
+        'projects': list(projects),
+        'executable': executable,
+        'executable_available': bool(raw.get('executable_available', True)),
+        'max_timeout_seconds': timeout,
+        'tools': tools,
+        'tasks': tasks,
+    }
+
+
+def compact_bootstrap_execution(value):
+    """Build a concise, host-scrubbed execution summary for Turn-1 workspace bootstrap."""
+    shell = value.get('shell') or {}
+    enabled = bool(shell.get('enabled'))
+    command = shell.get('command')
+    executable = shell.get('executable')
+    if not executable and isinstance(command, list) and command and isinstance(command[0], str):
+        executable = re.split(r'[\\/]', command[0])[-1]
+    denial = error_view(shell.get('denial')) if shell.get('denial') else None
+    compact_shell = {
+        'enabled': enabled,
+        'configured_enabled': bool(shell.get('configured_enabled', False)),
+        'caller_permitted': bool(shell.get('caller_permitted', enabled)),
+        'effective_ready': bool(shell.get('effective_ready', enabled)),
+        'denial': denial,
+    }
+    if not enabled:
+        return {'shell': compact_shell}
+    compact_shell.update(
+        executable=executable or 'sh',
+        executable_available=bool(shell.get('executable_available', True)),
+        max_timeout_seconds=shell.get('max_timeout_seconds', 86400),
+        next=shell.get('next', 'shell_exec'),
+    )
+    result = {'shell': compact_shell}
+    tools = value.get('tools')
+    if isinstance(tools, dict) and tools:
+        result['tools'] = {name: bool(path) for name, path in tools.items()}
+    ssh = value.get('ssh')
+    if isinstance(ssh, dict):
+        result['ssh'] = {
+            'enabled': bool(ssh.get('enabled')),
+            'target': ssh.get('target', 'vps:<saved-binding-id>'),
+        }
+    return result
 
 
 def node_label(identifier):

@@ -216,6 +216,15 @@ def failed(value):
         or nested.get('ok') is False or data.get('command_ok') is False or data.get('success') is False)
 
 
+_PUBLIC_NEXT_TOOLS = {
+    'operations_get': 'task_query',
+    'operations_wait': 'task_query',
+    'fs_read': 'read',
+    'shell_exec': 'exec',
+    'tasks_list': 'project_query',
+}
+
+
 def compact_receipt(value):
     for key in ('next', 'next_call'):
         call = value.get(key)
@@ -224,8 +233,17 @@ def compact_receipt(value):
             if isinstance(call.get(field), str):
                 name, args = public_call(call[field], call['arguments'])
                 value[key] = {**call, field: name, 'arguments': args}
-    if isinstance(value.get('next'), str) and value['next'] in {'operations_get', 'operations_wait'}:
-        value['next'] = 'task_query'
+    if isinstance(value.get('next'), str) and value['next'] in _PUBLIC_NEXT_TOOLS:
+        value['next'] = _PUBLIC_NEXT_TOOLS[value['next']]
+    for child_key in ('context', 'tasks', 'execution', 'shell'):
+        child = value.get(child_key)
+        if isinstance(child, dict):
+            compact_receipt(child)
+    docs = value.get('documents')
+    if isinstance(docs, list):
+        for doc in docs:
+            if isinstance(doc, dict) and doc.get('next') == 'fs_read':
+                doc['next'] = 'read'
     nested = value.get('result')
     if isinstance(nested, dict) and isinstance(nested.get('data'), dict):
         compact_receipt(nested['data'])

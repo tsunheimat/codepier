@@ -721,6 +721,7 @@ _STRING_NEXT_MAP: dict[str, str] = {
     "project_query": "query",
     "searches_get": "query",
     "fs_read": "query",
+    "read": "query",
     "tasks_list": "query",
     "project_knowledge_query": "query",
     "project_knowledge_build": "act",
@@ -846,7 +847,7 @@ def rewrite_unified_receipt(rendered: dict[str, Any]) -> dict[str, Any]:
             val = obj.get(key)
             if isinstance(val, dict):
                 obj[key] = _to_unified_call(val)
-        for child_key in ("operations", "error"):
+        for child_key in ("operations", "error", "context", "documents", "tasks", "execution", "shell"):
             if child_key in obj:
                 _patch(obj[child_key])
         res = obj.get("result")

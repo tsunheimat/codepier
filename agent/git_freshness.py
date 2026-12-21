@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import configparser
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import tempfile
 import time
@@ -19,6 +21,8 @@ def _read(root, args, *, trim=True, timeout=_REF_TIMEOUT):
         result = subprocess.run(
             [
                 "git",
+                "-c",
+                "safe.directory=*",
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
@@ -59,6 +63,122 @@ def _unavailable(reason):
     return {"available": False, "reason": reason, "network_checked": False}
 
 
+_HEX_OID = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+
+
+def _safe_small_text(path: Path, max_bytes: int = 4096) -> str | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        size = path.stat().st_size
+        if size > max_bytes:
+            return None
+        return path.read_bytes().decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+
+
+def _resolve_ref_oid(git_dir: Path, common_dir: Path, ref: str) -> str | None:
+    parts = PurePosixPath(ref).parts
+    if not parts or parts[0] != "refs" or ".." in parts or any(p.startswith(".") for p in parts):
+        return None
+    for base in (git_dir, common_dir):
+        value = _safe_small_text(base.joinpath(*parts), 256)
+        if value and _HEX_OID.match(value):
+            return value.lower()
+    packed = _safe_small_text(common_dir / "packed-refs", 4 * 1024 * 1024)
+    if packed:
+        suffix = " " + ref
+        for line in packed.splitlines():
+            if not line or line.startswith(("#", "^")):
+                continue
+            if line.endswith(suffix):
+                oid = line[: -len(suffix)].strip()
+                if _HEX_OID.match(oid):
+                    return oid.lower()
+    return None
+
+
+def _pure_python_freshness(root: Path) -> dict[str, object] | None:
+    """Read local `.git` metadata without a `git` binary (e.g. slim Hub file container)."""
+    marker = root / ".git"
+    if not marker.exists() or marker.is_symlink():
+        return None
+    if marker.is_dir():
+        git_dir = common_dir = marker
+    else:
+        pointer = _safe_small_text(marker, 4096)
+        if not pointer or not pointer.startswith("gitdir:"):
+            return None
+        raw_target = pointer[len("gitdir:") :].strip()
+        target = Path(raw_target)
+        git_dir = target if target.is_absolute() else (root / target)
+        if git_dir.is_symlink() or not git_dir.is_dir():
+            return None
+        common_raw = _safe_small_text(git_dir / "commondir", 4096)
+        if common_raw:
+            common_target = Path(common_raw)
+            common_dir = common_target if common_target.is_absolute() else (git_dir / common_target)
+            if common_dir.is_symlink() or not common_dir.is_dir():
+                return None
+        else:
+            common_dir = git_dir
+
+    head_raw = _safe_small_text(git_dir / "HEAD", 4096)
+    if not head_raw:
+        return None
+
+    branch: str | None = None
+    head_oid: str | None = None
+    if head_raw.startswith("ref:"):
+        ref = head_raw[4:].strip()
+        if ref.startswith("refs/heads/"):
+            branch = ref[len("refs/heads/") :]
+        head_oid = _resolve_ref_oid(git_dir, common_dir, ref)
+    elif _HEX_OID.match(head_raw):
+        branch = "(detached)"
+        head_oid = head_raw.lower()
+    else:
+        return None
+
+    upstream: str | None = None
+    cfg_text = _safe_small_text(common_dir / "config", 256 * 1024)
+    if cfg_text and branch and branch != "(detached)":
+        parser = configparser.RawConfigParser()
+        try:
+            parser.read_string(cfg_text)
+            section = f'branch "{branch}"'
+            if parser.has_section(section):
+                remote = parser.get(section, "remote", fallback="").strip()
+                merge = parser.get(section, "merge", fallback="").strip()
+                if remote and merge.startswith("refs/heads/"):
+                    upstream = f"{remote}/{merge[len('refs/heads/'):]}"
+        except configparser.Error:
+            pass
+
+    last_fetch_age: int | None = None
+    for candidate in (git_dir / "FETCH_HEAD", common_dir / "FETCH_HEAD"):
+        try:
+            if not candidate.is_symlink() and candidate.is_file():
+                last_fetch_age = max(0, int(time.time() - candidate.stat().st_mtime))
+                break
+        except OSError:
+            pass
+
+    return {
+        "available": True,
+        "branch": branch,
+        "upstream": upstream,
+        "head": head_oid,
+        "ahead": None,
+        "behind": None,
+        "dirty": None,
+        "network_checked": False,
+        "last_fetch_age_seconds": last_fetch_age,
+        "status_reason": "git_cli_unavailable",
+    }
+
+
 def _root_error(root):
     marker = root / ".git"
     if not marker.exists() or marker.is_symlink():
@@ -67,6 +187,8 @@ def _root_error(root):
         # Unlike status, this does not walk the index or working tree.
         if _read(root, ["rev-parse", "--is-inside-work-tree", "--show-prefix"]) != "true":
             return "not_a_git_root"
+    except FileNotFoundError:
+        return "git_cli_missing"
     except subprocess.TimeoutExpired:
         return "git_metadata_timeout"
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -143,6 +265,11 @@ def _parse_status(status, result):
 def freshness(root):
     root = Path(root)
     if reason := _root_error(root):
+        if reason == "git_cli_missing":
+            fallback = _pure_python_freshness(root)
+            if fallback is not None:
+                return fallback
+            return _unavailable("git_metadata_unavailable")
         return _unavailable(reason)
     result: dict[str, object] = {
         "available": True,

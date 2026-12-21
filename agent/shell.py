@@ -4,9 +4,11 @@ from __future__ import annotations
 import getpass
 import os
 import platform
+import re
 import shutil
 from pathlib import Path
 
+from shared.mcp_presentation import TOOL_NAMES
 from shared.util import DevError
 from shared.execution_policy import POLICY_VERSION, agent_blocks_codex
 
@@ -74,11 +76,46 @@ def prepare_shell(config, project, spec, root, args):
     return shell["command"] + [args["command"]], cwd, {**shell["env"], **args["env"]}
 
 
+def advertised_shell_capabilities(config):
+    shell = config.get("shell") or validate_shell({})
+    environment = dict(os.environ) if shell["inherit_env"] else {"PATH": os.environ.get("PATH", os.defpath)}
+    environment.update(shell["env"])
+    command = shell["command"]
+    executable = re.split(r"[\\/]", command[0])[-1] if command and isinstance(command[0], str) else "sh"
+    tasks = []
+    for name, task in list(config.get("tasks", {}).items())[:64]:
+        if not isinstance(task, dict):
+            continue
+        projects = task.get("projects", [])
+        if not isinstance(projects, list):
+            continue
+        tasks.append({
+            "name": str(name)[:100],
+            "description": str(task.get("description", ""))[:300],
+            "projects": [str(p)[:100] for p in projects[:256] if isinstance(p, str)],
+        })
+    return {
+        "enabled": bool(shell["enabled"]),
+        "projects": [str(p)[:100] for p in shell.get("projects", [])[:256] if isinstance(p, str)],
+        "executable": executable[:64],
+        "executable_available": bool(command and shutil.which(command[0], path=environment.get("PATH"))),
+        "max_timeout_seconds": int(shell["max_timeout_seconds"]),
+        "tools": {name: bool(shutil.which(name, path=environment.get("PATH"))) for name in TOOL_NAMES},
+        "tasks": tasks,
+    }
+
+
 def execution_info(config, project, spec, root):
     shell = config.get("shell") or validate_shell({})
     environment = dict(os.environ) if shell["inherit_env"] else {"PATH": os.environ.get("PATH", os.defpath)}
     environment.update(shell["env"])
-    denial = shell_denial(config, project, spec)
+    local_denial = shell_denial(config, project, spec)
+    scopes = project.get("_coding_scopes")
+    caller_permitted = ("execute" in scopes) if isinstance(scopes, list) else True
+    denial = local_denial
+    if denial is None and not caller_permitted:
+        denial = ("INSUFFICIENT_SCOPE", "当前连接 Profile 未授予 execute 执行权限")
+    effective_ready = denial is None
     command = shell["command"]
     try:
         username = getpass.getuser()
@@ -96,15 +133,15 @@ def execution_info(config, project, spec, root):
                              "effective_block_codex": agent_blocks_codex(config, project),
                              "enforcement": "static_invocation_guard",
                              "os_sandbox": False},
-        "shell": {"enabled": denial is None, "configured_enabled": shell["enabled"],
+        "shell": {"enabled": effective_ready, "configured_enabled": shell["enabled"],
+                  "caller_permitted": caller_permitted, "effective_ready": effective_ready,
                   "denial": {"code": denial[0], "message": denial[1]} if denial else None,
                   "command": command, "executable_available": bool(shutil.which(command[0], path=environment.get("PATH"))),
                   "inherit_env": shell["inherit_env"], "environment_keys": sorted(shell["env"]),
                   "max_timeout_seconds": shell["max_timeout_seconds"], "interactive": False,
                   "filesystem_scope": "Agent OS user; absolute cwd and paths outside project allowed",
-                  "next": "shell_exec" if denial is None else None},
-        "tools": {name: shutil.which(name, path=environment.get("PATH")) for name in
-                  ("git", "ssh", "gh", "docker", "python3", "uv", "node", "npm", "pnpm")},
+                  "next": "shell_exec" if effective_ready else None},
+        "tools": {name: shutil.which(name, path=environment.get("PATH")) for name in TOOL_NAMES},
         "ssh": {"tool": "exec", "target": "vps:<saved-binding-id>",
                 "enabled": bool(config.get("ssh", {}).get("enabled")),
                 "authentication": "Runner-owned OpenSSH config, keys and ssh-agent; BatchMode=yes",
