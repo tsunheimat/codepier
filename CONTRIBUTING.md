@@ -1,11 +1,7 @@
-# 贡献指南
+# Contributing
 
-从 README 的本地开发步骤建立隔离环境，保留工作区已有改动。每个缺陷提交应包含最小复现或失败测试、针对性修复及实际验证结果；不要通过删除测试、扩大授权、吞掉异常或自动重试来制造通过结果。
-
-提交前运行 Ruff 正确性检查、完整模块回归、前端构建和公开发布校验。浏览器测试使用 Chromium 与 WebKit，官方 MCP SDK 兼容测试使用 `.venv-compat`。测试应使用临时项目、回环地址和确定性假进程，不依赖维护者的个人路径、登录态或付费模型。
-
-涉及 Hub/Runner 协议、幂等记录、数据库、文件路径、安装或权限的变更，应额外覆盖失败、断线、重连、取消和恢复路径。2.0 工作空间模型直接 cutoff：不保留旧 Role、当前空间、旧凭证、旧数据库迁移或旧命名转接入口。已取消功能的正向兼容测试应退役，并用明确的拒绝测试验证边界；仍需要的功能必须使用新模型验证，不得通过跳过测试、弱化权限或补回兼容 helper 掩盖问题。拒绝旧数据库不能删除或修改用户数据。
-
-公开提交前检查 `git diff --cached`。不得加入 `.env`、配置、票据、令牌、数据库、`.work`、虚拟环境、浏览器配置、备份或历史部署证据。遵循现有 MIT 许可并保留第三方许可证。提交代码不要求转让版权。
-
-PR 描述应列出影响范围、根因、验证命令、实际结果及未验证的平台。GitHub CI 中未实际运行的步骤不可写为通过；存在跳过、超时或源码变动时必须明确说明。
+- Include tests for bugfixes and behavioral changes.
+- Run `ruff`, `mypy`, frontend typecheck/build (when editing `web/`), `scripts/check_release.py`, and `pytest` before submitting.
+- Never commit secrets, `.env`, databases, or local build artifacts.
+- List changed scope, exact commands run, and results in the PR description.
+- Keep existing MIT license and third-party notices intact.
