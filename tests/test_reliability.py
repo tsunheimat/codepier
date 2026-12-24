@@ -185,7 +185,7 @@ async def test_queued_cancellation_does_not_touch_files(runtime):
 @pytest.mark.asyncio
 async def test_mapping_change_prevents_queued_execution(runtime):
     r,p=runtime;op=await r.invoke('fs_read',{'project':'Imago','path':'README.md'},p)
-    r.store.execute("UPDATE folders SET device_path='/tmp/different',version=version+1 WHERE id='test-folder'")
+    r.store.execute("UPDATE storage_mappings SET path='/tmp/different',version=version+1 WHERE id='map_test-folder'")
     peer=Peer();r.connections['dev']=peer;await r.deliver(op['operation_id'])
     assert r.operation(op['operation_id'],p)['result']['error']['code']=='AUTHORIZATION_CHANGED' and not peer.packets
 

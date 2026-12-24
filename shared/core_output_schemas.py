@@ -49,7 +49,8 @@ RECEIPT = {
     'operation_id': STR, 'pending': BOOL, 'state': STR,
     'next': either(STR, CALL, NULL), 'next_call': nullable(CALL),
     'retry_after_seconds': nullable(INT), 'deadline': nullable(NUM),
-    'elapsed_seconds': NUM,
+    'elapsed_seconds': NUM, 'transport_error': nullable(STR),
+    'wait_reason': {'enum': ['source_busy', 'source_needs_review']},
 }
 IMAGE = obj({'mimeType': {'enum': ['image/png', 'image/jpeg']},
              'width': INT, 'height': INT, 'bytes': INT, 'sha256': STR},

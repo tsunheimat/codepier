@@ -17,6 +17,7 @@ from hub.builtin_roots import load_settings
 from shared.workspace_tools import WORKSPACE_TOOLS
 from hub.principal import Principal, refresh_principal
 from hub.dispatch_plan import DeferredCall
+from hub.project_routing import ProjectRouting, source_wait_details
 from shared.config import RuntimeConfig
 from shared.rch_result import rch_test_status
 
@@ -90,7 +91,6 @@ class Connection:
 class Runtime:
     def __init__(self, store: Store):
         self.store = store
-        from hub.project_routing import ProjectRouting
         self.routing = ProjectRouting(self)
         from hub.workspace_resources import WorkspaceResources
         self.workspace_resources = WorkspaceResources(self)
@@ -403,6 +403,7 @@ class Runtime:
     def operation(self, id: str, principal: Principal, view: dict | None = None):
         row = self.operation_row(id, principal)
         result = dict(row)
+        result.update(source_wait_details(row.get('transport_error')))
         result.pop('authorization_context',None)
         if row['tool'] in {'routed_exec', 'routed_job_control'}:
             plan = json.loads(row.get('authorization_context') or '{}').get('_execution_plan', {})
@@ -552,7 +553,8 @@ class Runtime:
             await self.wait_operation(args["operation_id"], principal, args["wait_seconds"])
             return await self.store.run(self._read_after_wait, args, principal)
         receipt = await self.dispatch(name, prepared.arguments, prepared.project, principal, background=name in PROCESS_TOOLS)
-        if name in {'exec','session'} and receipt.get('pending') and prepared.arguments['yield_seconds']:
+        if (name in {'exec','session'} and receipt.get('pending') and not receipt.get('wait_reason')
+                and prepared.arguments['yield_seconds']):
             await self.wait_operation(receipt['operation_id'], principal, prepared.arguments['yield_seconds'])
             return await self.store.run(self._read_after_wait, {'operation_id': receipt['operation_id'], 'output_limit': 8000}, principal)
         return receipt
@@ -742,13 +744,15 @@ class Runtime:
         background = background or name in PROCESS_TOOLS
         async with self.dispatch_lock:
             def _admit_and_check():
-                op_id, done = self._admit_operation(name, args, project, principal, background)
+                op_id, done, blocked = self._admit_operation(name, args, project, principal, background)
                 if done is not None:
                     return op_id, self.authorized_result(op_id, done, principal), False
+                if blocked:
+                    return op_id, self._pending_receipt(op_id, principal), False
                 return op_id, None, (not background and self.online(project["device_id"]))
-            id, completed_result, is_online = await self.store.run(_admit_and_check)
-            if completed_result is not None:
-                return completed_result
+            id, immediate_result, is_online = await self.store.run(_admit_and_check)
+            if immediate_result is not None:
+                return immediate_result
             future = self.futures.get(id)
             if future is None:
                 future = asyncio.get_running_loop().create_future()
@@ -774,14 +778,15 @@ class Runtime:
                 self.operation_row(id, principal, status_only=True)
             except DevError as exc:
                 raise DevError(exc.code, exc.message, exc.status, operation_id=id) from exc
-            op = self.store.one("SELECT state,deadline,result,created,updated FROM operations WHERE id=?", (id,))
+            op = self.store.one("SELECT state,deadline,result,created,updated,transport_error FROM operations WHERE id=?", (id,))
             if op["result"]:
                 return self.authorized_result(id, json.loads(op["result"]), principal)
         pending = op["state"] in ACTIVE or op["state"] == "unknown"
-        return {"operation_id": id, "pending": pending, "state": op["state"], "next": "operations_wait" if pending else None, "retry_after_seconds": 2 if pending else None,
+        wait = source_wait_details(op['transport_error']) if pending else {}
+        return {**wait, "operation_id": id, "pending": pending, "state": op["state"], "next": "operations_wait" if pending else None, "retry_after_seconds": 2 if pending else None,
                 "next_call": self.operation_next_call(id, pending=pending),
                 "elapsed_seconds": round(max(0, (time.time() if pending else op["updated"]) - op["created"]), 1),
-                "deadline": op["deadline"], "note": "已持久保存。网络恢复后继续同一操作；请查询 operation_id，不要换新幂等键重复提交。"}
+                "deadline": op["deadline"], "note": wait.get('transport_error', "已持久保存。网络恢复后继续同一操作；请查询 operation_id，不要换新幂等键重复提交。")}
 
     def require_source_context(self,principal,project,tool):
         from hub.workspace_sources import select_view,fingerprint
@@ -840,7 +845,11 @@ class Runtime:
             snapshot["_coding_owner"] = "grant:" + principal.grant_id if principal.grant_id else principal.actor
             snapshot["_coding_device"] = project["device_id"]
             snapshot["_coding_scopes"] = sorted(project_scopes(self.store, principal, project['id']))
-        fingerprint = digest(json.dumps({"tool": name, "args": args, "project": snapshot, "device": project["device_id"]}, sort_keys=True, ensure_ascii=False))
+        def request_fingerprint(arguments):
+            return digest(json.dumps({"tool": name, "args": arguments, "project": snapshot,
+                                      "device": project["device_id"]}, sort_keys=True, ensure_ascii=False))
+
+        fingerprint = request_fingerprint(args)
         resources = [{'type': 'project', 'id': project['id']}] if project.get('id') else []
         if name in {'exec', 'vps_artifact_stage'} and args.get('target', '').startswith('vps:'):
             resources.append({'type': 'vps', 'id': args['target'][4:]})
@@ -860,12 +869,17 @@ class Runtime:
                 # Replay is not an exception to current visibility, even when
                 # a caller already knows its own formerly permitted request key.
                 self.operation_row(old['id'], principal, status_only=True)
-                if old["fingerprint"] != fingerprint:
+                # The former four-second default affected only the HTTP wait.
+                # Recover the original receipt without changing its stored payload.
+                if old["fingerprint"] != fingerprint and not (
+                    name in {'exec', 'routed_exec'} and args.get('yield_seconds') == 1
+                    and old["fingerprint"] == request_fingerprint({**args, 'yield_seconds': 4})
+                ):
                     raise DevError("IDEMPOTENCY_CONFLICT", "幂等键已经用于不同请求；未执行新操作", 409, operation_id=old["id"])
                 id = old["id"]
                 if old["result"]:
                     self.conversations.admitted(principal, id, resources)
-                    return id, json.loads(old["result"])
+                    return id, json.loads(old["result"]), False
                 # A retry wakes the durable worker; it does not allocate another operation.
                 self.store.execute("UPDATE operations SET next_attempt=0 WHERE id=?", (id,))
             else:
@@ -894,16 +908,26 @@ class Runtime:
                 # A crash between INSERT and a later UPDATE must never create a
                 # replayable routed operation without its shared-source hold.
                 route_context = json.dumps(project["_route_context"], sort_keys=True) if project.get("_route_context") else None
+                summary = operation_summary(args)
+                encoded_summary = json.dumps(summary, ensure_ascii=False)
                 self.store.execute("INSERT INTO operations(id,device_id,project_id,actor,grant_id,tool,args_summary,fingerprint,idem,state,created,updated,payload,deadline,space_id,owner_user_id,route_context,authorization_context) VALUES (?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)",
                     (id, project["device_id"], project.get("id"), principal.actor, principal.grant_id, name,
-                     json.dumps(operation_summary(args), ensure_ascii=False), fingerprint, idem, now, now, payload, now + deadline_seconds, principal.space_id, principal.user_id, route_context, json.dumps(snapshot,sort_keys=True)))
+                     encoded_summary, fingerprint, idem, now, now, payload, now + deadline_seconds, principal.space_id, principal.user_id, route_context, json.dumps(snapshot,sort_keys=True)))
                 if name=='session':
                     self.execution_sessions.admitted(id,args,project,principal)
-                self.store.audit(principal.actor, name, project.get("alias", ""), "queued", {"operation_id": id, "args": operation_summary(args)})
+                self.store.audit(principal.actor, name, project.get("alias", ""), "queued", {"operation_id": id, "args": summary})
                 self.diagnostics.record(id, "hub_received")
                 self.publish("operation", {"id": id, "state": "queued", "tool": name})
+        # Report a known source hold before spending the foreground wait budget.
+        # Delivery still rechecks the source and permissions before every send.
+        blocked = False
+        if project.get('_route_context'):
+            queued = old or {'id': id, 'tool': name, 'created': now, 'attempts': 0,
+                             'cancel_requested': False, 'deadline': now + deadline_seconds,
+                             'route_context': route_context, 'args_summary': encoded_summary}
+            blocked = self.routing.defer_for_source(queued, time.time())
         self.conversations.admitted(principal, id, resources)
-        return id, None
+        return id, None, blocked
 
     def authorized_result(self, identifier, result, principal):
         """A stored result is not authority to disclose it after a policy change."""
@@ -1101,18 +1125,6 @@ class Runtime:
                 identity_pending, denied = True, exc.message
                 self.store.execute('UPDATE operations SET transport_error=? WHERE id=?',
                                    (exc.code + ': ' + exc.message, id))
-            if not denied and not op["cancel_requested"]:
-                blocker = self.routing.source_blocker_info(op)
-                if blocker:
-                    blocker_id, blocker_state = blocker
-                    if blocker_state == "needs_review":
-                        msg = f"Waiting for manual source-lock release on needs_review operation {blocker_id}"
-                        delay = 15
-                    else:
-                        msg = "Waiting for another operation on this shared source"
-                        delay = 1
-                    self.store.execute("UPDATE operations SET transport_error=?,next_attempt=? WHERE id=?", (msg, now + delay, id))
-                    return
             # Never trust a client-supplied origin, UA or project field. Durable
             # actor/grant columns originate from Auth, not tool arguments.
             panel = not op['grant_id'] and op['actor'].startswith(('panel:', 'admin_mcp:'))
@@ -1154,7 +1166,8 @@ class Runtime:
                     return
                 denied = denied or policy_denied
             # Already accepted/ambiguous work is probed, never silently replayed or killed.
-            expired = bool(op["deadline"] and now > op["deadline"])
+            now = time.time()
+            expired = bool(op["deadline"] and now >= op["deadline"])
             if identity_pending and not op['attempts']:
                 if not expired and not op['cancel_requested']:
                     self.store.execute('UPDATE operations SET next_attempt=? WHERE id=?', (now + 10, id))
@@ -1165,6 +1178,8 @@ class Runtime:
             if not op["attempts"] and (expired or denied or op["cancel_requested"]):
                 code = "AUTHORIZATION_CHANGED" if denied else "CANCELLED" if op["cancel_requested"] else "QUEUE_EXPIRED"
                 self.complete(op, {"ok": False, "error": {"code": code, "message": denied or "排队操作已取消或超过首次执行期限；没有执行"}})
+                return
+            if not denied and self.routing.defer_for_source(op, now):
                 return
             con = self.connections.get(op["device_id"])
             if not con or not self.online(op["device_id"]):

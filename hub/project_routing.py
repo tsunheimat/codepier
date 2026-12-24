@@ -18,6 +18,19 @@ from shared.routing_contracts import SpaceExecutionSettings, RoutedExecution
 from shared.util import DevError
 
 GIT_TOOLS=frozenset({'git_status','git_diff','git_log'})
+SOURCE_BUSY = 'Waiting for another operation on this shared source'
+SOURCE_REVIEW = 'Waiting for recovery or confirmed release of a shared source held by an operation in needs_review'
+LEGACY_REVIEW_PREFIX = 'Waiting for manual source-lock release on needs_review operation '
+
+
+def source_wait_details(message):
+    # A blocker may belong to another connection or workspace. Even receipts
+    # created by an older Hub must not identify that private operation.
+    if message == SOURCE_REVIEW or (message or '').startswith(LEGACY_REVIEW_PREFIX):
+        return {'wait_reason': 'source_needs_review', 'transport_error': SOURCE_REVIEW}
+    if message == SOURCE_BUSY:
+        return {'wait_reason': 'source_busy', 'transport_error': SOURCE_BUSY}
+    return {}
 
 
 def family_for(tool,args):
@@ -259,6 +272,36 @@ class ProjectRouting:
         info=self.source_blocker_info(op)
         return info[0] if info else None
 
+    def defer_for_source(self, op, now):
+        """Delay only unsent work. Never extend its first-execution deadline."""
+        if op['cancel_requested'] or (op['deadline'] and op['deadline'] <= now):
+            return False
+        blocker = self.source_blocker_info(op)
+        if not blocker:
+            if source_wait_details(op.get('transport_error')):
+                self.store.execute('UPDATE operations SET transport_error=NULL WHERE id=?', (op['id'],))
+            return False
+        message, delay = (SOURCE_REVIEW, 15) if blocker[1] == 'needs_review' else (SOURCE_BUSY, 1)
+        retry = now + delay
+        if op['deadline']:
+            retry = min(retry, op['deadline'])
+        self.store.execute('UPDATE operations SET transport_error=?,next_attempt=? WHERE id=?',
+                           (message, retry, op['id']))
+        return True
+
+    def release_source(self, identifier):
+        """Recheck the actual blocker before releasing it, under the same transaction."""
+        with self.store.transaction():
+            waiting = self.store.all("""SELECT id,tool,created,attempts,route_context,args_summary
+                FROM operations WHERE state='queued' AND attempts=0 AND route_context IS NOT NULL
+                AND (transport_error=? OR transport_error=?)""", (SOURCE_REVIEW, LEGACY_REVIEW_PREFIX + identifier))
+            for op in waiting:
+                if self.source_blocker(op) == identifier:
+                    self.store.db.execute('UPDATE operations SET next_attempt=0,transport_error=NULL WHERE id=?',
+                                          (op['id'],))
+            self.store.db.execute('UPDATE operations SET source_lock_released=1 WHERE id=?', (identifier,))
+            self.runtime.wake_delivery()
+
     def source_blocker_info(self,op):
         if not op.get('route_context') or op.get('attempts') or op['tool']=='routed_job_control':
             return None
@@ -325,10 +368,7 @@ class ProjectRouting:
         original=self.store.one('SELECT * FROM operations WHERE id=?',(data.get('original_operation_id'),))
         if not original or any(original[k]!=operation[k] for k in ('project_id','device_id','grant_id','owner_user_id','route_context')):
             return
-        with self.store.transaction():
-            self.store.db.execute('UPDATE operations SET source_lock_released=1 WHERE id=?',(original['id'],))
-            self.store.db.execute("UPDATE operations SET next_attempt=0 WHERE state='queued' AND next_attempt>0")
-        self.runtime.wake_delivery()
+        self.release_source(original['id'])
 
     def tests(self,project,principal):
         require_access(self.store,principal,'read',project_id=project['id'])

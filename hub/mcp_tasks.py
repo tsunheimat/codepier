@@ -9,6 +9,7 @@ import time
 
 from hub import iam
 from hub.principal import refresh_principal
+from hub.project_routing import source_wait_details
 from shared.mcp_protocol import PREFIX, ProtocolError
 from shared.mcp_presentation import error_view
 from shared.util import DevError
@@ -146,6 +147,8 @@ class TaskService:
                         if exc.data is not None: body['error']['data'] = exc.data
             elif operation.get('cancel_requested'):
                 body['statusMessage'] = 'Cancellation requested; execution has not confirmed a terminal state.'
+            elif wait := source_wait_details(operation.get('transport_error')):
+                body['statusMessage'] = wait['transport_error']
             else:
                 body['statusMessage'] = 'Original execution is ' + operation['state'] + '.'
             return body

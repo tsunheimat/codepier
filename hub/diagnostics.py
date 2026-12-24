@@ -67,6 +67,7 @@ class Diagnostics:
         online=runtime.online(op['device_id']) if op['device_id'] else False
         if not op['pending']: reason='操作已结束；以最终状态和退出码为准'
         elif op['cancel_requested']: reason='取消请求已保存，等待本机确认'
+        elif op.get('wait_reason'): reason=op['transport_error']
         elif not online: reason='等待设备连接；已开始的本机任务不因此自动停止'
         elif last: reason=LABELS[last['stage']]
         elif op['accepted_at']: reason='设备已接收，但当前 Agent 未提供阶段明细'

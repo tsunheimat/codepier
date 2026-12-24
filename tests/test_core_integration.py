@@ -43,7 +43,11 @@ def finish(stack, receipt, token=None):
 
 def test_default_catalog_and_removed_aliases(core_stack):
     stack = core_stack
-    assert {t['name'] for t in stack.rpc('tools/list').json()['result']['tools']} == NATIVE_CATALOG
+    catalog = {t['name']: t['inputSchema']['properties'] for t in stack.rpc('tools/list').json()['result']['tools']}
+    assert set(catalog) == NATIVE_CATALOG
+    assert catalog['exec']['yield_seconds']['default'] == 1
+    for tool in ('workspace', 'project_query'):
+        assert 'routes' not in catalog[tool]['operation']['enum']
     for retired in ['fs_read', 'shell_exec', 'operations_get', 'browser_status', 'computer_apps', 'vps_list', 'vps_exec']:
         response = stack.mcp(retired, {'project': 'Imago'})
         assert response['isError']

@@ -19,6 +19,14 @@ chosen launcher. A normal shell string is not guessed to be a test by a regex.
 Shared-source holds use source identity/path across workspaces, not mount spelling.
 They do not lock external writers or imply identical clones were synchronized.
 
+When a shared source is busy, the Hub returns the queued operation ID immediately.
+`wait_reason=source_busy` means another operation is using the source.
+`wait_reason=source_needs_review` means an earlier operation has an uncertain
+outcome. Recover the original job or confirm it has stopped before releasing
+its hold. Use `task_query` with the queued ID to check progress. If the first
+dispatch deadline passes, the unsent operation fails with `QUEUE_EXPIRED`.
+The earlier operation keeps its hold.
+
 See [Workspace setup and contracts](WORKSPACES.md) for the complete development model.
 
 ## Require RCH for tests

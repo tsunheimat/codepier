@@ -50,6 +50,22 @@ def terminal(runtime, identifier, state='succeeded', output='done'):
 
 
 @pytest.mark.asyncio
+async def test_task_reports_source_hold_without_private_operation_id(task_runtime):
+    runtime, principal, tasks = task_runtime
+    original, _, _ = await create_task(runtime, principal, tasks)
+    terminal(runtime, original, 'needs_review')
+    identifier, args, value = await create_task(runtime, principal, tasks)
+    assert value['wait_reason'] == 'source_needs_review'
+    assert tasks.create(value, args, principal).body['statusMessage'] == value['transport_error']
+    legacy = 'Waiting for manual source-lock release on needs_review operation ' + original
+    runtime.store.execute('UPDATE operations SET transport_error=? WHERE id=?', (legacy, identifier))
+    assert tasks.get(identifier, principal)['statusMessage'] == value['transport_error']
+    assert original not in json.dumps(runtime.operation(identifier, principal))
+    runtime.routing.release_source(original)
+    assert 'needs_review' not in tasks.get(identifier, principal)['statusMessage']
+
+
+@pytest.mark.asyncio
 async def test_durable_task_creation_and_retry_use_original_operation(task_runtime):
     runtime, principal, tasks = task_runtime
     identifier, args, value = await create_task(runtime, principal, tasks)

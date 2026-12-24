@@ -135,7 +135,7 @@ class Exec(Mutation):
     cwd: str = Field(default='.', min_length=1, max_length=4096)
     env: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: int = Field(default=3600, ge=1, le=86400)
-    yield_seconds: int = Field(default=4, ge=0, le=10)
+    yield_seconds: int = Field(default=1, ge=0, le=10)
     resources: list[Resource] = Field(default_factory=list, max_length=32)
 
     @model_validator(mode='after')
