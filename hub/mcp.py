@@ -67,9 +67,18 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
 
     @router.post('/mcp')
     async def mcp(request:Request):
-        if not await runtime.store.run(origin_allowed, request):return failure(None,-32000,'Origin not allowed',403)
+        def _origin_and_public_url():
+            base=public_url()
+            origin_hdr=request.headers.get('origin')
+            if origin_hdr:
+                allowed={f'{request.url.scheme}://{request.url.netloc}',base,'https://chatgpt.com'}
+                allowed.update(v for v in env_csv('MCP_ALLOWED_ORIGINS') if v)
+                if origin_hdr not in allowed:
+                    return False,base
+            return True,base
+        origin_ok,public_base=await runtime.store.run(_origin_and_public_url)
+        if not origin_ok:return failure(None,-32000,'Origin not allowed',403)
         origin=request.headers.get('origin')
-        public_base=await runtime.store.run(public_url)
         request_public_url=lambda:public_base
         if any(key in request.query_params for key in ('authorization','role','space','profile','catalog','schemas')):
             return failure(None,-32602,'MCP identity and tool settings are bound by the connection Profile, not URL selectors',400)
@@ -106,19 +115,24 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
         if not isinstance(params,dict):return failure(identifier,-32602,'params must be an object',400 if modern else 200)
         metadata=params.get('_meta',{})
         if not isinstance(metadata,dict):return failure(identifier,-32602,'_meta must be an object',400 if modern else 200)
+        from hub.access_profiles import profile_mcp_modes
+        def _prepare_request():
+            refreshed=refresh_principal(runtime.store,principal)
+            act=None
+            if 'id' in body:
+                try:
+                    act=runtime.session_activity.begin(refreshed,method,params,metadata)
+                except Exception:
+                    runtime.session_activity.write_errors += 1
+            modes=profile_mcp_modes(runtime.store,refreshed)
+            return refreshed,act,modes
         try:
-            principal=await runtime.store.run(refresh_principal,runtime.store,principal)
+            principal,activity,(builtin_tools,tool_descriptions)=await runtime.store.run(_prepare_request)
         except DevError as exc:
             return failure(identifier,-32000,error_view(exc.message),exc.status if modern else 200,{'code':exc.code})
-        activity = None
-        if 'id' in body:
-            try:
-                activity = await runtime.store.run(runtime.session_activity.begin, principal, method, params, metadata)
-            except Exception:
-                runtime.session_activity.write_errors += 1
-            if activity:
-                request.state.codepier_activity = activity
-                runtime.session_activity.start_context(activity)
+        if activity:
+            request.state.codepier_activity = activity
+            runtime.session_activity.start_context(activity)
         if modern:
             if 'id' not in body:return failure(None,-32601,'No HTTP client notifications are implemented for 2026-07-28',404)
             try:
@@ -130,15 +144,13 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
             version=request.headers.get('mcp-protocol-version')
             if version and version not in LEGACY:return failure(identifier,-32600,'Unsupported MCP-Protocol-Version',400)
         mark('protocol_validated',protocol='modern' if modern else 'legacy')
-        from hub.access_profiles import profile_mcp_modes
-        builtin_tools, tool_descriptions = await runtime.store.run(profile_mcp_modes, runtime.store, principal)
-        if builtin_tools == 'compact':
+        if 'id' not in body:return Response(status_code=202)
+        if method in {'initialize','server/discover','resources/read'} and builtin_tools == 'compact':
             from hub.unified_tools import unified_instructions
             gw_on = bool(runtime.gateway and runtime.gateway.enabled)
             instructions=await runtime.store.run(lambda: unified_instructions(runtime.store, principal, gateway_enabled=gw_on))
         else:
             instructions=CORE_INSTRUCTIONS
-        if 'id' not in body:return Response(status_code=202)
         try:
             if method=='initialize' and not modern:
                 offered=params.get('protocolVersion','')
@@ -194,28 +206,36 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
                         else:
                             mark('invoke_started')
                             value, render_name, render_args = await invoke_unified(runtime, name, arguments, principal)
-                            principal=await runtime.store.run(auth.bearer,request)
-                            if conversation_id:
-                                try:
-                                    await runtime.store.run(runtime.conversations.observe, conversation_id, principal, render_args)
-                                except Exception:
-                                    runtime.conversations.write_errors += 1
-                            if render_name == 'get_access_context':
-                                value={**value,'gateway':await runtime.store.run(runtime.gateway.context,principal)}
+                            def _post_unified():
+                                fresh=auth.bearer(request)
+                                if conversation_id:
+                                    try:
+                                        runtime.conversations.observe(conversation_id, fresh, render_args)
+                                    except Exception:
+                                        runtime.conversations.write_errors += 1
+                                gw=runtime.gateway.context(fresh) if render_name == 'get_access_context' else None
+                                return fresh,gw
+                            principal,gw_ctx=await runtime.store.run(_post_unified)
+                            if gw_ctx is not None:
+                                value={**value,'gateway':gw_ctx}
                             rendered=rewrite_unified_receipt(core_result(render_name,render_args,value))
-                            result=await runtime.store.run(mcp_apps.attach,rendered,render_name,render_args,value,request_public_url)
+                            result=mcp_apps.attach(rendered,render_name,render_args,value,request_public_url)
                     else:
                         mark('invoke_started')
                         value=await runtime.invoke(name,arguments,principal)
-                        principal=await runtime.store.run(auth.bearer,request)
-                        if conversation_id:
-                            try:
-                                await runtime.store.run(runtime.conversations.observe, conversation_id, principal, arguments)
-                            except Exception:
-                                runtime.conversations.write_errors += 1
-                        if name == 'get_access_context':
-                            value={**value,'gateway':await runtime.store.run(runtime.gateway.context,principal)}
-                        result=await runtime.store.run(mcp_apps.attach,core_result(name,arguments,value),name,arguments,value,request_public_url)
+                        def _post_native():
+                            fresh=auth.bearer(request)
+                            if conversation_id:
+                                try:
+                                    runtime.conversations.observe(conversation_id, fresh, arguments)
+                                except Exception:
+                                    runtime.conversations.write_errors += 1
+                            gw=runtime.gateway.context(fresh) if name == 'get_access_context' else None
+                            return fresh,gw
+                        principal,gw_ctx=await runtime.store.run(_post_native)
+                        if gw_ctx is not None:
+                            value={**value,'gateway':gw_ctx}
+                        result=mcp_apps.attach(core_result(name,arguments,value),name,arguments,value,request_public_url)
                         if modern and name=='exec' and task_supported(metadata):
                             created=await runtime.store.run(tasks.create,value,arguments,principal)
                             if created is not None:result=created

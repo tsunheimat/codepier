@@ -1,6 +1,8 @@
 """One registry for MCP schemas, API validation and tool help."""
 from __future__ import annotations
+import copy
 from dataclasses import dataclass
+from functools import lru_cache
 import ipaddress
 import re
 from typing import Annotated, Literal
@@ -489,7 +491,8 @@ def _decorate_tool(definition):
     return definition
 
 
-def tool_definitions(profile="core", authorization="workspace"):
+@lru_cache(maxsize=8)
+def _build_tool_definitions(profile="core", authorization="workspace"):
     from shared.mcp_presentation import output_schema
     if authorization != "workspace":
         raise ValueError("Unknown authorization mode")
@@ -521,4 +524,13 @@ def tool_definitions(profile="core", authorization="workspace"):
             item['securitySchemes'] = schemes
             item['_meta']['securitySchemes'] = schemes
             item['_meta']['codepier/authorizationMode'] = 'workspace'
-    return result
+    return tuple(result)
+
+
+@lru_cache(maxsize=8)
+def native_tool_names(profile="core", authorization="workspace") -> frozenset[str]:
+    return frozenset(item['name'] for item in _build_tool_definitions(profile, authorization))
+
+
+def tool_definitions(profile="core", authorization="workspace"):
+    return copy.deepcopy(list(_build_tool_definitions(profile, authorization)))

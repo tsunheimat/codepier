@@ -142,9 +142,10 @@ class SessionActivity:
         state = trace['state'] if trace['state'] == 'failed' else ('returned' if delivered else 'unknown')
         try:
             now = time.time()
-            self.store.execute('UPDATE audit_activity SET state=?,error_code=?,updated=? WHERE id=?', (state, trace['error_code'], now, trace['id']))
-            if trace['session_id']:
-                self.store.execute('UPDATE conversations SET last_activity=max(last_activity,?) WHERE id=?', (now, trace['session_id']))
+            with self.store.transaction():
+                self.store.db.execute('UPDATE audit_activity SET state=?,error_code=?,updated=? WHERE id=?', (state, trace['error_code'], now, trace['id']))
+                if trace['session_id']:
+                    self.store.db.execute('UPDATE conversations SET last_activity=max(last_activity,?) WHERE id=?', (now, trace['session_id']))
         except Exception:
             self.write_errors += 1
 
@@ -382,21 +383,25 @@ class SessionActivityMiddleware:
         async def observed(message):
             await send(message)
             if message['type'] == 'http.response.body' and not message.get('more_body', False):
-                await self.runtime.store.run(
-                    self.runtime.session_activity.finish,
-                    scope.get('state', {}).get('codepier_activity'),
-                    delivered=True,
-                )
+                activity = scope.get('state', {}).get('codepier_activity')
+                if activity and not activity['finished']:
+                    await self.runtime.store.run(
+                        self.runtime.session_activity.finish,
+                        activity,
+                        delivered=True,
+                    )
 
         try:
             await self.app(scope, receive, observed)
         finally:
             try:
-                await self.runtime.store.run(
-                    self.runtime.session_activity.finish,
-                    scope.get('state', {}).get('codepier_activity'),
-                    delivered=False,
-                )
+                activity = scope.get('state', {}).get('codepier_activity')
+                if activity and not activity['finished']:
+                    await self.runtime.store.run(
+                        self.runtime.session_activity.finish,
+                        activity,
+                        delivered=False,
+                    )
             finally:
                 current_activity.reset(activity_context)
                 current_conversation.reset(context)

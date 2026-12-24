@@ -500,10 +500,29 @@ class Runtime:
 
     async def invoke(self, name: str, raw: dict, principal: Principal):
         from hub.resource_context import tool_context
-        principal = await self.store.run(tool_context, self.store, principal, name, raw)
+        from shared.query_contracts import QUERY_TOOLS
+        from shared.core_contracts import CORE_FACADES, CORE_ACTIONS
+        if self._loop is None or self._loop.is_closed():
+            self._loop = asyncio.get_running_loop()
+        is_facade = name in QUERY_TOOLS or name in CORE_FACADES or (name in CORE_ACTIONS and raw.get('operation', 'file') != 'file')
+        if is_facade:
+            principal = await self.store.run(tool_context, self.store, principal, name, raw)
+            context = iam.audit_context.set((self.store, principal.actor, principal.space_id, principal.user_id))
+            try:
+                return await self._invoke_async(name, raw, principal)
+            finally:
+                iam.audit_context.reset(context)
+        def _resolve_and_invoke():
+            resolved = tool_context(self.store, principal, name, raw)
+            token = iam.audit_context.set((self.store, resolved.actor, resolved.space_id, resolved.user_id))
+            try:
+                return resolved, self._invoke(name, raw, resolved)
+            finally:
+                iam.audit_context.reset(token)
+        principal, prepared = await self.store.run(_resolve_and_invoke)
         context = iam.audit_context.set((self.store, principal.actor, principal.space_id, principal.user_id))
         try:
-            return await self._invoke_async(name, raw, principal)
+            return await self._finish_prepared(name, prepared, principal)
         finally:
             iam.audit_context.reset(context)
 
@@ -519,6 +538,9 @@ class Runtime:
             from hub.core_tools import invoke as invoke_core
             return await invoke_core(self, name, raw, principal)
         prepared = await self.store.run(self._invoke, name, raw, principal)
+        return await self._finish_prepared(name, prepared, principal)
+
+    async def _finish_prepared(self, name: str, prepared, principal: Principal):
         if not isinstance(prepared, DeferredCall):
             return prepared
         if prepared.action == "project_create":
@@ -719,9 +741,14 @@ class Runtime:
         project, name, args = await self.store.run(self.routing.before_admission, project, name, args, principal)
         background = background or name in PROCESS_TOOLS
         async with self.dispatch_lock:
-            id, completed = await self.store.run(self._admit_operation, name, args, project, principal, background)
-            if completed is not None:
-                return await self.store.run(self.authorized_result, id, completed, principal)
+            def _admit_and_check():
+                op_id, done = self._admit_operation(name, args, project, principal, background)
+                if done is not None:
+                    return op_id, self.authorized_result(op_id, done, principal), False
+                return op_id, None, (not background and self.online(project["device_id"]))
+            id, completed_result, is_online = await self.store.run(_admit_and_check)
+            if completed_result is not None:
+                return completed_result
             future = self.futures.get(id)
             if future is None:
                 future = asyncio.get_running_loop().create_future()
@@ -733,7 +760,7 @@ class Runtime:
                 future.add_done_callback(lambda done, handle=expiry: handle.cancel())
         self.wake_delivery()
         # Offline and long task submissions return a durable receipt immediately.
-        if not background and await self.store.run(self.online, project["device_id"]):
+        if is_online:
             try:
                 result = await asyncio.wait_for(asyncio.shield(future), timeout=self.wait_seconds)
                 return await self.store.run(self.authorized_result, id, result, principal)

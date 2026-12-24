@@ -38,6 +38,7 @@ class Store:
                 while True:
                     try:
                         self.db.execute("PRAGMA journal_mode=WAL")
+                        self.db.execute("PRAGMA synchronous=NORMAL")
                         break
                     except sqlite3.OperationalError as exc:
                         if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
