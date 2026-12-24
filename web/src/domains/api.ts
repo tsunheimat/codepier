@@ -31,6 +31,9 @@ export interface DeviceRule {
   devices: string[];
 }
 
+export type ManageCapability =
+  'workspace' | 'members' | 'profiles' | 'resources' | 'connections' | 'audit';
+
 export interface AccessPolicy {
   project_rules?: ProjectRule[];
   source_rules?: SourceRule[];
@@ -38,7 +41,7 @@ export interface AccessPolicy {
   connector_rules?: ConnectorRule[];
   device_rules?: DeviceRule[];
   plugin_rules?: unknown[];
-  manage?: string[];
+  manage?: ManageCapability[];
 }
 
 export interface WorkspaceDetail {
@@ -49,7 +52,7 @@ export interface WorkspaceDetail {
   owner_user_id: string;
   version: number;
   created: number;
-  manage?: string[];
+  manage?: ManageCapability[];
   admin?: boolean;
   capabilities?: string[];
 }

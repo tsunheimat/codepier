@@ -1,7 +1,30 @@
-import type { AccessPolicy, ProjectItem, SpaceSource, SpaceVpsBinding } from '../domains/api';
+import type {
+  AccessPolicy,
+  ManageCapability,
+  ProjectItem,
+  SpaceSource,
+  SpaceVpsBinding,
+} from '../domains/api';
 import { useI18n } from '../i18n';
+import type { MessageKey } from '../i18n/zh-Hant';
 
-const MANAGE_CAPABILITIES = ['resources', 'profiles', 'members', 'gateway', 'plugins'] as const;
+export const MANAGE_CAPABILITIES = [
+  'workspace',
+  'members',
+  'profiles',
+  'resources',
+  'connections',
+  'audit',
+] as const satisfies readonly ManageCapability[];
+
+const MANAGE_CAPABILITY_LABELS: Record<ManageCapability, MessageKey> = {
+  workspace: 'manageCapWorkspace',
+  members: 'manageCapMembers',
+  profiles: 'manageCapProfiles',
+  resources: 'manageCapResources',
+  connections: 'manageCapConnections',
+  audit: 'manageCapAudit',
+};
 
 export function PolicyEditor({
   policy,
@@ -35,7 +58,7 @@ export function PolicyEditor({
   const selectedSources = new Set<string>(srcRule?.sources || []);
   const allowProjectCreate = Boolean(srcRule?.actions?.includes('projects.create'));
 
-  const manageSet = new Set<string>(policy.manage || []);
+  const manageSet = new Set<ManageCapability>(policy.manage || []);
 
   const updateProjectRule = (
     nextActions: Set<'read' | 'write' | 'execute'>,
@@ -133,8 +156,8 @@ export function PolicyEditor({
     });
   };
 
-  const toggleManage = (cap: string) => {
-    const next = new Set(manageSet);
+  const toggleManage = (cap: ManageCapability) => {
+    const next = new Set<ManageCapability>(manageSet);
     if (next.has(cap)) next.delete(cap);
     else next.add(cap);
     onChange({ ...policy, manage: Array.from(next) });
@@ -319,10 +342,11 @@ export function PolicyEditor({
               <label key={cap} class="check-row">
                 <input
                   type="checkbox"
+                  data-manage-cap={cap}
                   checked={manageSet.has(cap)}
                   onChange={() => toggleManage(cap)}
                 />
-                <span class="mono">{cap}</span>
+                <span>{t(MANAGE_CAPABILITY_LABELS[cap])}</span>
               </label>
             ))}
           </div>
