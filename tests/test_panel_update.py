@@ -22,6 +22,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from hub.auth import Auth
 from hub.panel_update import UpdaterClient, make_panel_update_router
@@ -368,7 +369,7 @@ def test_production_hub_maintenance_and_health(tmp_path,monkeypatch):
         assert client.get('/api/panel-update/status').status_code==401
         assert client.get('/agent/manifest.json').status_code==200
         assert client.get('/static/core/bundle.js').status_code==200
-        with pytest.raises(Exception):
+        with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect('/agent/ws/not-a-device'): pass
         with pytest.raises(DevError): app.state.runtime.panel_maintenance.guard()
         app.state.runtime.panel_maintenance.inflight=1

@@ -347,9 +347,9 @@ class StdioTransport(_TextTransport):
                         self._incoming.put(text, timeout=.1)
                         self._notify(self._read_ready.set)
                         break
-                    except queue.Full:
+                    except queue.Full as exc:
                         if time.monotonic() >= deadline:
-                            raise ConnectionError("Local receive handoff stalled")
+                            raise ConnectionError("Local receive handoff stalled") from exc
         except Exception as exc:
             self._fail(exc)
         finally:

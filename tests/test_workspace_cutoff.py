@@ -7,6 +7,7 @@ is synthetic: no existing user database, credential or deployed service is used.
 from __future__ import annotations
 
 from contextlib import closing
+import importlib.util
 from pathlib import Path
 import sqlite3
 import uuid
@@ -24,9 +25,13 @@ BASE = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize('module', [
     'hub/roles.py', 'shared/role_contracts.py', 'hub/iam_schema.py',
     'hub/routing_schema.py', 'hub/routing_api.py', 'hub/routing_policy.py',
+    'hub/native_cli.py', 'hub/vps_terminal.py', 'hub/computer_approvals.py',
+    'hub/integrations.py', 'hub/artifacts.py', 'hub/workflows.py',
 ])
 def test_retired_model_modules_are_deleted_not_compatibility_exports(module):
     assert not (BASE / module).exists()
+    dotted = module.removesuffix('.py').replace('/', '.')
+    assert importlib.util.find_spec(dotted) is None
 
 
 @pytest.mark.parametrize('table', sorted(RETIRED_TABLES))
@@ -72,6 +77,11 @@ def test_removed_http_routes_have_no_alias_redirect_or_write_path(web):
     removed = [
         '/api/access-roles', '/api/access-profiles', '/api/grants',
         '/api/source-roots', '/api/action-routes', '/api/project-routing',
+        '/api/folders',
+        '/api/native/sessions', '/api/native/status',
+        '/api/computer/approvals', '/api/computer/approvals/fixture',
+        '/api/integrations', '/api/integrations/fixture',
+        '/api/artifacts', '/api/artifacts/fixture',
         '/api/spaces/alice/folders', '/api/spaces/alice/storage', '/api/spaces/alice/shell',
         '/api/iam/spaces', '/api/iam/current-space',
         '/auth/oidc/fixture-provider/callback',
@@ -89,6 +99,29 @@ def test_removed_http_routes_have_no_alias_redirect_or_write_path(web):
             assert 'location' not in result.headers
     assert not app.state.store.all('SELECT id FROM grants')
     assert not app.state.store.all('SELECT id FROM operations')
+
+    def unwrap_paths(routes, prefix=''):
+        paths = []
+        for route in routes:
+            if hasattr(route, 'original_router') and hasattr(route, 'include_context'):
+                ctx_prefix = getattr(route.include_context, 'prefix', '') or ''
+                paths.extend(unwrap_paths(route.original_router.routes, prefix + ctx_prefix))
+            elif hasattr(route, 'routes') and not hasattr(route, 'methods'):
+                paths.extend(unwrap_paths(route.routes, prefix + (getattr(route, 'path', '') or '')))
+            elif hasattr(route, 'path'):
+                paths.append(prefix + route.path)
+        return paths
+
+    live_paths = unwrap_paths(app.routes)
+    retired_prefixes = (
+        '/api/folders',
+        '/api/native',
+        '/api/computer/approvals',
+        '/api/integrations',
+        '/api/artifacts',
+    )
+    leaked = [p for p in live_paths if any(p == rp or p.startswith(rp + '/') for rp in retired_prefixes)]
+    assert not leaked, f'Retired v3 route prefixes still mounted: {leaked}'
 
 
 def test_profile_and_connection_do_not_accept_old_authorization_fields(web):

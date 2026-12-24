@@ -127,6 +127,6 @@ def apply_patch(engine, project, args):
                               'message': '批量写入未完成；已保留逐文件备份。'+str(exc)[:500]},
                     'next': 'Inspect files and backups; do not blindly repeat the mutation.'}
         return {'success': True, 'outcome': 'completed', 'atomic': False, 'patch_id': patch_id,
-                'files': [{**preview, 'backup_id': plan['backup_id']} for preview, plan in zip(previews, plans)],
+                'files': [{**preview, 'backup_id': plan['backup_id']} for preview, plan in zip(previews, plans, strict=True)],
                 'added_lines': sum(x['added_lines'] for x in previews),
                 'removed_lines': sum(x['removed_lines'] for x in previews)}

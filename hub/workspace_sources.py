@@ -168,21 +168,23 @@ def vps_fingerprint(row):
 
 
 def consent_targets(store, space_id, policy):
-    result={'projects':{},'vps':{},'vps_all':any(rule.all_vps for rule in policy.vps_rules)}
+    projects: dict[str, dict[str, str]] = {}
+    vps: dict[str, str] = {}
+    result = {'projects': projects, 'vps': vps, 'vps_all': any(rule.all_vps for rule in policy.vps_rules)}
     for identifier in {i for rule in policy.project_rules for i in rule.projects}:
         project=store.one('SELECT * FROM projects WHERE id=? AND space_id=?',(identifier,space_id))
         if not project:
             continue
         try:
             source=source_views(store,project)
-            result['projects'][identifier]={i:target_fingerprint(v) for i,v in source['views'].items()}
+            projects[identifier]={i:target_fingerprint(v) for i,v in source['views'].items()}
         except DevError:
-            result['projects'][identifier]={}  # Unavailable sources grant no inferred target.
+            projects[identifier]={}  # Unavailable sources grant no inferred target.
     for identifier in {i for rule in policy.vps_rules for i in rule.vps}:
         row=store.one('''SELECT v.*,r.runner_device_id,r.connection_ref,r.host_alias,r.target_fingerprint,r.target_version
             FROM space_vps v JOIN vps_connections r ON r.id=v.resource_id WHERE v.id=? AND v.space_id=?''',(identifier,space_id))
         if row:
-            result['vps'][identifier]=vps_fingerprint(row)
+            vps[identifier]=vps_fingerprint(row)
     return result
 
 

@@ -126,6 +126,7 @@ jobs:
             npm --prefix web/mcp-apps ci --ignore-scripts
           fi
           npm --prefix web/mcp-apps run format:check
+          npm --prefix web/mcp-apps run typecheck
           npm --prefix web/mcp-apps run build
           .venv/bin/python scripts/build_web_assets.py --check
           git diff --exit-code -- web

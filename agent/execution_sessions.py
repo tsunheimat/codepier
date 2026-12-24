@@ -137,9 +137,9 @@ class SessionManager:
         while handle.master is not None:
             ready = loop.create_future()
             fd = handle.master
-            def readable():
-                if not ready.done():
-                    ready.set_result(None)
+            def readable(future=ready):
+                if not future.done():
+                    future.set_result(None)
             loop.add_reader(fd, readable)
             try:
                 await ready

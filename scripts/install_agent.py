@@ -890,7 +890,7 @@ def main():
         run(['icacls.exe',base,'/inheritance:r','/grant:r','*'+sid+':(OI)(CI)F','*S-1-5-18:(OI)(CI)F'],stdout=subprocess.DEVNULL)
     lock=base/'.install.lock'
     try:lock.mkdir()
-    except FileExistsError:raise ValueError('Another installation is active; inspect '+str(lock)+' before retrying.')
+    except FileExistsError as exc:raise ValueError('Another installation is active; inspect '+str(lock)+' before retrying.') from exc
     runtime=base/'runtime'; config=base/'config.json'
     python=runtime/'.venv'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
     created=False

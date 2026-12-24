@@ -6,6 +6,7 @@ All replacements match the original snapshot; no fuzzy substitution guesses.
 from __future__ import annotations
 
 import base64
+from itertools import pairwise
 from shared.crypto import digest
 from shared.mcp_media import normalize_content
 from shared.util import DevError
@@ -90,7 +91,7 @@ class CoreFiles:
                     replacement = edit['new_text'].replace('\r\n', '\n').replace('\n', line_ending)
                     replacements.append((start, end, replacement))
                 replacements.sort()
-                if any(left[1] > right[0] for left, right in zip(replacements, replacements[1:])):
+                if any(left[1] > right[0] for left, right in pairwise(replacements)):
                     raise DevError('EDIT_OVERLAP', '多处编辑在原文件中重叠，未修改')
                 updated = original
                 for start, end, replacement in reversed(replacements):

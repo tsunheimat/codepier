@@ -22,9 +22,9 @@ from tests.install_support import package_tree, _real_auth_app
 
 
 def test_install_arguments_are_strict_and_shell_quoted():
-    with pytest.raises(Exception):
+    with pytest.raises(DevError):
         validate_root('relative/path', 'posix')
-    with pytest.raises(Exception):
+    with pytest.raises(DevError):
         validate_root('C:\\Projects', 'posix')
     assert validate_root('C:\\Projects', 'windows') == 'C:\\Projects'
     assert "'$(touch pwned)'" in install_command('posix', 'https://hub.invalid', 'rdi_token', 'a' * 64, '$(touch pwned)')
@@ -35,7 +35,7 @@ def test_install_arguments_are_strict_and_shell_quoted():
     assert bootstrap in posix_pinned and 'sha256sum' in posix_pinned and 'shasum -a 256' in posix_pinned
     windows_pinned = install_command('windows', 'https://hub.invalid', 'rdi_token', 'a' * 64, r'C:\tmp', bootstrap)
     assert bootstrap in windows_pinned and 'Get-FileHash' in windows_pinned
-    with pytest.raises(Exception):
+    with pytest.raises(DevError):
         install_command('posix', 'https://hub.invalid', 'rdi_token', 'a' * 64, '/tmp', 'invalid')
 
 

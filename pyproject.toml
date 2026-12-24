@@ -28,7 +28,22 @@ skip_covered = true
 python_version = "3.13"
 # Expand deliberately; this is an incremental contract/configuration gate,
 # not a claim that the legacy application has been fully type-checked.
-files = ["shared/config.py", "hub/config.py", "scripts/regression_plan.py"]
+files = [
+  "shared/config.py",
+  "shared/workspace_contracts.py",
+  "shared/routing_contracts.py",
+  "shared/core_contracts.py",
+  "shared/access_profile_contracts.py",
+  "shared/runner_settings.py",
+  "hub/config.py",
+  "hub/permissions.py",
+  "hub/access_profiles.py",
+  "hub/workspace_sources.py",
+  "hub/workspace_schema.py",
+  "hub/workspace_mutations.py",
+  "hub/mcp_tasks.py",
+  "scripts/regression_plan.py",
+]
 check_untyped_defs = true
 warn_unused_ignores = true
 warn_redundant_casts = true

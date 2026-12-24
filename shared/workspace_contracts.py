@@ -85,8 +85,12 @@ class ProjectRule(WorkspaceModel):
         return self
 
 
+def _default_device_actions() -> list[Literal['devices.read']]:
+    return ['devices.read']
+
+
 class DeviceRule(WorkspaceModel):
-    actions: list[Literal['devices.read']] = Field(default_factory=lambda: ['devices.read'], min_length=1, max_length=1)
+    actions: list[Literal['devices.read']] = Field(default_factory=_default_device_actions, min_length=1, max_length=1)
     devices: list[str] = Field(min_length=1, max_length=500)
 
     @field_validator('devices')

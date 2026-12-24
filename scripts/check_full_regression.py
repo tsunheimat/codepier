@@ -56,7 +56,7 @@ def snapshot():
             path.name.startswith('requirements') and path.suffix in {'.txt', '.in'} or
             path.name in {'Dockerfile', 'compose.yml', 'codepier', 'codepier.ps1', 'install.sh',
                           '.dockerignore', '.gitignore', '.gitattributes', '.env.example', 'ruff.toml', 'pyproject.toml', '.prettierrc.json',
-                          'README.md', 'CHANGELOG.md', 'SECURITY.md', 'CONTRIBUTING.md', 'RELEASE.json'}):
+                          'README.md', 'AGENTS.md', 'CHANGELOG.md', 'SECURITY.md', 'CONTRIBUTING.md', 'RELEASE.json'}):
             result[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
     from scripts.build_source_bundle import PUBLIC_DOCS
     for name in sorted(PUBLIC_DOCS):

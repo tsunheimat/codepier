@@ -21,7 +21,7 @@ MAX_FILE = 1024 * 1024
 MAX_DIFF = 100000
 MAX_DIFF_CHANGED_LINES = 4000
 MAX_SCAN_ENTRIES = 100000
-IGNORED_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".ssh", ".aws", ".azure", ".kube", ".codepier-agent", ".remote-dev-agent", ".remote-dev", ".codepier", ".remote-dev", ".cache"}
+IGNORED_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".ssh", ".aws", ".azure", ".kube", ".codepier-agent", ".remote-dev-agent", ".remote-dev", ".codepier", ".cache"}
 CHECKPOINT_ARTIFACTS = {".next", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".turbo", "coverage", "playwright-report", "test-results"}
 
 
@@ -255,10 +255,10 @@ class FileEngine:
         try:
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
             fd = os.open(path, flags)
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             if missing:
                 return None
-            raise DevError("NOT_FOUND", "文件不存在", 404)
+            raise DevError("NOT_FOUND", "文件不存在", 404) from exc
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise DevError("SYMLINK_BLOCKED", "文件工具不跟随符号链接", 403) from exc

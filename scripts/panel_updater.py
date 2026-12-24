@@ -484,9 +484,9 @@ def _install_locked(root, repository):
         try:
             run(['docker', 'exec', ids[0], 'python', '-c', probe], cwd=root, timeout=5)
             break
-        except UpdateError:
+        except UpdateError as exc:
             if attempt == 9:
-                raise UpdateError('UPDATER_SOCKET_UNREACHABLE', '更新服务已启动，但 Hub 无法访问更新套接字；请核对容器 UID、只读挂载及 Docker userns 配置', 500)
+                raise UpdateError('UPDATER_SOCKET_UNREACHABLE', '更新服务已启动，但 Hub 无法访问更新套接字；请核对容器 UID、只读挂载及 Docker userns 配置', 500) from exc
             time.sleep(1)
     print('面板更新服务已安装：' + unit)
     print('入口：系统设置 → 面板更新。仅使用固定 GitHub 正式 Release；不会自动更新在线 Agent。')

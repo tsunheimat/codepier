@@ -58,8 +58,8 @@ def source_identity(component: str, base: Path = BASE) -> dict:
         if directory.is_symlink() or not directory.is_dir():
             errors.append(folder)
             continue
-        def scan_error(exc):
-            errors.append(folder)
+        def scan_error(exc, current_folder=folder):
+            errors.append(current_folder)
         for current, directories, names in os.walk(directory, followlinks=False, onerror=scan_error):
             parent = Path(current)
             kept = []

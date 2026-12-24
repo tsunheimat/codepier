@@ -51,7 +51,7 @@ def test_selected_symlink_file_is_not_certified(source_tree):
 
 def test_public_profile_ignores_local_evidence_symlinks(source_tree):
     evidence = source_tree / 'docs/evidence'
-    evidence.mkdir()
+    evidence.mkdir(parents=True)
     (evidence / 'local-cache').symlink_to(source_tree / 'hub', target_is_directory=True)
     files = guard.public_files(source_tree)
     result = bundle.build(source_tree / 'dist/source.zip', public=True)

@@ -47,7 +47,7 @@ def test_shared_project_files_git_rch_and_safe_disable(routing_stack):
     assert outcome['result']['data']['rch']['terminal_acknowledged'] is True
     assert r.exec(argv,key=key)['id']==outcome['id']
     assert r.fake.with_suffix('.count').read_text().splitlines()==['exec']
-    for values,project in zip(r.project_requests,r.projects):
+    for values,project in zip(r.project_requests,r.projects,strict=True):
         assert r.post(r.space_path+'/projects',values)['id']==project['id']
     # Disabling a workspace source does not delete its Project, global pool or
     # physical bytes. There is no detached legacy device/root fallback.

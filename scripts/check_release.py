@@ -142,9 +142,8 @@ def check_web_assets(root, current_version):
 def check_source(root=ROOT):
     files = public_files(root)
     required = REQUIRED_FILES - {'LOCAL_RELEASE.json'}
-    required |= PUBLIC_DOCS
     required |= {'README.md', 'LICENSE', 'SECURITY.md', 'CONTRIBUTING.md', 'CHANGELOG.md',
-                 'RELEASE.json', '.github/workflows/ci.yml', 'docs/RELEASING.md', 'deploy/k3s/deployment.yaml'}
+                 'RELEASE.json', '.github/workflows/ci.yml', 'deploy/k3s/deployment.yaml'}
     missing = sorted(required - files.keys())
     if missing:
         raise ValueError('Missing public release inputs: ' + ', '.join(missing))

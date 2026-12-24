@@ -270,7 +270,7 @@ class OIDCService:
                 now=time.monotonic()
                 failed=self.key_refresh_failures.get(identifier)
                 if failed and failed[0]==version and failed[1]>now:
-                    raise DevError('OIDC_KEYS_UNAVAILABLE','签名密钥更新暂不可用，请稍后重试',503)
+                    raise DevError('OIDC_KEYS_UNAVAILABLE','签名密钥更新暂不可用，请稍后重试',503) from original
                 budget=self.key_refresh_after.get(identifier)
                 if not budget or budget[0]!=version or budget[1]<=now:
                     budget=(version,now+KEY_REFRESH_COOLDOWN,KEY_REFRESH_BURST)

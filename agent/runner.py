@@ -407,6 +407,10 @@ class Agent:
                 raise DevError('QUEUE_EXPIRED', '超过首次执行期限，未开始操作') from exc
             yield
 
+    @staticmethod
+    def _resolve_project_root(root) -> Path:
+        return Path(root).expanduser().resolve()
+
     @contextlib.asynccontextmanager
     async def _path_project_slot(self, root, write=True, operation_id=None):
         """Coordinate overlapping project paths with shared reads and exclusive writes.
@@ -415,7 +419,7 @@ class Agent:
         ``allow_read_concurrency`` is admitted as a shared reader: reads may
         proceed while it runs, but writes still wait for it to finish.
         """
-        root = Path(root).expanduser().resolve()
+        root = await asyncio.to_thread(self._resolve_project_root, root)
         token = object()
         if operation_id:
             self.slot_owners[token] = operation_id

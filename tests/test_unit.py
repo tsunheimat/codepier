@@ -3,6 +3,7 @@ from shared.tool_protocol import advertisement, catalog_digest
 import json, os, uuid, zipfile
 from pathlib import Path
 import pytest
+from cryptography.exceptions import InvalidTag
 from agent.filesystem import FileEngine, relative_path
 from agent.journal import Journal
 from shared.crypto import SecureChannel, digest, password_hash, password_verify, token
@@ -40,13 +41,13 @@ def test_crypto_roundtrip_replay_direction_tamper():
     secret,challenge=token(),token();a=SecureChannel(secret,challenge,'device','agent');h=SecureChannel(secret,challenge,'device','hub')
     packet=a.pack({'type':'hello','data':'你好'})
     assert '你好' not in packet and h.unpack(packet)['data']=='你好'
-    with pytest.raises(Exception):h.unpack(packet)
+    with pytest.raises(ValueError):h.unpack(packet)
     response=h.pack({'type':'ready', **advertisement(catalog_digest())});assert a.unpack(response)['type']=='ready'
     wrong=SecureChannel(token(),challenge,'device','hub')
-    with pytest.raises(Exception):wrong.unpack(a.pack({'type':'hello'}))
-    with pytest.raises(Exception):a.unpack(a.pack({'type':'reflection'}))
+    with pytest.raises(InvalidTag):wrong.unpack(a.pack({'type':'hello'}))
+    with pytest.raises(InvalidTag):a.unpack(a.pack({'type':'reflection'}))
     wrong_device=SecureChannel(secret,challenge,'another','hub')
-    with pytest.raises(Exception):wrong_device.unpack(packet)
+    with pytest.raises(InvalidTag):wrong_device.unpack(packet)
 
 def test_password_and_redaction():
     h=password_hash('owner-password-long');assert password_verify('owner-password-long',h);assert not password_verify('wrong',h)

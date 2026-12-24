@@ -44,7 +44,7 @@ def validated_url(value, platform):
             if (len(dns) > 253 or host.replace('.', '').isdigit()
                     or not all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label)
                                for label in dns.split('.'))):
-                raise ValueError()
+                raise ValueError() from None
         else:
             if not address.is_global:
                 raise ValueError()

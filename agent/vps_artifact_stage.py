@@ -28,6 +28,16 @@ from shared.execution_policy import enforce_argv
 from shared.util import DevError
 
 STAGE_ROOT = "/tmp"
+
+
+def _hash_file(path: str) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as handle:
+        while chunk := handle.read(CHUNK_LIMIT):
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
 CHUNK_LIMIT = 256 * 1024
 MAX_STAGE_BYTES = 512 * 1024 * 1024
 
@@ -369,13 +379,8 @@ async def execute_stage(agent, operation_id: str, project: dict, args: dict) -> 
             )
             if code != 0:
                 raise DevError("VPS_STAGE_IO_FAILED", "OpenSSH SFTP 远端回读校验失败", 502)
-            verify_digest = hashlib.sha256()
-            verify_size = 0
-            with open(readback_tmp, "rb") as handle:
-                while chunk := handle.read(CHUNK_LIMIT):
-                    verify_size += len(chunk)
-                    verify_digest.update(chunk)
-            if verify_size != artifact.size or verify_digest.hexdigest() != artifact.sha256:
+            verify_size, verify_hex = await asyncio.to_thread(_hash_file, readback_tmp)
+            if verify_size != artifact.size or verify_hex != artifact.sha256:
                 raise _digest_failure()
         finally:
             with contextlib.suppress(OSError):

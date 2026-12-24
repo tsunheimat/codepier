@@ -26,7 +26,7 @@ REQUIRED = {
 }
 ROOT_FILES = {
     'Dockerfile', 'compose.yml', 'RELEASE.json', 'MANIFEST.sha256', 'LICENSE',
-    'README.md', 'CHANGELOG.md', 'SECURITY.md', 'CONTRIBUTING.md', 'install.sh',
+    'README.md', 'AGENTS.md', 'CHANGELOG.md', 'SECURITY.md', 'CONTRIBUTING.md', 'install.sh',
     'codepier', 'codepier.ps1', 'ruff.toml', '.dockerignore', '.gitignore',
     '.gitattributes', '.env.example', 'requirements.txt', 'requirements-agent.txt',
     'requirements-bridge.txt', 'requirements-dev.txt', 'requirements-compat.txt',

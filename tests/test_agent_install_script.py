@@ -155,7 +155,7 @@ def test_enroll_maps_transport_and_http_failures_to_retryable_errors(monkeypatch
         (urllib.error.URLError("offline"), "response unavailable"),
     ]:
         opener = _Opener(failure)
-        monkeypatch.setattr(install_agent.urllib.request, "build_opener", lambda *_: opener)
+        monkeypatch.setattr(install_agent.urllib.request, "build_opener", lambda *_, current_opener=opener: current_opener)
         with pytest.raises(ValueError, match=message):
             install_agent.enroll("https://hub.example", "rdi_token")
 
