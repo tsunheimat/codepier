@@ -125,6 +125,15 @@ class ProfileUpdate(ProfileFields):
     idempotency_key: str=Field(min_length=8,max_length=128)
 
 
+def _is_profile_name_conflict(exc: sqlite3.IntegrityError) -> bool:
+    message = str(exc).lower()
+    return (
+        'unique constraint failed' in message
+        and 'access_profiles.space_id' in message
+        and 'access_profiles.label_key' in message
+    )
+
+
 def editable_policy(store, principal, policy):
     if policy.manage:
         raise DevError('PROFILE_ADMIN_POLICY','Profiles configure resource use; they do not grant workspace administration')
@@ -136,7 +145,7 @@ def editable_policy(store, principal, policy):
         requested=intersect_policies(store,principal.space_id,policy)
         effective=intersect_policies(store,principal.space_id,own,policy)
         if (requested.model_dump()!=effective.model_dump() or any(r.all_projects for r in policy.project_rules)
-                or any(r.all_vps for r in policy.vps_rules) or any(r.all_connectors for r in policy.connector_rules)):
+                or any(r.all_vps for r in policy.vps_rules)):
             raise DevError('DELEGATION_EXCEEDED','A profile manager cannot grant resources/actions beyond their own direct rights',403)
     return policy
 
@@ -177,7 +186,9 @@ def make_profiles_router(auth,runtime):
                 store.db.execute('INSERT INTO access_profiles(id,space_id,label,label_key,policy,created_by,enabled,builtin_tools,tool_descriptions,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                     (identifier,current.space_id,label,key,body.policy.model_dump_json(),current.user_id,int(body.enabled),body.builtin_tools,body.tool_descriptions,now,now))
             except sqlite3.IntegrityError as exc:
-                raise DevError('PROFILE_NAME_CONFLICT','This workspace already has a Profile with that name',409) from exc
+                if _is_profile_name_conflict(exc):
+                    raise DevError('PROFILE_NAME_CONFLICT','This workspace already has a Profile with that name',409) from exc
+                raise
             return public_profile(store.one('SELECT * FROM access_profiles WHERE id=?',(identifier,)))
         return mutate(store,principal,'profile.create',body.idempotency_key,body.model_dump(),save,
                       authorize_replay=authorize_replay)
@@ -198,7 +209,9 @@ def make_profiles_router(auth,runtime):
                 store.db.execute('UPDATE access_profiles SET label=?,label_key=?,policy=?,enabled=?,builtin_tools=?,tool_descriptions=?,version=version+1,updated=? WHERE id=?',
                     (label,key,body.policy.model_dump_json(),int(body.enabled),builtin_mode,desc_mode,time.time(),profile_id))
             except sqlite3.IntegrityError as exc:
-                raise DevError('PROFILE_NAME_CONFLICT','This workspace already has a Profile with that name',409) from exc
+                if _is_profile_name_conflict(exc):
+                    raise DevError('PROFILE_NAME_CONFLICT','This workspace already has a Profile with that name',409) from exc
+                raise
             runtime.wake_delivery()
             return public_profile(store.one('SELECT * FROM access_profiles WHERE id=?',(profile_id,)))
         return mutate(store,principal,'profile.update:'+profile_id,body.idempotency_key,body.model_dump(),save,

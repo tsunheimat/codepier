@@ -419,7 +419,8 @@ class Agent:
         ``allow_read_concurrency`` is admitted as a shared reader: reads may
         proceed while it runs, but writes still wait for it to finish.
         """
-        root = await asyncio.to_thread(self._resolve_project_root, root)
+        # Resolve synchronously before enqueueing so writers enter _waiting_writes in deterministic FIFO order.
+        root = self._resolve_project_root(root)
         token = object()
         if operation_id:
             self.slot_owners[token] = operation_id

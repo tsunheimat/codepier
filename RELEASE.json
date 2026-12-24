@@ -6,6 +6,5 @@
   "source_only": true,
   "published": false,
   "deployed": false,
-  "release_notes": "CHANGELOG.md",
-  "release_checklist": "docs/RELEASING.md"
+  "release_notes": "CHANGELOG.md"
 }

@@ -3,6 +3,10 @@ from typing import Literal
 from pydantic import Field, model_validator
 from shared.workspace_contracts import WorkspaceModel
 
+SESSION_READONLY_OPERATIONS: frozenset[str] = frozenset({'read', 'status'})
+SESSION_TERMINAL_OPERATIONS: frozenset[str] = frozenset({'read', 'status', 'close'})
+SESSION_CONTROL_OPERATIONS: frozenset[str] = frozenset({'read', 'status', 'close', 'signal'})
+
 
 class Session(WorkspaceModel):
     operation: Literal['open','exec','read','write','resize','signal','status','close']
@@ -47,7 +51,7 @@ class Session(WorkspaceModel):
                 raise ValueError('SSH Sessions use their saved Runner, not a device override')
         elif not self.session_id:
             raise ValueError('Use the original session_id; a new Session does not resume the old Shell state')
-        if self.operation not in {'read','status'} and not self.idempotency_key:
+        if self.operation not in SESSION_READONLY_OPERATIONS and not self.idempotency_key:
             raise ValueError('Mutations require an idempotency key; repeating input is not recovery')
         if self.operation=='exec' and not self.command:
             raise ValueError('A persistent-shell command cannot be empty')

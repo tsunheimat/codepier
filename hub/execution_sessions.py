@@ -11,6 +11,7 @@ import time
 from hub import iam
 from hub.permissions import require_access
 from hub.workspace_sources import fingerprint
+from shared.session_contracts import SESSION_TERMINAL_OPERATIONS
 from shared.util import DevError
 
 
@@ -47,7 +48,7 @@ class ExecutionSessions:
             return {**project,'_session_context':{'opening':True,'mode':args['mode']}}
         row=self.row(args['session_id'],principal)
         context=json.loads(row['context'])
-        if row['state'] in {'failed','lost','closed','expired'} and args['operation'] not in {'read','status','close'}:
+        if row['state'] in {'failed','lost','closed','expired'} and args['operation'] not in SESSION_TERMINAL_OPERATIONS:
             raise DevError('SESSION_NOT_ACTIVE','The original Session is no longer active; its state was not recreated',409,session_id=row['id'])
         if row['mode']=='pty' and args['operation']=='exec' or row['mode']=='persistent_shell' and args['operation'] in {'write','resize'}:
             raise DevError('SESSION_MODE_MISMATCH','Persistent shells use exec; PTYs use raw terminal read/write/resize')

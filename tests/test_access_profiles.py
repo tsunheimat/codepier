@@ -265,3 +265,63 @@ def test_profile_builtin_tools_and_descriptions_persist_and_reject_url_overrides
         },json={'jsonrpc':'2.0','id':2,'method':'tools/list','params':{}})
         assert rejected.status_code==400 and rejected.json()['error']['code']==-32602
         assert 'connection' in rejected.text
+
+
+def test_profile_name_conflict_detection_does_not_mask_other_integrity_errors(team):
+    from hub.access_profiles import _is_profile_name_conflict
+
+    assert _is_profile_name_conflict(
+        sqlite3.IntegrityError('UNIQUE constraint failed: access_profiles.space_id, access_profiles.label_key')
+    )
+    assert not _is_profile_name_conflict(sqlite3.IntegrityError('FOREIGN KEY constraint failed'))
+    assert not _is_profile_name_conflict(
+        sqlite3.IntegrityError("CHECK constraint failed: builtin_tools IN ('all','compact')")
+    )
+    assert not _is_profile_name_conflict(
+        sqlite3.IntegrityError('UNIQUE constraint failed: access_profiles.space_id, access_profiles.id')
+    )
+
+    app, b = team
+    policy = project_policy('read')
+    first = must(b['owner'].post('/api/spaces/team/profiles', json={
+        'label': 'Duplicate Check', 'policy': policy, 'idempotency_key': uuid.uuid4().hex,
+    }))
+    dup = b['owner'].post('/api/spaces/team/profiles', json={
+        'label': 'duplicate check', 'policy': policy, 'idempotency_key': uuid.uuid4().hex,
+    })
+    assert dup.status_code == 409 and dup.json()['error']['code'] == 'PROFILE_NAME_CONFLICT'
+
+    # An unrelated IntegrityError (e.g. a non-name constraint trigger) must not be
+    # misclassified as 409 PROFILE_NAME_CONFLICT on create or update.
+    app.state.store.execute(
+        "CREATE TRIGGER test_block_profile_label BEFORE INSERT ON access_profiles "
+        "WHEN NEW.label = 'TriggerFail' BEGIN SELECT RAISE(ABORT, 'non-name constraint violation'); END"
+    )
+    app.state.store.execute(
+        "CREATE TRIGGER test_block_profile_update BEFORE UPDATE ON access_profiles "
+        "WHEN NEW.label = 'TriggerFailUpdate' BEGIN SELECT RAISE(ABORT, 'non-name update violation'); END"
+    )
+    create_err = b['owner'].post('/api/spaces/team/profiles', json={
+        'label': 'TriggerFail', 'policy': policy, 'idempotency_key': uuid.uuid4().hex,
+    })
+    assert create_err.status_code == 409 and create_err.json()['error']['code'] == 'CONFLICT'
+    assert len(app.state.store.all('SELECT id FROM access_profiles')) == 1
+
+    update_err = b['owner'].put('/api/spaces/team/profiles/' + first['id'], json={
+        'label': 'TriggerFailUpdate', 'policy': policy, 'enabled': True,
+        'expected_version': first['version'], 'idempotency_key': uuid.uuid4().hex,
+    })
+    assert update_err.status_code == 409 and update_err.json()['error']['code'] == 'CONFLICT'
+    assert app.state.store.one('SELECT label FROM access_profiles WHERE id=?', (first['id'],))['label'] == 'Duplicate Check'
+
+
+def test_editable_policy_rejects_wildcard_connectors_for_admins_and_delegates(team):
+    _, b = team
+    set_member(b['owner'], 'alice', {**project_policy('read'), 'manage': ['profiles']})
+    wildcard_policy = {'connector_rules': [{'all_connectors': True}]}
+    for actor in ('owner', 'alice'):
+        resp = b[actor].post('/api/spaces/team/profiles', json={
+            'label': 'Wildcard ' + actor, 'policy': wildcard_policy, 'idempotency_key': uuid.uuid4().hex,
+        })
+        assert resp.status_code == 400, resp.text
+        assert resp.json()['error']['code'] == 'PROFILE_WILDCARD_MCP_DENIED'

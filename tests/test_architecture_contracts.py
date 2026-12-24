@@ -7,11 +7,18 @@ personal-path cleanliness, and AGENTS.md path validity.
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 import re
 
 from hub.admin_mcp_catalog import ADMIN_TOOLS_CATALOG
 from hub.app import create_app
+from scripts.release_policy import check_public_links
+from shared.session_contracts import (
+    SESSION_CONTROL_OPERATIONS,
+    SESSION_READONLY_OPERATIONS,
+    SESSION_TERMINAL_OPERATIONS,
+)
 
 BASE = Path(__file__).resolve().parents[1]
 
@@ -249,6 +256,25 @@ def _find_personal_paths(text: str) -> list[tuple[int, str]]:
     return hits
 
 
+PERSONAL_PATH_EXCLUDED_DIRS = frozenset({
+    '.git', '.venv', '.venv-compat', '.work', 'node_modules', '__pycache__',
+    '.mypy_cache', '.pytest_cache', '.ruff_cache', 'dist', 'build',
+})
+
+
+def _iter_repo_markdown_files(root: Path) -> list[Path]:
+    found: list[Path] = []
+    for path in sorted(root.rglob('*.md')):
+        rel = path.relative_to(root)
+        if any(part in PERSONAL_PATH_EXCLUDED_DIRS or part.startswith('.venv') for part in rel.parts):
+            continue
+        if rel.parts[:2] == ('docs', 'evidence'):
+            continue
+        if path.is_file():
+            found.append(path)
+    return found
+
+
 def test_no_hardcoded_personal_paths_in_code_or_tests():
     violations: list[str] = []
     for dirname in PERSONAL_PATH_SCAN_DIRS:
@@ -267,6 +293,11 @@ def test_no_hardcoded_personal_paths_in_code_or_tests():
             text = path.read_text(encoding='utf-8', errors='replace')
             for lineno, found in _find_personal_paths(text):
                 violations.append(f'{rel}:{lineno}: {found}')
+    for path in _iter_repo_markdown_files(BASE):
+        rel = path.relative_to(BASE).as_posix()
+        text = path.read_text(encoding='utf-8', errors='replace')
+        for lineno, found in _find_personal_paths(text):
+            violations.append(f'{rel}:{lineno}: {found}')
     assert not violations, 'Hardcoded personal/host paths detected:\n' + '\n'.join(violations)
 
 
@@ -319,12 +350,26 @@ def _missing_repo_paths(root: Path, markdown: str) -> list[str]:
     return missing
 
 
-def test_agents_md_backticked_repo_paths_exist():
-    agents_md = BASE / 'AGENTS.md'
-    if not agents_md.is_file():
-        return
-    missing = _missing_repo_paths(BASE, agents_md.read_text(encoding='utf-8'))
-    assert not missing, 'AGENTS.md references non-existent repository paths:\n' + '\n'.join(missing)
+def test_active_markdown_backticked_repo_paths_and_links_exist():
+    md_files = _iter_repo_markdown_files(BASE)
+    assert any(p.relative_to(BASE).as_posix() == 'AGENTS.md' for p in md_files)
+    all_repo_files = {
+        p.relative_to(BASE).as_posix()
+        for p in BASE.rglob('*')
+        if p.is_file()
+        and not any(part in PERSONAL_PATH_EXCLUDED_DIRS or part.startswith('.venv') for part in p.relative_to(BASE).parts)
+    }
+    check_public_links(BASE, all_repo_files)
+
+    missing_by_file: list[str] = []
+    for path in md_files:
+        rel = path.relative_to(BASE).as_posix()
+        if rel == 'CHANGELOG.md':
+            continue
+        missing = _missing_repo_paths(BASE, path.read_text(encoding='utf-8'))
+        for item in missing:
+            missing_by_file.append(f'{rel}: {item}')
+    assert not missing_by_file, 'Active markdown files reference non-existent repository paths:\n' + '\n'.join(missing_by_file)
 
 
 def test_agents_md_path_hygiene_detector(tmp_path):
@@ -332,3 +377,22 @@ def test_agents_md_path_hygiene_detector(tmp_path):
     (tmp_path / 'hub' / 'app.py').write_text('# ok\n', encoding='utf-8')
     doc = 'See `hub/app.py:12`, `hub/app.py::create_app`, and `hub/deleted_module.py`.'
     assert _missing_repo_paths(tmp_path, doc) == ['hub/deleted_module.py']
+
+
+def test_release_json_referenced_paths_exist():
+    data = json.loads((BASE / 'RELEASE.json').read_text(encoding='utf-8'))
+    assert 'release_notes' in data
+    for key in ('release_notes', 'release_checklist'):
+        if key in data:
+            target = BASE / str(data[key])
+            assert target.is_file(), f'RELEASE.json {key!r} points to missing file: {data[key]}'
+
+
+def test_session_operation_sets_are_canonical_and_shared():
+    assert SESSION_READONLY_OPERATIONS < SESSION_TERMINAL_OPERATIONS < SESSION_CONTROL_OPERATIONS
+    routing_src = (BASE / 'hub' / 'project_routing.py').read_text(encoding='utf-8')
+    sessions_src = (BASE / 'hub' / 'execution_sessions.py').read_text(encoding='utf-8')
+    assert 'SESSION_CONTROL_OPERATIONS' in routing_src
+    assert 'SESSION_TERMINAL_OPERATIONS' in sessions_src
+    assert "{'read','status','close','signal'}" not in routing_src
+    assert "{'read','status','close'}" not in sessions_src
