@@ -15,7 +15,7 @@ QUERY_TOOLS = frozenset({'project_query', 'task_query'})
 
 class ProjectQuery(Workspace):
     operation: Literal['list', 'open', 'help', 'tree', 'tasks', 'status',
-                       'routes', 'tests', 'map'] = 'list'
+                       'tests', 'map'] = 'list'
     capture_baseline: Literal[False] = False
 
     @model_validator(mode='after')
@@ -33,7 +33,7 @@ def register(tool, tools, schemas):
     from shared.core_output_schemas import build_core_output_schemas
     query_schemas = build_core_output_schemas(schemas, include_queries=True)
     specs = {
-        'project_query': (ProjectQuery, 'Read authorized projects, project context without a baseline, directory trees, tool help, configured tasks, tests (operation=tests), routes and codebase map. Prefer this for read-only project discovery. No writes, commands or implicit project/task selection.', False),
+        'project_query': (ProjectQuery, 'Read authorized projects, project context without a baseline, directory trees, tool help, configured tasks, tests (operation=tests) and codebase map. Prefer this for read-only project discovery. No writes, commands or implicit project/task selection.', False),
         'task_query': (TaskQuery, 'Read or wait for existing authorized operation receipts, logs, traces and diagnostics. Never starts, cancels, or retries execution.', True),
     }
     for name, (model, description, local) in specs.items():

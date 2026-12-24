@@ -292,14 +292,27 @@ def test_bridge_does_not_invent_lookup_filters_or_workspace_arguments():
 
 @pytest.mark.asyncio
 async def test_complete_capability_discovery_and_no_unmapped_public_tool(runtime):
+    from typing import get_args
+    from hub.core_tools import WORKSPACE
+    from shared.core_contracts import Workspace, Process
+    from shared.query_contracts import ProjectQuery, TaskQuery
+    from shared.unified_contracts import UNIFIED_ACTIONS, _LEAF_TOOLS
+
     instance, principal = runtime
     assert set(TOOLS) - CORE_TOOLS - QUERY_TOOLS - set(REPLACED_MCP_TOOLS) == {
         'get_profile', 'get_access_context',
-        'session', 'get_execution_options', 'project_routes_get'}
+        'session', 'get_execution_options'}
     help_catalog = await instance.invoke('workspace', {'operation': 'help'}, principal)
-    assert 'readiness' not in help_catalog['tools']['workspace']['operations']
-    from shared.unified_contracts import UNIFIED_ACTIONS
-    assert 'readiness' not in UNIFIED_ACTIONS['query']['project']
+    for retired_op in ('readiness', 'routes'):
+        assert retired_op not in help_catalog['tools']['workspace']['operations']
+        assert retired_op not in UNIFIED_ACTIONS['query']['project']
+    ws_handled = set(CORE_ACTIONS['workspace']) | set(WORKSPACE) | {'help'}
+    assert set(get_args(Workspace.model_fields['operation'].annotation)) == ws_handled
+    assert set(get_args(ProjectQuery.model_fields['operation'].annotation)) <= ws_handled
+    proc_handled = set(CORE_ACTIONS['process']) | {'list', 'get', 'wait', 'cancel', 'trace', 'diagnostics'}
+    assert set(get_args(Process.model_fields['operation'].annotation)) == proc_handled
+    assert set(get_args(TaskQuery.model_fields['operation'].annotation)) <= proc_handled
+    assert set(_LEAF_TOOLS.values()) <= set(TOOLS)
     for profile in ('core', 'coding', 'full'):
         assert {t['name'] for t in tool_definitions(profile)} == CORE_TOOLS | QUERY_TOOLS | {
             'get_profile', 'get_access_context', 'session', 'get_execution_options', 'sources_list', 'projects_create'}

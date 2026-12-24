@@ -192,7 +192,9 @@ async def invoke(runtime, name, raw, principal):
             except DevError as exc:
                 return {'operation_id': identifier, 'error': {'code': exc.code, 'message': exc.message}}
         return {'operations': await asyncio.gather(*(one(identifier) for identifier in args['operation_ids']))}
-    target = WORKSPACE[action]
+    target = WORKSPACE.get(action)
+    if not target:
+        raise DevError('UNKNOWN_OPERATION', '未找到工具操作，请先读取 workspace.help 目录')
     fields = TOOLS[target].model.model_fields
     supplied = model.model_dump(exclude_unset=True)
     supplied.pop('operation', None)

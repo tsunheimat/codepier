@@ -54,6 +54,7 @@ def test_entrypoint_metadata_and_conservative_facades(profile):
 @pytest.mark.parametrize('name,args', [
     ('project_query', {'operation': 'workflow_create'}),
     ('project_query', {'operation': 'project_create'}),
+    ('project_query', {'operation': 'routes'}),
     ('project_query', {'operation': 'open', 'project': 'Visible', 'capture_baseline': True}),
     ('project_query', {'operation': 'open', 'project': 'Visible', 'options': {'capture_baseline': True}}),
     ('task_query', {'operation': 'cancel', 'operation_ids': ['original']}),
@@ -102,3 +103,16 @@ async def test_query_keeps_batch_wait_parallel_and_existing_receipts(runtime, mo
     rendered = core_result('task_query', args, value)
     assert len(rendered['structuredContent']['operations']) == 2
     assert not instance.store.all('SELECT id FROM operations')
+
+
+@pytest.mark.asyncio
+async def test_workspace_invoke_unknown_operation_raises_dev_error(runtime, monkeypatch):
+    from hub import core_tools
+    instance, principal = runtime
+    with pytest.raises(DevError) as invalid:
+        await instance.invoke('project_query', {'operation': 'routes'}, principal)
+    assert invalid.value.code == 'INVALID_ARGUMENTS'
+    monkeypatch.setitem(core_tools.WORKSPACE, 'list', None)
+    with pytest.raises(DevError) as unknown:
+        await core_tools.invoke(instance, 'workspace', {'operation': 'list'}, principal)
+    assert unknown.value.code == 'UNKNOWN_OPERATION'

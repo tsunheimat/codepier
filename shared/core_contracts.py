@@ -168,7 +168,7 @@ class Workspace(CodingArgs):
     options: dict[str, Any] = Field(default_factory=dict, description='Specialized operation arguments; discover with help.')
     tool: Literal['', 'workspace', 'read', 'write', 'edit', 'exec', 'process', 'vps'] = ''
     action: str = Field(default='', max_length=80, description='For help: exact operation to describe.')
-    operation: Literal['sources', 'project_create', 'list', 'open', 'tasks', 'status', 'tree', 'help', 'resolve', 'context', 'tests', 'map', 'map_build', 'routes'] = 'list'
+    operation: Literal['sources', 'project_create', 'list', 'open', 'tasks', 'status', 'tree', 'help', 'resolve', 'context', 'tests', 'map', 'map_build'] = 'list'
     project: str = Field(default='', max_length=100)
     path: str = Field(default='.', max_length=1024)
     depth: int = Field(default=2, ge=1, le=8)

@@ -160,7 +160,6 @@ class RCHJobControl(Contract):
 def register(tool, project, tools, schemas):
     tools['routed_exec'] = tool(RoutedExecution, 'execute', 'Authenticated routed execution plan.', True, False)
     tools['routed_job_control'] = tool(RCHJobControl, 'execute', 'Observe, recover or cancel the original RCH job identity. Never replay its command.', True, False)
-    tools['project_routes_get'] = tool(project, 'read', 'Read effective per-action routes and capability-specific availability.', False, True)
     tools['project_tests_list'] = tool(project, 'read', 'Read configured space/project test commands and their test route.', False, True)
-    for name in ('routed_exec', 'routed_job_control', 'project_routes_get', 'project_tests_list'):
+    for name in ('routed_exec', 'routed_job_control', 'project_tests_list'):
         schemas[name] = {'type': 'object', 'properties': {}, 'additionalProperties': True}
