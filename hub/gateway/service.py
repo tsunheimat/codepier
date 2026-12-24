@@ -87,18 +87,20 @@ class Gateway:
     def tools(self, principal, *, builtin_tools='all'):
         if not self.enabled:
             return []
-        entries = policy.visible_entries(self.store, principal)
-        result = [catalog.definition(binding['alias'], tool) for binding, tool, loading in entries if loading != 'on_demand']
-        on_demand_aliases = sorted({binding['alias'] for binding, _, loading in entries if loading == 'on_demand'})
-        result.extend(self.plugins.tools(principal))
-        if on_demand_aliases and builtin_tools != 'compact':
-            result.append(catalog.discover_definition(on_demand_aliases))
-            result.append(catalog.call_definition(on_demand_aliases))
-        try:
-            policy.grant_context(self.store, principal)
-        except DevError:
-            return result
-        return result + [catalog.status_definition()]
+        from hub import iam
+        with iam.read_scope(self.store):
+            entries = policy.visible_entries(self.store, principal)
+            result = [catalog.definition(binding['alias'], tool) for binding, tool, loading in entries if loading != 'on_demand']
+            on_demand_aliases = sorted({binding['alias'] for binding, _, loading in entries if loading == 'on_demand'})
+            result.extend(self.plugins.tools(principal))
+            if on_demand_aliases and builtin_tools != 'compact':
+                result.append(catalog.discover_definition(on_demand_aliases))
+                result.append(catalog.call_definition(on_demand_aliases))
+            try:
+                policy.grant_context(self.store, principal)
+            except DevError:
+                return result
+            return result + [catalog.status_definition()]
 
     def list_tools(self, principal, native, cursor=None, *, builtin_tools='all'):
         return catalog.page(native + self.tools(principal, builtin_tools=builtin_tools), cursor,

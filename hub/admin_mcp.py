@@ -301,7 +301,7 @@ def make_admin_mcp_router(auth: Auth, runtime: Runtime, public_url):
             status_code=204,
             headers={
                 "Access-Control-Allow-Origin": request.headers.get("origin", "*"),
-                "Access-Control-Allow-Methods": "POST,GET,DELETE,OPTIONS",
+                "Access-Control-Allow-Methods": "POST,OPTIONS",
                 "Access-Control-Allow-Headers": "Authorization,Content-Type,Accept,MCP-Protocol-Version,Mcp-Method,Mcp-Name",
                 "Access-Control-Max-Age": "600",
             },

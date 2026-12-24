@@ -1102,9 +1102,16 @@ class Runtime:
                 self.store.execute('UPDATE operations SET transport_error=? WHERE id=?',
                                    (exc.code + ': ' + exc.message, id))
             if not denied and not op["cancel_requested"]:
-                blocker = self.routing.source_blocker(op)
+                blocker = self.routing.source_blocker_info(op)
                 if blocker:
-                    self.store.execute("UPDATE operations SET transport_error=?,next_attempt=? WHERE id=?", ("Waiting for another operation on this shared source", now + 1, id))
+                    blocker_id, blocker_state = blocker
+                    if blocker_state == "needs_review":
+                        msg = f"Waiting for manual source-lock release on needs_review operation {blocker_id}"
+                        delay = 15
+                    else:
+                        msg = "Waiting for another operation on this shared source"
+                        delay = 1
+                    self.store.execute("UPDATE operations SET transport_error=?,next_attempt=? WHERE id=?", (msg, now + delay, id))
                     return
             # Never trust a client-supplied origin, UA or project field. Durable
             # actor/grant columns originate from Auth, not tool arguments.

@@ -21,22 +21,41 @@ from shared.util import DevError
 
 @iam.read_decision
 def effective_grant(store, grant):
+    cache = iam.memo(store)
+    key = ('effective_grant', grant.get('id'), grant.get('profile_id'), grant.get('space_id'),
+           grant.get('user_id'), grant.get('consent_mode'), grant.get('revoked'),
+           grant.get('resource_policy'), grant.get('user_epoch'), grant.get('identity_id')) if isinstance(grant, dict) else None
+    if cache is not None and key is not None and key in cache:
+        return cache[key]
     profile=connection_binding(store,grant)
     policy=connection_policy(store,grant)
     projects=sorted({i for r in policy.project_rules if 'read' in r.actions for i in r.projects})
-    return policy_capabilities(policy),projects,profile
+    result = (policy_capabilities(policy),projects,profile)
+    if cache is not None and key is not None:
+        cache[key] = result
+    return result
 
 
 @iam.read_decision
 def refresh_profile_principal(store, principal):
+    cache = iam.memo(store)
+    key = ('refresh_profile_principal', iam.principal_key(principal))
+    if cache is not None and key in cache:
+        return cache[key]
     principal=iam.live_principal(store,principal)
     if not principal.grant_id:
+        if cache is not None:
+            cache[key] = principal
         return principal
     grant=store.one('SELECT * FROM grants WHERE id=?',(principal.grant_id,))
     if not grant or any(grant[k]!=getattr(principal,k) for k in ('user_id','space_id','profile_id')):
         raise DevError('INVALID_TOKEN','Connection binding does not match its authenticated identity',401)
     scopes,projects,_=effective_grant(store,grant)
-    return replace(principal,scopes=scopes,projects=projects,admin=False,instance_admin=False)
+    result = replace(principal,scopes=scopes,projects=projects,admin=False,instance_admin=False)
+    if cache is not None:
+        cache[key] = result
+        cache[('refresh_profile_principal', iam.principal_key(result))] = result
+    return result
 
 
 def validate_profile_consent(store, principal, profile_id, profile_version):

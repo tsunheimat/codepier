@@ -256,6 +256,10 @@ class ProjectRouting:
         return None
 
     def source_blocker(self,op):
+        info=self.source_blocker_info(op)
+        return info[0] if info else None
+
+    def source_blocker_info(self,op):
         if not op.get('route_context') or op.get('attempts') or op['tool']=='routed_job_control':
             return None
         if op['tool']=='session' and json.loads(op.get('args_summary') or '{}').get('operation') in {'read','status','close','signal'}:
@@ -289,7 +293,7 @@ class ProjectRouting:
             # keep the mandatory source hold; uncertain outcomes hold overlapping bytes.
             if overlaps and (row['state']=='needs_review' or whole_source and (
                     op['tool'] in MUTATING|PROCESS_TOOLS or row['tool'] in MUTATING|PROCESS_TOOLS)):
-                return row['id']
+                return row['id'],row['state']
         return None
 
     @staticmethod
@@ -321,7 +325,9 @@ class ProjectRouting:
         original=self.store.one('SELECT * FROM operations WHERE id=?',(data.get('original_operation_id'),))
         if not original or any(original[k]!=operation[k] for k in ('project_id','device_id','grant_id','owner_user_id','route_context')):
             return
-        self.store.execute('UPDATE operations SET source_lock_released=1 WHERE id=?',(original['id'],))
+        with self.store.transaction():
+            self.store.db.execute('UPDATE operations SET source_lock_released=1 WHERE id=?',(original['id'],))
+            self.store.db.execute("UPDATE operations SET next_attempt=0 WHERE state='queued' AND next_attempt>0")
         self.runtime.wake_delivery()
 
     def tests(self,project,principal):

@@ -334,6 +334,7 @@ def make_workspace_router(auth, runtime):
             if not row or row['state']!=body.expected_state or not row.get('route_context'):
                 raise DevError('SOURCE_HOLD_CHANGED','This operation no longer has the expected uncertain source hold',409)
             store.db.execute('UPDATE operations SET source_lock_released=1 WHERE id=?',(operation_id,))
+            store.db.execute("UPDATE operations SET next_attempt=0 WHERE state='queued' AND next_attempt>0")
             iam.audit(store,principal,'execution.source_hold_released',operation_id,
                       detail={'remote_stopped_confirmation':True,'process_killed':False})
         runtime.wake_delivery()

@@ -364,3 +364,28 @@ def test_help_describes_public_batch_ids_and_session_options():
     assert not {'space_id', 'profile_id'} & session['properties'].keys()
     assert not any(op.startswith('workflow_') or op == 'handoff'
         for entry in help_result()['tools'].values() for op in entry['operations'])
+
+
+def test_tool_router_fast_paths_native_tools_when_gateway_enabled(runtime):
+    from hub.tool_router import ToolRouter
+
+    instance, principal = runtime
+    calls = []
+
+    class StubGateway:
+        enabled = True
+        def tools(self, *args, **kwargs):
+            calls.append('tools')
+            return []
+        def can_resolve(self, *args, **kwargs):
+            calls.append('can_resolve')
+            return False
+
+    router = ToolRouter(instance.store, StubGateway())
+    route = router.resolve(principal, 'exec')
+    assert route.backend == 'native' and route.name == 'exec'
+    assert calls == []
+    with pytest.raises(DevError) as missing:
+        router.resolve(principal, 'ext.demo.missing')
+    assert missing.value.code == 'UNKNOWN_TOOL'
+    assert calls == ['tools', 'can_resolve']

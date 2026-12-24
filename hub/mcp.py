@@ -56,7 +56,7 @@ def make_router(auth:Auth,runtime:Runtime,public_url):
     def options(request:Request):
         if not origin_allowed(request):return failure(None,-32000,'Origin not allowed',403)
         return Response(status_code=204,headers={'Access-Control-Allow-Origin':request.headers.get('origin','*'),
-            'Access-Control-Allow-Methods':'POST,GET,DELETE,OPTIONS',
+            'Access-Control-Allow-Methods':'POST,OPTIONS',
             'Access-Control-Allow-Headers':'Authorization,Content-Type,Accept,MCP-Protocol-Version,Mcp-Method,Mcp-Name','Access-Control-Max-Age':'600'})
 
     @router.api_route('/mcp',methods=['GET','DELETE'])

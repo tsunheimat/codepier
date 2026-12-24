@@ -98,6 +98,7 @@ def test_shared_source_holds_overlap_not_sibling_projects():
         return {'id': 'next', 'tool': tool, 'created': 2, 'space_id': 'second', 'attempts': 0,
             'route_context': json.dumps({'source_key': source, 'subpath': path})}
     assert routing.source_blocker(op('app/subdir')) == 'prior'
+    assert routing.source_blocker_info(op('app/subdir')) == ('prior', 'needs_review')
     assert routing.source_blocker(op('.')) == 'prior'
     assert routing.source_blocker(op('sibling')) is None
     assert routing.source_blocker(op('app', source='different-source')) is None

@@ -80,8 +80,15 @@ def connector_loading(policy, identifier):
 
 def member_policy(store, user_id, space_id):
     from hub import iam
+    cache = iam.memo(store)
+    key = ('member_policy', user_id, space_id)
+    if cache is not None and key in cache:
+        return cache[key]
     member = iam.membership(store, user_id, space_id)
-    return AccessPolicy.model_validate(member['policy'])
+    result = AccessPolicy.model_validate(member['policy'])
+    if cache is not None:
+        cache[key] = result
+    return result
 
 
 def owner_policy():
@@ -111,13 +118,16 @@ def intersect_policies(store, space_id, *policies):
     def actions(kind, getter):
         return [(identifier, reduce(set.intersection, (getter(p, identifier) for p in policies)))
                 for identifier in ids[kind]]
-    projects = [ProjectRule(projects=[i], actions=sorted(a)) for i, a in actions('project', project_actions) if 'read' in a]
-    devices = [DeviceRule(devices=[i], actions=sorted(a)) for i, a in actions('device', device_actions) if a]
-    folders = [SourceRule(sources=[i], actions=sorted(a)) for i, a in actions('source', source_actions) if 'read' in a]
+    projects = [ProjectRule.model_construct(projects=[i], excluded_projects=[], all_projects=False, actions=sorted(a))
+                for i, a in actions('project', project_actions) if 'read' in a]
+    devices = [DeviceRule.model_construct(devices=[i], actions=sorted(a))
+               for i, a in actions('device', device_actions) if a]
+    folders = [SourceRule.model_construct(sources=[i], actions=sorted(a))
+               for i, a in actions('source', source_actions) if 'read' in a]
     # Preserve an explicitly consented future-VPS selector through intersection.
     # Every policy must grant it; a narrow member/connection still narrows it.
-    vps = ([VPSRule(all_vps=True)] if all(any(r.all_vps for r in p.vps_rules) for p in policies)
-           else [VPSRule(vps=[i]) for i, a in actions('vps', vps_actions) if a])
+    vps = ([VPSRule.model_construct(vps=[], all_vps=True)] if all(any(r.all_vps for r in p.vps_rules) for p in policies)
+           else [VPSRule.model_construct(vps=[i], all_vps=False) for i, a in actions('vps', vps_actions) if a])
     binding_tools = {}
     if any(any(r.all_connectors for r in p.connector_rules) for p in policies):
         for row in store.all('SELECT id, tools FROM gateway_bindings WHERE space_id=?', (space_id,)):
@@ -128,10 +138,17 @@ def intersect_policies(store, space_id, *policies):
         shared = reduce(set.intersection, (connector_tools(p, i, approved) for p in policies))
         if shared:
             loading = 'on_demand' if any(connector_loading(p, i) == 'on_demand' for p in policies) else 'always'
-            connectors.append(ConnectorRule(binding_id=i, tools=sorted(shared), loading=loading))
+            connectors.append(ConnectorRule.model_construct(binding_id=i, tools=sorted(shared), all_connectors=False, loading=loading))
     plugins = policies[0].plugin_rules
     for policy in policies[1:]:
-        plugins = intersect_plugins(AccessPolicy.model_construct(plugin_rules=plugins), policy)
+        if plugins:
+            plugins = intersect_plugins(
+                AccessPolicy.model_construct(
+                    manage=[], project_rules=[], device_rules=[], source_rules=[],
+                    vps_rules=[], connector_rules=[], plugin_rules=plugins,
+                ),
+                policy,
+            )
     return AccessPolicy.model_construct(manage=[], project_rules=projects, device_rules=devices,
         source_rules=folders, vps_rules=vps, connector_rules=connectors, plugin_rules=plugins)
 
@@ -151,16 +168,27 @@ def connection_binding(store, grant):
 
 
 def connection_policy(store, grant):
+    from hub import iam
+    cache = iam.memo(store)
+    key = ('connection_policy', grant.get('id'), grant.get('profile_id'), grant.get('space_id'),
+           grant.get('user_id'), grant.get('consent_mode'), grant.get('revoked'),
+           grant.get('resource_policy'), grant.get('user_epoch'), grant.get('identity_id')) if isinstance(grant, dict) else None
+    if cache is not None and key is not None and key in cache:
+        return cache[key]
     profile = connection_binding(store, grant)
     if not profile['enabled']:
-        return AccessPolicy()
-    policies = [member_policy(store, grant['user_id'], grant['space_id']), _policy(profile)]
-    if grant['consent_mode'] == 'fixed':
-        snapshot = _policy({'policy': grant['resource_policy']})
-        if any(r.all_projects for r in snapshot.project_rules) or any(r.all_connectors for r in snapshot.connector_rules):
-            raise DevError('INVALID_TOKEN', 'A fixed connection cannot contain future-project or wildcard connector selectors', 401)
-        policies.append(snapshot)
-    return intersect_policies(store, grant['space_id'], *policies)
+        result = AccessPolicy()
+    else:
+        policies = [member_policy(store, grant['user_id'], grant['space_id']), _policy(profile)]
+        if grant['consent_mode'] == 'fixed':
+            snapshot = _policy({'policy': grant['resource_policy']})
+            if any(r.all_projects for r in snapshot.project_rules) or any(r.all_connectors for r in snapshot.connector_rules):
+                raise DevError('INVALID_TOKEN', 'A fixed connection cannot contain future-project or wildcard connector selectors', 401)
+            policies.append(snapshot)
+        result = intersect_policies(store, grant['space_id'], *policies)
+    if cache is not None and key is not None:
+        cache[key] = result
+    return result
 
 
 def principal_grant(store, principal):
